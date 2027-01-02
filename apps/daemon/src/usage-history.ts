@@ -56,7 +56,7 @@ export function ownPrices(sink: DaemonContext['sink']): readonly OwnPrice[] {
 export interface UsageHistoryHost extends Pick<
   DaemonContext,
   'dataDir' | 'dbPath' | 'drivers' | 'engine' | 'harnessProviderService' | 'idleDriverSessions' | 'live' | 'managedPolicy' | 'nativeDriver'
-  | 'programAccounts' | 'resolveSessionCwd' | 'sink'
+  | 'programAccounts' | 'resolveSessionCwd' | 'sink' | 'syncClusterSetting'
 > {
   readonly acpAgentName: (agentId: string) => string | undefined;
 }
@@ -230,14 +230,19 @@ export class DaemonUsageHistory {
   /** `undefined` takes back what the user said of the model. */
   setPrice(model: string, price: OwnPrice | undefined): Promise<UsagePrices> {
     const others = ownPrices(this.host.sink).filter((own) => own.model !== model);
-    this.host.sink.setSetting(OWN_PRICES, price ? [...others, price] : others);
+    this.keep(OWN_PRICES, price ? [...others, price] : others);
     return this.listPrices();
+  }
+
+  private keep(setting: string, value: unknown): void {
+    this.host.sink.setSetting(setting, value);
+    this.host.syncClusterSetting(setting, value);
   }
 
   /** The models left out of all figures from now on. */
   countModel(model: string, isCounted: boolean): readonly string[] {
     const others = this.leftOutModels().filter((leftOut) => leftOut !== model);
-    this.host.sink.setSetting(LEFT_OUT_MODELS, isCounted ? others : [...others, model]);
+    this.keep(LEFT_OUT_MODELS, isCounted ? others : [...others, model]);
     return this.leftOutModels();
   }
 

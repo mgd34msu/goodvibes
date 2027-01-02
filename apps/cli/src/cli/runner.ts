@@ -432,8 +432,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       });
     } finally {
       await defaultHost?.stop();
-      if (onHost) await cleanupCliDaemonSession(onHost.lifecycle, errOut);
-      await cleanupCliDaemonSession(lifecycle, errOut);
+      if (onHost) await cleanupCliDaemonSession(onHost.lifecycle);
+      await cleanupCliDaemonSession(lifecycle);
     }
   } catch (err) {
     typedAhead?.giveBack();

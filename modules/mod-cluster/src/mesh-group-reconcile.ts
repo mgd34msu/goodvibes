@@ -57,6 +57,7 @@ import {
   ALLOWED_MESH_CHALLENGE_FRAME_KEYS,
   ALLOWED_MESH_HELLO_FRAME_KEYS,
   AUTHORITY_CHUNK_TTL_MS,
+  DISCONNECTED_KIND,
   MAX_AUTHORITY_CHUNK_PAYLOAD_BYTES,
   MAX_AUTHORITY_CHUNK_TRANSFERS,
   MAX_AUTHORITY_CHUNK_TRANSFERS_PER_SENDER,
@@ -304,25 +305,26 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       const [newest] = this.tombstonesOf(this.nodeId);
       return { authenticated: false, consumed: true, ...(newest ? { rejectionNoticeRaw: buildNoticeRaw([newest]), closeAfterNotice: true } : {}) };
     }
-    if (this.opts.isDisconnected?.(frame.nodeId)) return { authenticated: false, consumed: true, closeNow: true };
-    if (time) this.settleTime(frame.nodeId, time);
-    else this.goByGroupTime.delete(frame.nodeId);
-    const ackUnsigned = {
-      kind: 'mesh.auth.ok' as const,
-      groupId: this.material.groupId,
-      nodeId: this.nodeId,
-      targetNodeId: frame.nodeId,
-      challenge: frame.challenge,
-      ...(typeof frame.clientChallenge === 'string' ? { clientChallenge: frame.clientChallenge } : {}),
-      ...(time ? this.toldTime() : { ts: this.clock.now() }),
+    const { groupId, nodeKeys } = this.material;
+    const { challenge, clientChallenge } = frame;
+    const answer = (kind: 'mesh.auth.ok' | typeof DISCONNECTED_KIND): string => {
+      const said = {
+        kind,
+        groupId,
+        nodeId: this.nodeId,
+        targetNodeId: senderNodeId,
+        challenge,
+        ...(typeof clientChallenge === 'string' ? { clientChallenge } : {}),
+        ...(time ? this.toldTime() : { ts: this.clock.now() }),
+      };
+      return JSON.stringify({ ...said, signature: signWithIdentity(nodeKeys.identityPrivatePem, canonicalJson(said)) });
     };
-    const ackSignature = signWithIdentity(this.material.nodeKeys.identityPrivatePem, canonicalJson(ackUnsigned));
-    return {
-      authenticated: true,
-      peerId: frame.nodeId,
-      consumed: true,
-      authAckRaw: JSON.stringify({ ...ackUnsigned, signature: ackSignature }),
-    };
+    if (this.opts.isDisconnected?.(senderNodeId)) {
+      return { authenticated: false, consumed: true, rejectionNoticeRaw: answer(DISCONNECTED_KIND), closeAfterNotice: true };
+    }
+    if (time) this.settleTime(senderNodeId, time);
+    else this.goByGroupTime.delete(senderNodeId);
+    return { authenticated: true, peerId: senderNodeId, consumed: true, authAckRaw: answer('mesh.auth.ok') };
   }
 
   protected verifyOutboundPeerAuth(attempt: OutboundAuthAttempt): OutboundAuthDecision {
@@ -345,7 +347,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       return { authenticated: false, consumed: true };
     }
     const frame = parsed as Record<string, unknown>;
-    if (frame.kind !== 'mesh.auth.ok') {
+    const isDisconnectedThere = frame.kind === DISCONNECTED_KIND;
+    if (frame.kind !== 'mesh.auth.ok' && !isDisconnectedThere) {
       return { authenticated: false, consumed: false };
     }
     for (const key of Object.getOwnPropertyNames(frame)) {
@@ -412,7 +415,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       return { authenticated: false, consumed: true };
     }
     const unsigned = {
-      kind: 'mesh.auth.ok',
+      kind: frame.kind,
       groupId: frame.groupId,
       nodeId: frame.nodeId,
       targetNodeId: frame.targetNodeId,
@@ -428,6 +431,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
     this.pendingOutboundClientChallenges.delete(attempt.expectedPeerId);
     this.pendingPeerChallenges.delete(attempt.expectedPeerId);
+    if (isDisconnectedThere) return { authenticated: false, consumed: true, isDisconnectedThere };
     const before = this.clock.now();
     if (time) this.settleTime(frame.nodeId, time);
     else this.goByGroupTime.delete(frame.nodeId);
@@ -509,7 +513,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
   }
 
   /** What one machine has told goes on to the others, as they may not be linked with that one. */
-  private passOnAuthority(from: string): void {
+  private passOnAuthority(from: string | undefined): void {
     for (const nodeId of this.transport?.connectedPeerIds?.() ?? []) {
       if (nodeId === from) continue;
       try {
@@ -843,6 +847,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     let stagedMaterial: PersistedGroupMaterial = { ...this.material };
     let materialChanged = false;
     const groupEntry = res.doc.entries[authorityEntryKey('group', stagedMaterial.groupId)];
+    const groupBefore = this.authority.entries[authorityEntryKey('group', stagedMaterial.groupId)];
     if (groupEntry && !isEffectivelyRevoked(res.doc, 'group', stagedMaterial.groupId)) {
       const syncedName =
         typeof groupEntry.state.name === 'string' && groupEntry.state.name.trim().length > 0
@@ -1338,7 +1343,13 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       }
 
       // A rotation forced here has told all of them already.
-      if (authorityChanged && !forcedRotationDelta) this.passOnAuthority(delta.senderNodeId);
+      if (authorityChanged && !forcedRotationDelta) {
+        // Two changes of the group that were made apart are one now, and the sender may be a version that can't do that itself.
+        const toldOfGroup = delta.entries.find((entry) => entry.kind === 'group' && entry.id === groupEntry?.id);
+        const isMerged = toldOfGroup !== undefined && groupEntry !== undefined
+          && groupEntry.revision > Math.max(toldOfGroup.revision, groupBefore?.revision ?? 0);
+        this.passOnAuthority(isMerged ? undefined : delta.senderNodeId);
+      }
 
       // If this delta upgraded or replaced our active symmetric key epoch, re-send our config
       // snapshot under the new epoch to any peer that previously received a stale-epoch snapshot
@@ -1791,7 +1802,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         }
         return;
       }
-      if (frame.kind === 'mesh.auth' || frame.kind === 'mesh.auth.ok') {
+      if (frame.kind === 'mesh.auth' || frame.kind === 'mesh.auth.ok' || frame.kind === DISCONNECTED_KIND) {
         return;
       }
     }

@@ -21,6 +21,7 @@ import {
   projectPlace,
   readWholeList,
   ruleLine,
+  savedRuleNotice,
   searchChats,
   sendToChannel,
   stateWords,
@@ -35,6 +36,7 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
   type SavedRule,
+  type SavedRules,
 } from '@goodvibes/client-runtime';
 import { agentsNow } from '@goodvibes/client-runtime/agent-list';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
@@ -1457,12 +1459,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {
           const scope = args[3] === 'always' ? 'always' : 'workspace';
-          await ctx.client.call('permissions.rules.add', {
+          const answer = await ctx.client.call<SavedRules<SavedRule>>('permissions.rules.add', {
             scope,
             action: args[1],
             toolName: args[2],
             ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
           });
+          if (answer.saved?.remark) {
+            ctx.write(`${sanitizeDisplayText(savedRuleNotice(answer))}\n`);
+            return;
+          }
           const place = scope === 'always' ? 'everywhere' : projectPlace(ctx.cwd, ctx.client.getState());
           ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${sanitizeDisplayText(place)} from now on.\n`);
           return;
@@ -2258,7 +2264,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
         if (args[0] === 'route') {
-          const { node } = await callWithAutoEnable<{ node: { label: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+          const { node } = await callWithAutoEnable<{ node: ListedMachine | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
           ctx.write(machineForTaskLine(node));

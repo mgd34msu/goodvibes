@@ -636,6 +636,8 @@ why_kept() {
       echo "Refusing protected purge target (legacy v3 or home root): ${folder}"
       return
       ;;
+    # Not the system's, although the home folder of root and the drives of a desktop lie in folders of the system.
+    "${home}/"?*|"/run/media/"?*) ;;
     "/"|"/bin"|"/bin/"*|"/boot"|"/boot/"*|"/dev"|"/dev/"*|"/etc"|"/etc/"*|"/home"|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/opt"|"/opt/"*|"/proc"|"/proc/"*|"/root"|"/root/"*|"/run"|"/run/"*|"/sbin"|"/sbin/"*|"/sys"|"/sys/"*|"/tmp"|"/usr"|"/usr/"*|"/var"|"/var/"*|"/Users"|"/System"|"/System/"*|"/Applications"|"/Applications/"*|"/Library"|"/Library/"*|"/private"|"/private/etc"|"/private/etc/"*|"/private/tmp"|"/private/var"|"/private/var/"*)
       echo "Refusing protected system purge target: ${folder}"
       return

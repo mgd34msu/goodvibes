@@ -69,6 +69,7 @@ import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink
 import { branchLeftOf } from './orphaned-branches.ts';
 import { copyContextEdits, copyTurns, keysOfTurns, withNewName, type Renamed } from './model-conversation.ts';
 import { hasSameLevels, ownLevelsIn } from './session-level-overrides.ts';
+import { readGivenSettings, RunSettings, settingsOfRun, withGivenSettings, withSettingsOfRun, type GivenSettings } from './settings-of-run.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './unprompted-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 import { ReplyParts, type ReplyPart } from './reply-parts.ts';
@@ -393,8 +394,12 @@ export class SessionEngine {
     readonly turnId: string;
     readonly controller: AbortController;
     readonly explicitOwnerTurn: boolean;
+    /** Those of the run it is for. */
+    readonly settings?: GivenSettings | undefined;
     readonly startedAt: number;
   }>();
+  /** The settings of the runs that messages in the queue were sent by, by the ids of these messages. */
+  private readonly settingsOfQueued = new Map<string, GivenSettings>();
   private readonly leftReplies = new Map<string, LeftReply>();
   private readonly stops = new Map<string, number>();
   /** The turns that are being stopped for messages, with the ids of these messages. */
@@ -834,15 +839,16 @@ export class SessionEngine {
 
   /** Tells every open app the settings it shows on its pages, and that one has changed. */
   tellSettings(): void {
+    // All get the same. What a run has in front of it, only that one sees.
     this.sink.commit([{
-      event: {
+      event: withSettingsOfRun(undefined, () => ({
         type: 'settings.updated',
         permissionMode: this.permissionModeOf(undefined),
         autonomyLevel: this.policy.clampAutonomyLevel(this.getAutonomyLevel()),
         reasoningEffort: this.sink.getReasoningEffort(),
         defaultDriver: this.sink.getSetting<DriverId>('drivers.default', 'native'),
         providerDrivers: this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
-      },
+      })),
     }]);
   }
 
@@ -1124,6 +1130,7 @@ export class SessionEngine {
         createdAt: Date.now(),
       };
       this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
+      this.keepSettingsFor(item.id);
       this.held.get(sessionId)?.sent.push(item.id);
       // A person who writes here waits only for this chat, so its turn no longer waits for others.
       if (!beganByItself && this.sink.takeOutOfWorkLine(sessionId)) void this.drainOutbox();
@@ -1151,6 +1158,19 @@ export class SessionEngine {
     return { queued: false, messageId: userMessageId, turnId };
   }
 
+  /** What waits keeps the settings of the run that has sent it. */
+  private keepSettingsFor(queuedId: string): void {
+    const given = settingsOfRun()?.given();
+    if (given) this.settingsOfQueued.set(queuedId, given);
+  }
+
+  /** Begins what has waited with the settings that were kept for it, and not with those of what it has waited for. */
+  private beginQueued<T>(queuedId: string, begin: () => T): T {
+    const given = this.settingsOfQueued.get(queuedId);
+    this.settingsOfQueued.delete(queuedId);
+    return withSettingsOfRun(given && new RunSettings(given), begin);
+  }
+
   private placeOf(sessionId: string, after?: string | null): PlaceOfTurn {
     return this.elsewhere?.placeOf(sessionId, after) ?? HERE;
   }
@@ -1159,13 +1179,15 @@ export class SessionEngine {
   continueWork(
     sessionId: string,
     content: string,
-    { explicitOwnerTurn, beganByItself }: Pick<CutOffTurn, 'explicitOwnerTurn' | 'beganByItself'>,
+    { explicitOwnerTurn, beganByItself, settings }: Pick<CutOffTurn, 'explicitOwnerTurn' | 'beganByItself' | 'settings'>,
     continuation: TurnContinuation,
     happened?: MessageRecord['happened'],
   ): boolean {
     const session = this.sink.getSession(sessionId);
     if (session?.status !== 'idle' || session.activeTurnId || !this.mayTurnBegin(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
-    this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation, undefined, undefined, beganByItself, undefined, happened);
+    withSettingsOfRun(settings && new RunSettings(settings), () => this.startTurnInternal(
+      session, content, undefined, explicitOwnerTurn, undefined, continuation, undefined, undefined, beganByItself, undefined, happened,
+    ));
     return true;
   }
 
@@ -1226,7 +1248,9 @@ export class SessionEngine {
       this.elsewhere?.waits(session.id);
       return false;
     }
-    this.startTurnInternal(session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened, beginsBranch, place);
+    this.beginQueued(id, () => this.startTurnInternal(
+      session, content, id, false, attachments, undefined, undefined, undefined, false, undefined, happened, beginsBranch, place,
+    ));
     // When nothing goes on with it anywhere, what comes after it is next.
     if (place.at !== 'here') this.drainSessionQueue(session.id);
     return true;
@@ -1257,6 +1281,7 @@ export class SessionEngine {
       position: last ? last.position + 1 : 0,
       createdAt: Date.now(),
     }, request.attachments);
+    this.keepSettingsFor(messageId);
     this.held.get(sessionId)?.sent.push(messageId);
     return {};
   }
@@ -1290,6 +1315,7 @@ export class SessionEngine {
     };
     // The messages behind it move back in the same write.
     this.sink.enqueueQueuedMessage(item, attachments);
+    this.keepSettingsFor(item.id);
     this.instructions.set(sessionId, [...before.map(({ id }) => id), item.id]);
     this.held.get(sessionId)?.sent.push(item.id);
     const pausedTurn = this.pausedTurns.get(sessionId);
@@ -1327,6 +1353,7 @@ export class SessionEngine {
     const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
     if (!item) return false;
     this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
+    this.settingsOfQueued.delete(itemId);
     if (item.ownTurn) this.ownTurns?.dropped(itemId);
     return true;
   }
@@ -1339,10 +1366,12 @@ export class SessionEngine {
     }
     const turnId = session?.activeTurnId ?? (session?.status === 'suspended' ? this.sink.getActiveSuspension(sessionId)?.turnId : undefined);
     if (turnId && this.isSessionPaused?.(sessionId) && !this.pausedTurns.has(sessionId, turnId)) {
+      const { explicitOwnerTurn = false, settings } = this.activeAbortControllers.get(sessionId) ?? {};
       this.pausedTurns.set(sessionId, {
         turnId,
-        explicitOwnerTurn: this.activeAbortControllers.get(sessionId)?.explicitOwnerTurn ?? false,
+        explicitOwnerTurn,
         beganByItself: this.sink.hasBegunByItself(sessionId),
+        ...(settings ? { settings } : {}),
       });
     } else if (this.dropPausedTurn(sessionId)) {
       return true;
@@ -1633,6 +1662,7 @@ export class SessionEngine {
     );
 
     if (beginsBranch) this.onBranchBegins?.(session.id);
+    const settings = settingsOfRun()?.given();
     this.sink.commit(events, [
       {
         kind: 'run_turn',
@@ -1651,6 +1681,7 @@ export class SessionEngine {
           ...(options && options.length > 0 ? { options } : {}),
           ...(continuation ? { continuation } : {}),
           ...(ownTurn ? { ownTurn: ownTurn.reason } : {}),
+          ...(settings ? { settings } : {}),
         },
       },
     ]);
@@ -2318,11 +2349,11 @@ export class SessionEngine {
     const queued = this.sink.listQueued(sessionId);
     const pausedTurn = this.pausedTurns.get(sessionId);
     if (pausedTurn && (!pausedTurn.instructionId || !queued[0] || this.waitingInstructions(sessionId, queued)[0] !== queued[0])) {
-      const { explicitOwnerTurn, beganByItself } = pausedTurn;
-      this.startTurnInternal(
+      const { explicitOwnerTurn, beganByItself, settings } = pausedTurn;
+      withSettingsOfRun(settings && new RunSettings(settings), () => this.startTurnInternal(
         session, GO_ON_AFTER_PAUSE, undefined, explicitOwnerTurn, undefined, { continuesReply: false, crashes: 0 }, undefined, undefined, beganByItself, undefined,
         goingOn('The pause is over, and the reply goes on'),
-      );
+      ));
       return true;
     }
     for (const next of queued) {
@@ -2331,7 +2362,7 @@ export class SessionEngine {
       const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
       const ownTurn = this.ownTurns?.ready(sessionId, { messageId, driverId, reason, content: next.content });
       if (ownTurn) {
-        this.startTurnInternal(session, ownTurn.content, messageId, false, undefined, undefined, ownTurn);
+        this.beginQueued(messageId, () => this.startTurnInternal(session, ownTurn.content, messageId, false, undefined, undefined, ownTurn));
         return true;
       }
       this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId: messageId }, sessionId }]);
@@ -3389,7 +3420,8 @@ export class SessionEngine {
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
     const replyNow = (): string => this.replyNow(sessionId, turnId, assistantMessageId);
-    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
+    const settings = readGivenSettings(row.payload['settings']);
+    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, settings, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
     this.unstoredEnds.delete(turnKey);
 
@@ -3453,7 +3485,7 @@ export class SessionEngine {
           };
         }
       }
-      await executor({
+      await withGivenSettings(settings, () => executor({
         session,
         turnId,
         userMessageId,
@@ -3465,7 +3497,7 @@ export class SessionEngine {
         ...(continuation ? { continuation } : {}),
         ...(ownTurn ? { ownTurn } : {}),
         signal: controller.signal,
-      });
+      }));
       const wasStopped = controller.signal.aborted;
       return () => {
         const afterExec = this.sink.getSession(sessionId);

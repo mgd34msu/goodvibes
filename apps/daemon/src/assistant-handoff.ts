@@ -237,7 +237,7 @@ export class AssistantHandoff {
     return {
       project,
       machines: [{
-        nodeId, name: machineName(svc, nodeId), isThisOne: nodeId === svc.group.nodeId, isOn: svc.known.isOn(nodeId), projectId,
+        nodeId, name: machineName(svc, nodeId), isThisOne: nodeId === svc.group.nodeId, isOn: svc.known.isUp(nodeId), projectId,
         ...(lastOnAt === undefined ? {} : { lastOnAt }),
       }],
     };
@@ -383,7 +383,7 @@ export class AssistantHandoff {
    * that can't be done, and doesn't wait until it is there. `isWaiting` says whether it still waits for it.
    */
   async callFor(machine: Pick<ProjectMachine, 'nodeId' | 'name'>, title: string, isWaiting: () => boolean): Promise<string | undefined> {
-    if (this.daemon.live.clusterService?.known.isOn(machine.nodeId)) return `${machine.name} is on, but this machine can't reach it right now.`;
+    if (this.daemon.live.clusterService?.known.isUp(machine.nodeId)) return `${machine.name} is on, but this machine can't reach it right now.`;
     return this.call(machine, () => (isWaiting() ? [`more work for the agent "${title}"`] : []));
   }
 

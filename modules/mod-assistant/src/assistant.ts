@@ -1309,7 +1309,7 @@ export class Assistant {
     };
     const isTime = due.filter((item) => (this.momentOf(item) ?? NEVER) <= now || this.store.get<Brought>(BROUGHT, item.id)?.hasFailed);
     const prompt = briefing ? briefingPrompt(about, briefing.text) : [
-      lookPrompt(about),
+      lookPrompt(about, this.settings.briefingTime !== null),
       ...(withoutList ? [WITHOUT_LIST] : []),
       ...(missedBriefing ? [MISSED_BRIEFING] : []),
       ...(isTime.length > 0 ? [momentHasCome(isTime)] : []),

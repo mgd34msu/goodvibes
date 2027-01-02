@@ -18,6 +18,7 @@ import {
   VOICE_SETTINGS,
   type ProgramSwitch,
 } from '@goodvibes/contracts';
+import { lettersBetween, nearestName } from './nearest-name.ts';
 import { JUDGMENT_ADAPTER_KINDS } from '@goodvibes/judgment';
 import { EVENT_RETENTION_SETTING_KEYS } from './daemon-storage.ts';
 import { ALLOWED_ORIGINS_SETTING, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
@@ -114,19 +115,6 @@ const KNOWN: ReadonlyMap<string, SettingKind | undefined> = new Map<string, Sett
 /** What a program was last set to for its models, and what a plugin keeps for itself under its own name. */
 const ITS_OWN = /^(?:drivers\.[a-z0-9][a-z0-9:._-]*\.options|plugins\.[^.]+\..+)$/;
 
-/** How many letters have to be changed, added or left out to get from one name to the other. */
-function lettersBetween(a: string, b: string): number {
-  let row = Array.from({ length: b.length + 1 }, (_, at) => at);
-  for (const [i, letter] of [...a].entries()) {
-    const next = [i + 1];
-    for (let j = 0; j < b.length; j++) {
-      next.push(Math.min(next[j]! + 1, row[j + 1]! + 1, row[j]! + (letter === b[j] ? 0 : 1)));
-    }
-    row = next;
-  }
-  return row[b.length]!;
-}
-
 /** The only setting with a word like the last one of this name, such as `autonomy.level` for `permissions.autonmy`. */
 function withWordLike(typed: string): string | undefined {
   const word = typed.slice(typed.lastIndexOf('.') + 1);
@@ -156,10 +144,6 @@ export function valueInItsKind(key: string, stored: unknown): unknown {
 export function whyUnknownSetting(key: string): string | undefined {
   if (KNOWN.has(key) || (ITS_OWN.test(key) && !key.startsWith('plugins.catalog.'))) return undefined;
   const typed = key.trim().toLowerCase();
-  const [nearest] = [...KNOWN.keys()]
-    .map((name) => ({ name, letters: lettersBetween(typed, name.toLowerCase()) }))
-    .sort((a, b) => a.letters - b.letters);
-  const isNear = nearest && nearest.letters <= Math.max(2, Math.floor(typed.length / 3));
-  const meant = withWordLike(typed) ?? (isNear ? nearest.name : undefined);
+  const meant = withWordLike(typed) ?? nearestName(typed, KNOWN.keys());
   return `GoodVibes has no setting named "${key}".${meant ? ` Did you mean "${meant}"?` : ''}`;
 }

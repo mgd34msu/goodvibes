@@ -46,7 +46,7 @@ import {
   type WsMeshListeningInfo,
   type WsMeshPeerConfig,
 } from './mesh-transport.ts';
-import { createEphemeralClusterSecretStore, LEFT_REASON, SWITCHED_OFF } from './mesh-types.ts';
+import { createEphemeralClusterSecretStore, DisconnectedThereError, LEFT_REASON, SWITCHED_OFF } from './mesh-types.ts';
 import { ownAddresses } from './local-addresses.ts';
 import { AuthorityEntryIdSchema, MeshPeerIdSchema, MutableAuthorityKindSchema } from './schemas.ts';
 
@@ -370,6 +370,15 @@ export interface ListedMachine extends ClusterNodeRecord {
   readonly clockOff?: ClockOff;
 }
 
+/** What a machine has to have for a workflow step. */
+export interface StepNeeds {
+  readonly requiredCapabilities?: readonly string[] | undefined;
+  readonly excludeNodeIds?: readonly string[] | undefined;
+  /** How long ago a machine may have been heard of last. */
+  readonly staleAfterMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface ClusterServiceOptions {
   readonly nodeId?: string | undefined;
   readonly label?: string | undefined;
@@ -384,6 +393,8 @@ export interface ClusterServiceOptions {
 
 const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 const ADDRESSES_KIND = 'node.addresses';
+/** The user has disconnected the machine that hears this. It is the last thing that comes over the link. */
+const DISCONNECTING_KIND = 'node.disconnecting';
 const LEFT_LEAD_KEY = 'lead.left';
 /** Stays with one machine, and isn't spread among them like the others. */
 const ASSISTANT = providerSurface('custom', 'assistant');
@@ -429,6 +440,8 @@ export class ClusterService {
   readonly onMembers = new Set<() => void>();
   /** Called when something that the machine screens show has changed. */
   onChanged: (() => void) | undefined;
+  /** The machines that can take a workflow step with these needs now, the one to take first at the front. */
+  nodesForStep: ((step: StepNeeds) => Promise<readonly string[]>) | undefined;
   private readonly cards: AddressCards;
   private readonly workers: MemberWorkers;
   private readonly farewells: Farewells;
@@ -582,6 +595,7 @@ export class ClusterService {
       linked: () => this.connectedPeerIds(),
       answering: () => this.answeringPeerIds(),
       isHeard: (nodeId) => this.copies.isHeard('group', nodeId),
+      isRefusing: (nodeId) => this.links.isRefusing(nodeId),
     });
     this.clocks = new MachineClocks({
       nodeId: this.group.nodeId,
@@ -611,6 +625,7 @@ export class ClusterService {
       this.links.heard(env.senderId);
       this.earlier.receive(env);
       if (env.kind === ADDRESSES_KIND) this.cards.hear(env.payload);
+      if (env.kind === DISCONNECTING_KIND) this.links.closedByOther(env.senderId);
       // It may have said this before this machine slept, and be off since.
       if (this.links.isUnheard(env.senderId)) return;
       try {
@@ -871,6 +886,12 @@ export class ClusterService {
   }
 
   disconnectMeshPeer(peerId: string): void {
+    try {
+      // It may have no way to this machine, and would take it for one that is off.
+      if (this.hasLinkTo(peerId)) this.group.sendEnvelope(DISCONNECTING_KIND, {}, peerId);
+    } catch {
+      // This machine is just leaving its group. That one hears it when it connects to this one.
+    }
     this.links.close(peerId);
     this.wsMesh?.disconnectPeer(peerId);
   }
@@ -893,13 +914,20 @@ export class ClusterService {
     return this.coordinator.listNodes(staleAfterMs).map((listed) => {
       const clockOff = this.clocks.offOf(listed.id);
       const node = { ...listed, ...(clockOff ? { clockOff } : {}) };
+      if (node.id === this.group.nodeId) return node;
       if (!others.has(node.id)) return { ...node, hasToken: this.workers.hasToken(node.id) };
       if (this.isPeerReachableOnMesh(node.id)) return { ...node, isConnected: true };
-      if (this.known.isOn(node.id)) return { ...node, isConnected: false, isOn: true };
+      if (this.known.isUp(node.id)) return { ...node, isConnected: false, isOn: true };
       const lastOnAt = this.known.lastOnAt(node.id);
       const whyNoWake = this.known.whyNoWake(node.id);
       return { ...node, isConnected: false, isOn: false, ...(lastOnAt ? { lastOnAt } : {}), ...(whyNoWake ? { whyNoWake } : {}) };
     });
+  }
+
+  /** The machine that a workflow step with these needs would go to now. */
+  async machineForStep(step: StepNeeds): Promise<ListedMachine | null> {
+    const [first] = await this.nodesForStep?.(step) ?? [];
+    return this.listMachines().find(({ id }) => id === first) ?? null;
   }
 
   private tellNetworkCards(): void {
@@ -928,6 +956,7 @@ export class ClusterService {
       throw new Error(`${name} is in the group and stays in this list as long as it is. Turn off "Takes work from the others" to give it none.`);
     }
     const isRemoved = this.coordinator.removeNode(nodeId);
+    if (isRemoved) this.workers.dropToken(nodeId);
     this.tellChanged();
     return isRemoved;
   }
@@ -983,6 +1012,7 @@ export class ClusterService {
       if (others.has(nodeId)) continue;
       this.copies.forget(nodeId);
       this.rows.forgetMachine(nodeId);
+      this.workers.dropToken(nodeId);
       const tombstones = this.group.tombstonesOf(nodeId);
       if (tombstones[0]?.revoked?.reason !== LEFT_REASON) this.farewells.removed(nodeId, tombstones, this.links.addressesOf(nodeId));
     }
@@ -1058,6 +1088,8 @@ export class ClusterService {
     readonly waitingPeers: readonly string[];
     /** Those the user has disconnected here. They stay so until `cluster.mesh.connectPeer`. */
     readonly disconnectedPeers: readonly string[];
+    /** Those on which the user has disconnected this one, until it is connected there again. */
+    readonly disconnectedThere: readonly string[];
     readonly droppedOversizedFrames: number;
   } {
     const connectedPeers = this.connectedPeerIds();
@@ -1068,6 +1100,7 @@ export class ClusterService {
       connectedPeers,
       waitingPeers: this.links.waitingFor(connectedPeers),
       disconnectedPeers: this.links.closedPeers(),
+      disconnectedThere: this.links.closedPeersThere(connectedPeers),
       droppedOversizedFrames: this.wsMesh?.getDroppedOversizedFrames() ?? 0,
     };
   }
@@ -1248,12 +1281,12 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       ctx.registerRpc({
         method: 'cluster.routeJob',
         riskClass: 'read',
-        description: 'Select the healthiest online non-draining node matching required capabilities',
+        description: 'Say which machine a workflow step that needs these capabilities would go to now',
         inputSchema: z.object({
           requiredCapabilities: z.array(z.string()).optional(),
           staleAfterMs: z.number().int().positive().optional(),
         }).strict().optional(),
-        handler: async (p) => ({ node: getService().coordinator.routeJob({ ...p, excludeNodeIds: [getService().group.nodeId] }) }),
+        handler: async (p, call) => ({ node: await getService().machineForStep({ ...p, signal: call?.signal }) }),
       });
       ctx.registerRpc({
         method: 'cluster.removeNode',
@@ -1491,9 +1524,12 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           url: z.string().trim().min(1).optional(),
         }).strict(),
         handler: async (p) => {
-          await getService().connectMeshPeer(p);
+          const isDisconnectedThere = await getService().connectMeshPeer(p).then(() => false, (err: unknown) => {
+            if (err instanceof DisconnectedThereError) return true;
+            throw err;
+          });
           const { connectedPeers: peers } = getService().getMeshStatus();
-          return { connected: peers.includes(p.peerId), peers };
+          return { connected: peers.includes(p.peerId), peers, ...(isDisconnectedThere ? { isDisconnectedThere } : {}) };
         },
       });
       ctx.registerRpc({

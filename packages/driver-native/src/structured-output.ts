@@ -1,5 +1,5 @@
 /** The form in which a program wants an answer: what the model is told of it, and whether an answer has it. */
-import { firstChars } from '@goodvibes/contracts';
+import { firstChars, isTextFormat, matchesFormat } from '@goodvibes/contracts';
 import { fitsPattern, safeRegexOrWhy } from '@goodvibes/sandbox';
 
 export interface AnswerForm {
@@ -43,8 +43,10 @@ const plain = (value: unknown): string => JSON.stringify(value, (_key, part: unk
   return fields ? Object.fromEntries(Object.entries(fields).sort(([a], [b]) => (a < b ? -1 : 1))) : part;
 }) ?? '';
 
+const TYPES: readonly unknown[] = ['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'];
+
 const isOfType = (value: unknown, type: unknown): boolean =>
-  (type === 'integer' ? Number.isInteger(value) : typeOf(value) === type);
+  (type === 'integer' ? Number.isInteger(value) : !TYPES.includes(type) || typeOf(value) === type);
 
 const shown = (value: unknown): string => {
   const text = JSON.stringify(value) ?? '';
@@ -54,19 +56,50 @@ const shown = (value: unknown): string => {
 /** So many steps no schema and answer from a person need. */
 const MOST_STEPS = 1_000_000;
 
-class SchemaCheck {
-  #steps = 0;
+const allIn = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : Object.values(fieldsOf(value) ?? {}));
+
+/** What `$ref` stands for in a schema, by the place or the name it gives. Undefined when it isn't there. */
+class SchemaNames {
+  #names: Map<string, unknown> | undefined;
 
   constructor(readonly root: unknown) {}
 
-  #named(ref: string): unknown {
-    if (!ref.startsWith('#')) return undefined;
-    let found: unknown = this.root;
-    for (const part of ref.slice(1).split('/').slice(1)) {
-      const key = decodeURIComponent(part).replaceAll('~1', '/').replaceAll('~0', '~');
+  /** The parts of the schema that have a name of their own. */
+  #named(): ReadonlyMap<string, unknown> {
+    if (this.#names) return this.#names;
+    const names = new Map<string, unknown>();
+    const waiting = [this.root];
+    for (let part = waiting.pop(); part !== undefined; part = waiting.pop()) {
+      const { $id, $anchor } = fieldsOf(part) ?? {};
+      if (typeof $id === 'string') names.set($id.replace(/#$/, ''), part);
+      if (typeof $anchor === 'string') names.set(`#${$anchor}`, part);
+      waiting.push(...allIn(part));
+    }
+    this.#names = names;
+    return names;
+  }
+
+  find(ref: string): unknown {
+    const at = ref.indexOf('#');
+    const [name, place] = at < 0 ? [ref, ''] : [ref.slice(0, at), ref.slice(at + 1)];
+    let found: unknown = name ? this.#named().get(name) : this.root;
+    if (!place) return found;
+    if (!place.startsWith('/')) return this.#named().get(`#${place}`);
+    for (const part of place.split('/').slice(1)) {
+      const key = (/%(?![\da-f]{2})/i.test(part) ? part : decodeURIComponent(part)).replaceAll('~1', '/').replaceAll('~0', '~');
       found = Array.isArray(found) ? found[Number(key)] : fieldsOf(found)?.[key];
     }
     return found;
+  }
+}
+
+class SchemaCheck {
+  #steps = 0;
+  readonly #names: SchemaNames;
+
+  /** `withFormats`: a text has to have the `format` too, such as that of a date. */
+  constructor(root: unknown, readonly withFormats = false) {
+    this.#names = new SchemaNames(root);
   }
 
   /** What is wrong with a value, or nothing. */
@@ -82,7 +115,7 @@ class SchemaCheck {
       return Array.isArray(all) ? all : [];
     };
     const fits = (one: unknown): boolean => this.wrong(value, one, at) === undefined;
-    const named = typeof ref === 'string' ? this.wrong(value, this.#named(ref), at) : undefined;
+    const named = typeof ref === 'string' ? this.wrong(value, this.#names.find(ref), at) : undefined;
     if (named) return named;
 
     const { type } = schema;
@@ -113,19 +146,23 @@ class SchemaCheck {
   }
 
   #ofText(value: string, schema: Fields, at: string): string | undefined {
-    const { minLength, maxLength, pattern } = schema;
+    const { minLength, maxLength, pattern, format } = schema;
     if (typeof minLength === 'number' && [...value].length < minLength) return `${at} must have at least ${minLength} characters.`;
     if (typeof maxLength === 'number' && [...value].length > maxLength) return `${at} must have at most ${maxLength} characters.`;
+    if (this.withFormats && isTextFormat(format) && !matchesFormat(value, format)) return `${at} must have the format ${format}.`;
     if (typeof pattern !== 'string' || !pattern) return undefined;
     return fitsPattern(pattern, value) ? undefined : `${at} must match ${shown(pattern)}.`;
   }
 
   #ofNumber(value: number, schema: Fields, at: string): string | undefined {
-    const { minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf } = schema;
+    const { minimum, maximum, multipleOf } = schema;
+    // Older schemas say with true that the limit itself isn't allowed.
+    const above = schema['exclusiveMinimum'] === true ? minimum : schema['exclusiveMinimum'];
+    const below = schema['exclusiveMaximum'] === true ? maximum : schema['exclusiveMaximum'];
     if (typeof minimum === 'number' && value < minimum) return `${at} must be at least ${minimum}.`;
     if (typeof maximum === 'number' && value > maximum) return `${at} must be at most ${maximum}.`;
-    if (typeof exclusiveMinimum === 'number' && value <= exclusiveMinimum) return `${at} must be more than ${exclusiveMinimum}.`;
-    if (typeof exclusiveMaximum === 'number' && value >= exclusiveMaximum) return `${at} must be less than ${exclusiveMaximum}.`;
+    if (typeof above === 'number' && value <= above) return `${at} must be more than ${above}.`;
+    if (typeof below === 'number' && value >= below) return `${at} must be less than ${below}.`;
     if (typeof multipleOf !== 'number' || multipleOf <= 0) return undefined;
     // 0.3 is a multiple of 0.1, though not for a computer.
     const times = value / multipleOf;
@@ -133,11 +170,15 @@ class SchemaCheck {
   }
 
   #ofList(value: readonly unknown[], schema: Fields, at: string): string | undefined {
-    const { minItems, maxItems, uniqueItems, contains } = schema;
+    const { minItems, maxItems, uniqueItems, contains, minContains, maxContains } = schema;
     if (typeof minItems === 'number' && value.length < minItems) return `${at} must have at least ${minItems} entries.`;
     if (typeof maxItems === 'number' && value.length > maxItems) return `${at} must have at most ${maxItems} entries.`;
     if (uniqueItems === true && new Set(value.map(plain)).size < value.length) return `${at} must not have the same entry twice.`;
-    if (contains !== undefined && !value.some((one) => this.wrong(one, contains, at) === undefined)) return `${at} lacks an entry that "contains" asks for.`;
+    if (contains !== undefined) {
+      const count = value.filter((one) => this.wrong(one, contains, at) === undefined).length;
+      if (count < (typeof minContains === 'number' ? minContains : 1)) return `${at} lacks an entry that "contains" asks for.`;
+      if (typeof maxContains === 'number' && count > maxContains) return `${at} must have at most ${maxContains} of the entries that "contains" means.`;
+    }
     // Older schemas have the first entries under `items` and the rest under `additionalItems`.
     const isOlder = Array.isArray(schema['items']);
     const first: readonly unknown[] = Array.isArray(schema['items']) ? schema['items'] : Array.isArray(schema['prefixItems']) ? schema['prefixItems'] : [];
@@ -154,12 +195,21 @@ class SchemaCheck {
     const { minProperties, maxProperties, required, propertyNames, additionalProperties } = schema;
     if (typeof minProperties === 'number' && keys.length < minProperties) return `${at} must have at least ${minProperties} fields.`;
     if (typeof maxProperties === 'number' && keys.length > maxProperties) return `${at} must have at most ${maxProperties} fields.`;
-    const lacks = (needed: unknown): unknown => (Array.isArray(needed) ? needed.find((key) => typeof key === 'string' && !Object.hasOwn(value, key)) : undefined);
+    const lacks = (needed: unknown): string | undefined => {
+      const missing = Array.isArray(needed) ? needed.filter((key) => typeof key === 'string' && !Object.hasOwn(value, key)) : [];
+      return missing.length === 0 ? undefined : `${at} lacks the field${missing.length > 1 ? 's' : ''} ${missing.map(shown).join(', ')}`;
+    };
     const missing = lacks(required);
-    if (missing !== undefined) return `${at} lacks the field ${shown(missing)}.`;
-    for (const [key, needed] of Object.entries(fieldsOf(schema['dependentRequired']) ?? {})) {
-      const missingToo = Object.hasOwn(value, key) ? lacks(needed) : undefined;
-      if (missingToo !== undefined) return `${at} lacks the field ${shown(missingToo)}, which belongs to ${shown(key)}.`;
+    if (missing) return `${missing}.`;
+    // Older schemas have both under `dependencies`.
+    for (const keyword of ['dependentRequired', 'dependentSchemas', 'dependencies']) {
+      for (const [key, needed] of Object.entries(fieldsOf(schema[keyword]) ?? {})) {
+        if (!Object.hasOwn(value, key)) continue;
+        const missingToo = lacks(needed);
+        if (missingToo) return `${missingToo}, which ${shown(key)} needs.`;
+        const wrong = Array.isArray(needed) ? undefined : this.wrong(value, needed, at);
+        if (wrong) return wrong;
+      }
     }
     const known: Fields = fieldsOf(schema['properties']) ?? {};
     const patterns = Object.entries(fieldsOf(schema['patternProperties']) ?? {}).map(([pattern, one]) => ({ regex: safeRegexOrWhy(pattern), one }));
@@ -191,6 +241,55 @@ export function wrongBySchema(value: unknown, schema: unknown): string | undefin
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The same for somebody who relies on it: with the formats of texts, and with an error when it can't be found out. `name`
+ * is what the value is called in the answer. `notCheckedIn` says beforehand what this doesn't look at.
+ */
+export const whyNotBySchema = (value: unknown, schema: unknown, name: string): string | undefined => new SchemaCheck(schema, true).wrong(value, schema, name);
+
+/** The keywords that hold schemas: one, several in a list, or several by a name. */
+const ONE_SCHEMA = ['not', 'if', 'then', 'else', 'contains', 'propertyNames', 'additionalProperties', 'additionalItems', 'items'];
+const LISTED_SCHEMAS = ['allOf', 'anyOf', 'oneOf', 'prefixItems', 'items'];
+const NAMED_SCHEMAS = ['properties', 'patternProperties', 'dependentSchemas', 'dependencies', '$defs', 'definitions'];
+const OTHER_CHECKED = [
+  '$ref', 'type', 'const', 'enum', 'minLength', 'maxLength', 'pattern', 'format', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+  'minItems', 'maxItems', 'uniqueItems', 'minContains', 'maxContains', 'minProperties', 'maxProperties', 'required', 'dependentRequired',
+];
+/** These say something about a schema, and ask nothing of a value. */
+const NOTHING_TO_CHECK = [
+  '$schema', '$id', 'id', '$anchor', '$dynamicAnchor', '$recursiveAnchor', '$comment', '$vocabulary', 'title', 'description', 'default', 'example', 'examples',
+  'deprecated', 'readOnly', 'writeOnly', 'contentEncoding', 'contentMediaType', 'contentSchema',
+];
+const KNOWN = new Set([...ONE_SCHEMA, ...LISTED_SCHEMAS, ...NAMED_SCHEMAS, ...OTHER_CHECKED, ...NOTHING_TO_CHECK]);
+
+/** What `whyNotBySchema` doesn't look at in a schema, as it stands there. */
+export function notCheckedIn(schema: unknown): readonly string[] {
+  const names = new SchemaNames(schema);
+  const found = new Set<string>();
+  const seen = new Set<unknown>();
+  const waiting = [schema];
+  for (let one = waiting.pop(); one !== undefined; one = waiting.pop()) {
+    const fields = fieldsOf(one);
+    if (!fields || seen.has(fields)) continue;
+    seen.add(fields);
+    for (const [key, value] of Object.entries(fields)) {
+      const isMissing = key === '$ref' && typeof value === 'string' && names.find(value) === undefined;
+      const isUnreadable = key === 'pattern' && typeof value === 'string' && value !== '' && typeof safeRegexOrWhy(value) === 'string';
+      const isOtherFormat = key === 'format' && !isTextFormat(value);
+      if (isMissing || isUnreadable || isOtherFormat) found.add(`"${key}": ${shown(value)}`);
+      else if (key === 'type' && (Array.isArray(value) ? value : [value]).some((type) => !TYPES.includes(type))) found.add(`"${key}": ${shown(value)}`);
+      else if (!KNOWN.has(key)) found.add(`"${key}"`);
+      if (key === 'patternProperties') {
+        for (const pattern of Object.keys(fieldsOf(value) ?? {})) if (typeof safeRegexOrWhy(pattern) === 'string') found.add(`"${key}": ${shown(pattern)}`);
+      }
+      if (ONE_SCHEMA.includes(key) && !Array.isArray(value)) waiting.push(value);
+      if (LISTED_SCHEMAS.includes(key) && Array.isArray(value)) waiting.push(...value);
+      if (NAMED_SCHEMAS.includes(key)) waiting.push(...allIn(value));
+    }
+  }
+  return [...found];
 }
 
 /** Where the JSON of an answer can be: all of it, its last code block, or what stands between other words. */

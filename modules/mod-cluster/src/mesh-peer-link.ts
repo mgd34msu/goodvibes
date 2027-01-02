@@ -6,6 +6,8 @@ import {
   ALLOWED_MESH_HELLO_FRAME_KEYS,
   ASKS_THE_TIME,
   DEFAULT_PRE_AUTH_TIMEOUT_MS,
+  DISCONNECTED_KIND,
+  DisconnectedThereError,
   MAX_AUTH_FAILURES_PER_CONN,
   MAX_HELLO_REPLIES_PER_CONN,
   MAX_INBOUND_SOCKETS,
@@ -1514,7 +1516,7 @@ export class WsMeshTransport implements ClusterTransport {
                 }
                 if (!decision.deferClose) {
                   ws.data.authFailures += 1;
-                  if (decision.closeNow || ws.data.authFailures >= MAX_AUTH_FAILURES_PER_CONN) {
+                  if (ws.data.authFailures >= MAX_AUTH_FAILURES_PER_CONN) {
                     self.inboundSockets.delete(ws.data.connId);
                     try {
                       ws.close(1008, 'Authentication failed');
@@ -1872,7 +1874,7 @@ export class WsMeshTransport implements ClusterTransport {
           }
           const controlKind = classifyWireControlKind(ev.data);
           if (!state.authenticated && this.outboundAuthenticator !== null) {
-            if (controlKind === 'mesh.auth.ok') {
+            if (controlKind === 'mesh.auth.ok' || controlKind === DISCONNECTED_KIND) {
               let decision: OutboundAuthDecision;
               try {
                 decision = this.outboundAuthenticator({ expectedPeerId: peerId, raw: ev.data });
@@ -1900,7 +1902,7 @@ export class WsMeshTransport implements ClusterTransport {
                 this.notifyPeerAuthenticated(peerId);
                 return;
               }
-              cleanupFailedSocket(notTheOne());
+              cleanupFailedSocket(decision.isDisconnectedThere ? new DisconnectedThereError() : notTheOne());
               return;
             }
             // Before server identity auth completes, allow ONLY mesh.challenge (to complete mutual auth)
@@ -1938,7 +1940,7 @@ export class WsMeshTransport implements ClusterTransport {
             } else {
               return;
             }
-          } else if (controlKind === 'mesh.auth.ok') {
+          } else if (controlKind === 'mesh.auth.ok' || controlKind === DISCONNECTED_KIND) {
             return;
           }
           for (const fn of [...this.listeners]) {

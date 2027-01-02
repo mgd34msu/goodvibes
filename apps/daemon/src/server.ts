@@ -206,6 +206,7 @@ import { createForgeTools } from './forge-tools.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { IntoReplies } from './mid-reply-messages.ts';
 import { LeftCalls } from './background-call-recovery.ts';
+import { RunLoans } from './run-loans.ts';
 import { LentDevices } from './agent-device-grants.ts';
 import { AgentModels, isOfAgentModels } from './agent-models.ts';
 import { ModelChoices } from './model-choices.ts';
@@ -1809,7 +1810,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const usageHistory = new DaemonUsageHistory({
       dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, programAccounts,
-      resolveSessionCwd, sink,
+      resolveSessionCwd, sink, syncClusterSetting: authoritySync.syncClusterSetting,
       acpAgentName: (agentId) => daemonCtx.execution?.acpRegistry.getAgent(agentId)?.displayName,
     });
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
@@ -1866,6 +1867,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let programConversations: ProgramConversations | undefined;
     let programAdditions: ProgramAdditions | undefined;
     let leftCalls: LeftCalls | undefined;
+    let runLoans: RunLoans | undefined;
     let agentModels: AgentModels | undefined;
     let checkpointLists: CheckpointLists | undefined;
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
@@ -1956,6 +1958,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       get leftCalls() {
         return (leftCalls ??= new LeftCalls(daemonCtx));
+      },
+      get runLoans() {
+        return (runLoans ??= new RunLoans(daemonCtx));
       },
       get checkpointLists() {
         return (checkpointLists ??= new CheckpointLists(daemonCtx));
@@ -2330,6 +2335,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       deviceRequests.tellCutOff();
       workflowCalls.tellAllCutOff((sessionId, text) => cutOffWork.addResult(sessionId, text));
       cutOffWork.continueAfterStart(cutOffTurns);
+      daemonCtx.runLoans.goOnAfterStart();
       deviceRequests.endUnwaited();
       void engine.startOutboxDrain();
       for (const s of sink.listSessions()) {

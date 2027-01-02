@@ -473,10 +473,10 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       // Invalid --schema response returns exit 1 with stopReason: 'schema_error'
       let schemaBadOut = '';
       expect(await runCli({
-        argv: ['run', 'give json', '--standalone', '--output=json', '--schema', '{"type":"object","required":["answer"]}'],
+        argv: ['run', 'give json', '--standalone', '--output=json', '--schema', '{"type":"object","properties":{"answer":{"type":"number"}}}'],
         cwd: dir,
         stdout: (s) => { schemaBadOut += s; },
-        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"wrong":1}')] },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"answer":"42"}')] },
       })).toBe(1);
       expect(JSON.parse(schemaBadOut).stopReason).toBe('schema_error');
 

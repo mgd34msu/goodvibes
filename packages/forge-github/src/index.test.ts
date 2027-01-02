@@ -229,9 +229,9 @@ describe('forge-github', () => {
   test('round-3 guard: commit and push reject system roots and GoodVibes product home via assertSafeWorkspaceDir (#5)', async () => {
     const svc = new GitHubForgeService({ token: 'gh-test' });
     const gvHome = join(homedir(), '.goodvibes', 'v4');
-    await expect(svc.commit('/etc', 'nope')).rejects.toThrow(/Refused to use system root/i);
+    await expect(svc.commit('/etc', 'nope')).rejects.toThrow(/is a system folder/i);
     await expect(svc.commit(gvHome, 'nope')).rejects.toThrow(/Refused access to GoodVibes product home/i);
-    await expect(svc.push('/etc', 'origin', 'main')).rejects.toThrow(/Refused to use system root/i);
+    await expect(svc.push('/etc', 'origin', 'main')).rejects.toThrow(/is a system folder/i);
     await expect(svc.push(gvHome, 'origin', 'main')).rejects.toThrow(/Refused access to GoodVibes product home/i);
   });
 
@@ -961,7 +961,7 @@ describe('createForgeGitHubModule RPC surface', () => {
 
       // Workspace root & safety validation
       await expect(rpcs.get('github.push')!.invoke({ cwd: '/etc', remote: 'origin', branch: 'main' })).rejects.toThrow(
-        /Refused to use system root/i,
+        /is a system folder/i,
       );
       await expect(rpcs.get('github.push')!.invoke({ cwd: work, remote: 'origin', branch: 'main' })).rejects.toThrow(
         'GoodVibes doesn\'t push to "origin": its address is a folder on this computer',

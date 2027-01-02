@@ -112,6 +112,7 @@ import type { FormerSummaries } from './legacy-summary-migration.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { IntoReplies } from './mid-reply-messages.ts';
 import type { LeftCalls } from './background-call-recovery.ts';
+import type { RunLoans } from './run-loans.ts';
 import type { LentDevices } from './agent-device-grants.ts';
 import type { AgentModels } from './agent-models.ts';
 import type { ModelChoices } from './model-choices.ts';
@@ -341,6 +342,8 @@ export interface ActiveDriverSessionEntry {
    * what the user wrote into a reply and the program hasn't shown that it has read.
    */
   untold?: readonly string[] | undefined;
+  /** The summaries its conversation began with, in place of what they stand for. */
+  begunWith?: readonly string[] | undefined;
   /** The message the program's newest turn began with; `seenThrough` ends that turn. */
   turnMessageId?: string | undefined;
   /** Which instructions of GoodVibes and the user the program's conversation holds. */
@@ -646,6 +649,7 @@ export interface DaemonContext {
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
   readonly leftCalls: LeftCalls;
+  readonly runLoans: RunLoans;
   readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;

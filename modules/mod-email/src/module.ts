@@ -378,7 +378,7 @@ export function createEmailModule(
           subject: z.string().min(1),
           body: z.string(),
           from: z.string().min(1).optional()
-            .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
+            .describe('Address or label of the account to send from. Without it an answer goes out from the account its mail came to, and any other mail from the mailbox set up in the settings or the only account that can send. With several accounts and none in the settings, name one.'),
           repliesTo: z.string().min(1).optional()
             .describe('When this answers a mail: the ID of that mail from email_list, so that both stay in one conversation.'),
           files: z.array(z.string().min(1)).optional()
@@ -399,7 +399,9 @@ export function createEmailModule(
           const { from, files: paths = [], ...mail } = input as {
             to: string; subject: string; body: string; from?: string; repliesTo?: string; files?: readonly string[];
           };
-          const accountId = from ? await svc.senderNamed(from) : undefined;
+          const accountId = from ? await svc.senderNamed(from)
+            : mail.repliesTo === undefined ? undefined
+              : await svc.accountToAnswerFrom(mail.repliesTo);
           const files: Array<NamedFile | OpenedFile> = [];
           try {
             for (const path of new Set(paths)) {

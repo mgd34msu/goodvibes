@@ -2945,6 +2945,21 @@ export class EmailService {
     );
   }
 
+  /**
+   * The id of the account an answer goes out from when none is named: the one the answered mail came to. Undefined for
+   * the mailbox set up in the settings, and when that mailbox is not connected any more.
+   */
+  async accountToAnswerFrom(mailId: string): Promise<string | undefined> {
+    const { accountId = 'default' } = this.answeredMail(mailId);
+    const account = accountId === 'default' ? null : this.accounts.getAccount(accountId);
+    if (!account) return undefined;
+    if (canSendMail(account)) return accountId;
+    const configured = await this.configuredSender();
+    const able = [...(configured?.address ? [configured.address] : []), ...this.accounts.listAccounts().filter(canSendMail).map(describeAccount)];
+    throw new Error(`The mail came to ${describeAccount(account)}, which cannot send: its SMTP server is missing.${
+      able.length > 0 ? ` Name the account to answer from: ${able.join(', ')}.` : ''}`);
+  }
+
   /** The connected account a mail belongs to, in words; undefined for the mailbox set up in the settings. */
   accountOf(mail: EmailMessageRecord): string | undefined {
     const account = mail.accountId && mail.accountId !== 'default' ? this.accounts.getAccount(mail.accountId) : null;

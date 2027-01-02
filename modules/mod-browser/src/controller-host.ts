@@ -199,6 +199,10 @@ export interface BrowserControllerHost {
     excludePrimaryTargetId?: string,
   ): string[];
   storePage(page: BrowserPageSession): void;
+  /** Closes a page, and tells `why` in a sentence when it is used after that. */
+  closeBecause(pageId: string, why: string): void;
+  /** The site of this page has not answered yet. `untilKnown` ends once it is known what became of it. */
+  comesLate(pageId: string, untilKnown: Promise<void>): void;
   /** Something is new about a page that the windows onto it show beside it. */
   pageNoted(pageId: string): void;
   /** A page is closed. `openedBy` is the page that had opened its tab. */

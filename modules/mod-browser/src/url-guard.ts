@@ -335,6 +335,8 @@ export interface BrowserPageSession {
   readonly textLength?: number | undefined;
   /** Only its beginning had arrived when it was opened. */
   readonly wasArriving?: boolean | undefined;
+  /** For one that was read without the browser, as that could not load it: why, in a sentence. */
+  readonly whyNotInBrowser?: string | undefined;
   readonly backend: 'cdp' | 'fetch';
   readonly updatedAt: number;
 }

@@ -5,7 +5,7 @@ import { ASK_USER_TOOL } from '@goodvibes/contracts/browser-view';
 import { UserHasBrowserError, WAS_BUSY, WAS_THERE, type AgentStep } from './browser-views.ts';
 import type { HistoryAnswer } from './controller-secrets.ts';
 import { BrowserController } from './controller.ts';
-import { describeActionReport, MAX_FOLLOWS_MS } from './opened-tabs.ts';
+import { describeActionReport, MAX_FOLLOWS_MS, NOT_ANSWERED } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
 import { FileInsteadError } from './page-downloads.ts';
 import { showText, STILL_ARRIVING, type PageView } from './page-view.ts';
@@ -47,6 +47,8 @@ async function readPage(ctrl: BrowserController, { pageId, ...view }: { readonly
     detail: shown.detail,
   };
 }
+
+const STILL_SILENT = 'The site has not answered for a minute, so there is nothing to see on the page yet. Another browser_snapshot waits for it again. Or go on without this page.';
 
 const savedName = z.string().trim().min(1).describe('The name of a password or another text that the user has saved, in place of `text`');
 
@@ -193,9 +195,16 @@ export function createBrowserModule(
         const isTheirs = (): boolean => !isRead && (before?.wasBusy === true || now.was?.wasBusy === true);
         const doStep = async (): Promise<ToolAnswer> => {
           if (pageId === undefined) return ctrl.views.inStep(now, () => act(ctrl, sessionId));
+          const whyClosed = ctrl.whyClosed(pageId, sessionId);
+          if (whyClosed !== undefined) return { output: whyClosed, isError: true };
           ctrl.assertPageOwnedBySession(pageId, sessionId);
           ctrl.views.agentIsAt(chat, pageId);
-          await ctrl.untilAnswered(pageId, toolCtx);
+          if (!await ctrl.untilAnswered(pageId, toolCtx)) {
+            if (!isRead) throw new Error(`Nothing was done. ${STILL_SILENT}`);
+            return { output: STILL_SILENT, detail: 'The site has not answered yet' };
+          }
+          const whyClosedNow = ctrl.whyClosed(pageId, sessionId);
+          if (whyClosedNow !== undefined) return { output: whyClosedNow, isError: true };
           await ctrl.views.isAtWork(pageId);
           if (!isTheirs()) {
             const answer = await ctrl.views.inStep(now, () => act(ctrl, sessionId)).catch((err: unknown) => {
@@ -264,13 +273,13 @@ export function createBrowserModule(
         riskClass: 'admin',
         description: 'Open a web URL safely, also one without https:// as people type it, and record session external exposure',
         inputSchema: z.object({ url: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const ctrl = assertActive();
           const sid = chats.ofCall(p.sessionId);
           const since = performance.now();
-          return ctrl.openForUser(asAddress(p.url), sid).catch(async (err: unknown) => {
+          return ctrl.openForUser(asAddress(p.url), sid, call?.signal).catch(async (err: unknown) => {
             if (!(err instanceof FileInsteadError)) throw err;
-            await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS });
+            await ctrl.downloads.settled(sid ?? '', { since, until: performance.now() + MAX_FOLLOWS_MS, stop: call?.signal });
             throw new Error(`${err.message} ${ctrl.downloads.saidOf(sid ?? '', since)}`.trim(), { cause: err });
           });
         },
@@ -475,13 +484,13 @@ export function createBrowserModule(
           ctrl.views.agentIsAt(sessionId ?? '', page.pageId);
           await ctrl.views.isAtWork(page.pageId);
           const readOnlyNote = page.backend === 'fetch'
-            ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${ctrl.whyNoBrowser()}`
+            ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${ctrl.whyNoBrowser(page.pageId)}`
             : '';
           const length = page.textLength ?? 0;
           const restNote = length > page.textExcerpt.length
             ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
             : '';
-          const arrivingNote = page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
+          const arrivingNote = ctrl.isUnanswered(page.pageId) ? `\n\n${NOT_ANSWERED}` : page.wasArriving ? `\n\n${STILL_ARRIVING}` : '';
           const users = ctrl.describeOpenPages(sessionId, true);
           const usersNote = users && `\n\nThe user has opened these pages in this browser. You can use them too, by their page IDs, when it is about them:${users}`;
           return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${arrivingNote}${describeActionReport({ box: ctrl.openBox(page.pageId, sessionId), notes: ctrl.notesOf(page.pageId, sessionId) })}${usersNote}`, detail: page.title || page.url };

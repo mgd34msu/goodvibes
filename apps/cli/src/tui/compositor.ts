@@ -21,6 +21,7 @@ import {
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
+import { KITTY_KEYS, shortcutKey, TILDE_KEYS, withoutNumberPad } from './keyboard.ts';
 import type { MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './keypress-guard.ts';
@@ -140,55 +141,6 @@ function parseCsiModifierFlags(modToken: string | undefined): {
   };
 }
 
-const KITTY_PUA_KEY_MAP: Readonly<Record<number, string>> = {
-  57348: 'insert',
-  57349: 'delete',
-  57350: 'left',
-  57351: 'right',
-  57352: 'up',
-  57353: 'down',
-  57354: 'pageup',
-  57355: 'pagedown',
-  57356: 'home',
-  57357: 'end',
-  57364: 'f1',
-  57365: 'f2',
-  57366: 'f3',
-  57367: 'f4',
-  57368: 'f5',
-  57369: 'f6',
-  57370: 'f7',
-  57371: 'f8',
-  57372: 'f9',
-  57373: 'f10',
-  57374: 'f11',
-  57375: 'f12',
-  57414: 'return',
-};
-
-const TILDE_KEY_MAP: Readonly<Record<number, string>> = {
-  1: 'home',
-  2: 'insert',
-  3: 'delete',
-  4: 'end',
-  5: 'pageup',
-  6: 'pagedown',
-  7: 'home',
-  8: 'end',
-  11: 'f1',
-  12: 'f2',
-  13: 'f3',
-  14: 'f4',
-  15: 'f5',
-  17: 'f6',
-  18: 'f7',
-  19: 'f8',
-  20: 'f9',
-  21: 'f10',
-  23: 'f11',
-  24: 'f12',
-};
-
 /**
  * Stateful raw-stdin ANSI sequence & bracketed-paste decoder.
  * Decodes legacy VT/xterm sequences, Kitty keyboard protocol (CSI-u), xterm
@@ -201,8 +153,7 @@ const CONTROL_STRING_INTRODUCERS = new Set([']', 'P', '_', '^', 'X']);
 const AMBIGUOUS_ESC_PREFIXES = new Set([']', 'P', '_', '^', 'X', '[', 'O']);
 
 function decodeAltPrefixKey(ch: string): Extract<TerminalEvent, { kind: 'key' }> {
-  const isUpper = ch >= 'A' && ch <= 'Z';
-  return makeKeyEvent(isUpper ? ch.toLowerCase() : ch, { alt: true, shift: isUpper });
+  return makeKeyEvent(shortcutKey(ch), { alt: true, shift: ch !== ch.toLowerCase() });
 }
 
 function looksLikeControlStringPayload(introducer: string, rest: string): boolean {
@@ -693,9 +644,12 @@ export class TerminalInputDecoder {
           const baseBtn = rawBtn & 0b11;
           const isWheel = (rawBtn & 64) !== 0;
           const isMotion = (rawBtn & 32) !== 0;
-          if (isWheel) {
-            if ((rawBtn & 1) === 0) events.push({ kind: 'mouse_wheel', direction: 'up' });
-            else events.push({ kind: 'mouse_wheel', direction: 'down' });
+          const isSideButton = (rawBtn & 128) !== 0;
+          const isSideways = isWheel && baseBtn > 1;
+          if (isSideButton || isSideways) {
+            // Nothing is done with these
+          } else if (isWheel) {
+            events.push({ kind: 'mouse_wheel', direction: baseBtn === 0 ? 'up' : 'down' });
           } else {
             const kind = suffix === 'm' ? 'mouse_up' : isMotion ? 'mouse_drag' : 'mouse_down';
             events.push({
@@ -758,7 +712,7 @@ export class TerminalInputDecoder {
             }
             const charCode = modifyOtherKeys
               ? Number.parseInt(parts[2] ?? '0', 10)
-              : Number.parseInt(keyCodes[0] ?? '0', 10);
+              : withoutNumberPad(Number.parseInt(keyCodes[0] ?? '0', 10));
 
             // Normalize printable CSI-u / modifyOtherKeys text when only Shift / Lock modifiers are set
             if (((mod.modValue - 1) & 0b111110) === 0) {
@@ -806,10 +760,13 @@ export class TerminalInputDecoder {
             else if (charCode === 27) logicalName = 'escape';
             else if (charCode === 127 || charCode === 8) logicalName = 'backspace';
             else if (charCode === 32) logicalName = 'space';
-            else if (final === 'u' && KITTY_PUA_KEY_MAP[charCode]) logicalName = KITTY_PUA_KEY_MAP[charCode];
-            else if (charCode >= 32 && charCode <= 126) {
-              const rawCh = String.fromCharCode(charCode);
-              logicalName = charCode >= 65 && charCode <= 90 ? rawCh.toLowerCase() : rawCh;
+            else if (final === 'u' && KITTY_KEYS[charCode]) logicalName = KITTY_KEYS[charCode];
+            else if (isPrintableCodePoint(charCode)) {
+              const usCode = Number.parseInt(keyCodes[2] ?? '', 10);
+              logicalName = shortcutKey(
+                String.fromCodePoint(charCode),
+                usCode > 32 && usCode < 127 ? String.fromCharCode(usCode) : undefined,
+              );
             }
             if (logicalName) {
               events.push(makeKeyEvent(logicalName, { ctrl: mod.ctrl, alt: mod.alt, shift: mod.shift }));
@@ -833,7 +790,7 @@ export class TerminalInputDecoder {
           else if (final === 'S') events.push(makeKeyEvent('f4', modOpts));
           else if (final === '~') {
             const code = Number.parseInt(parts[0] ?? '0', 10);
-            const mapped = TILDE_KEY_MAP[code];
+            const mapped = TILDE_KEYS[code];
             if (mapped) events.push(makeKeyEvent(mapped, modOpts));
           }
           continue;
@@ -883,19 +840,11 @@ export class TerminalInputDecoder {
           data = data.slice(2);
           continue;
         }
-        // Alt+<letter> (preserve shift for uppercase letters)
-        if (/^[a-zA-Z]$/.test(data[1]!)) {
-          const ch = data[1]!;
-          const isUpper = ch >= 'A' && ch <= 'Z';
-          events.push(makeKeyEvent(ch.toLowerCase(), { alt: true, shift: isUpper }));
-          data = data.slice(2);
-          continue;
-        }
-        // Alt+<digit or printable punctuation> (excluding `[` and `O` handled above)
-        const nextCode = data.charCodeAt(1);
-        if (nextCode >= 0x20 && nextCode <= 0x7e && data[1] !== '[' && data[1] !== 'O') {
-          events.push(makeKeyEvent(data[1]!, { alt: true }));
-          data = data.slice(2);
+        // Alt+<letter, digit or sign> (`[` and `O` are handled above)
+        const next = String.fromCodePoint(data.codePointAt(1)!);
+        if (next !== '[' && next !== 'O' && isPrintableCodePoint(data.codePointAt(1)!)) {
+          events.push(decodeAltPrefixKey(next));
+          data = data.slice(1 + next.length);
           continue;
         }
         events.push({ kind: 'key', name: 'escape' });

@@ -1152,8 +1152,8 @@ interface ClientRpcCallSite {
 const CLIENT_RPC_HELPER_METHOD_ARG_INDEX: Readonly<Record<string, number>> = {
   callWithStepUp: 0,
   runStepUpAwareRemoteRpc: 0,
-  ensureModuleRpc: 2,
-  callWithAutoEnable: 2,
+  askModule: 2,
+  callModule: 1,
   callAutoEnableRpc: 2,
 };
 

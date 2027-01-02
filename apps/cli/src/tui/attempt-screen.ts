@@ -167,7 +167,7 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     if (why) return { title, lines: [{ text: why }], rows: [] };
     return {
       title,
-      lines: [{ text: aboutTaking(attempt) }],
+      lines: [{ text: aboutTaking(attempt, this.from.attempts) }],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         { id: 'take', label: 'Take It', decides: true, run: () => this.take(attempt) },

@@ -356,17 +356,17 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
         riskClass: 'write',
-        description: 'Merge worktree if present, select the winning Best-of-N attempt, clean up losing worktrees, and complete the contract',
+        description: 'Take an attempt: merge its worktree if it has one, complete the contract, stop its other attempts, and remove the worktrees of all of them with their branches. A worktree with files that are in no commit stays',
         inputSchema: z.object({
           contractId: z.string().min(1),
           attemptId: z.string().min(1),
           decisionId: z.string().optional(),
           projectPath: z.string().min(1).optional(),
         }),
-        handler: async (p) => assertActive().pickWinnerWithMerge(p.contractId, p.attemptId, {
-          decisionId: p.decisionId,
-          projectPath: p.projectPath,
-        }),
+        handler: async (p) => {
+          const taken = await assertActive().pickWinnerWithMerge(p.contractId, p.attemptId, { decisionId: p.decisionId, projectPath: p.projectPath });
+          return shouldStripPaths() ? redactValue(taken, 'export', buildHostExportRedactionContext()) : taken;
+        },
       });
       ctx.registerRpc({
         method: 'contracts.run',
@@ -516,6 +516,7 @@ export function createContractsModule(
                   worktreePath: provisionedWorktree.worktreePath,
                   branchName: provisionedWorktree.branchName,
                   force: true,
+                  because: 'the attempt could not be started',
                 }).catch(() => {});
               }
               if (!disposed && gen === generation) {

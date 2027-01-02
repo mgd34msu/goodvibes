@@ -122,23 +122,36 @@ export function whyNotTaken(
   return attempt.verificationStatus === 'failed' && attempt.criteriaCheck !== 'unmet' ? 'It failed, so it can\'t be taken.' : undefined;
 }
 
-/** What is asked before an attempt is taken. */
-export function aboutTaking({ label, driverId, criteriaCheck }: Pick<ContractAttemptState, 'label' | 'driverId' | 'criteriaCheck'>): string {
-  const judged = criteriaCheck === 'unmet' ? 'The Judge says that it doesn\'t do what the contract asks. ' : '';
-  return `${judged}The changes of "${label}" (${nameOfProgram(driverId)}) go into your project, and the contract is finished.`;
+/** What is asked before an attempt is taken. `attempts` are those of its contract. */
+export function aboutTaking(
+  { id, label, driverId, criteriaCheck, branchName }: Pick<ContractAttemptState, 'id' | 'label' | 'driverId' | 'criteriaCheck' | 'branchName'>,
+  attempts: readonly Pick<ContractAttemptState, 'id' | 'label' | 'sessionId' | 'verificationStatus' | 'isChecking' | 'branchName'>[],
+): string {
+  const name = `"${label}" (${nameOfProgram(driverId)})`;
+  const atWork = attempts.filter((one) => one.id !== id && one.sessionId !== undefined && one.verificationStatus === 'pending' && !one.isChecking);
+  const withBranch = attempts.filter((one) => one.branchName !== undefined).length;
+  return [
+    criteriaCheck === 'unmet' ? 'The Judge says that it doesn\'t do what the contract asks.' : '',
+    `${branchName === undefined ? `What ${name} did is the result` : `The changes of ${name} go into your project`}, and the contract is finished.`,
+    atWork.length > 0 ? `${atWork.map((one) => `"${one.label}"`).join(', ')} ${atWork.length === 1 ? 'is' : 'are'} still at work and will be stopped.` : '',
+    branchName === undefined ? '' : withBranch > 1
+      ? `Then the worktrees of ${withBranch === 2 ? 'both' : `all ${withBranch}`} attempts are deleted with their branches, except one with files that are in no commit. Files that Git ignores don't count. The chats go on in the project.`
+      : 'Then its worktree is deleted with its branch, unless files in it are in no commit. Files that Git ignores don\'t count. Its chat goes on in the project.',
+  ].filter(Boolean).join(' ');
 }
 
 const CONFLICTS_NAMED = 5;
 
 /** Takes an attempt, which merges its changes and finishes the contract. Throws when that fails. */
 export async function takeAttempt(client: Pick<GoodVibesClient, 'call'>, contractId: string, { id, label }: Pick<ContractAttemptState, 'id' | 'label'>): Promise<string> {
-  const { ok, conflicted, conflictFiles = [], error } = await client.call<{
+  const { ok, conflicted, conflictFiles = [], error, keptWorktrees = [] } = await client.call<{
     readonly ok?: boolean | undefined;
     readonly conflicted?: boolean | undefined;
     readonly conflictFiles?: readonly string[] | undefined;
     readonly error?: string | undefined;
+    readonly keptWorktrees?: readonly string[] | undefined;
   }>('contracts.attempts.pickWinner', { contractId, attemptId: id });
-  if (ok === true) return `${label} is taken, and the contract is finished.`;
+  if (ok === true) return [`${label} is taken, and the contract is finished.`, ...keptWorktrees].join(' ');
   const more = conflictFiles.length - CONFLICTS_NAMED;
   const files = conflicted && conflictFiles.length > 0
     ? ` (${conflictFiles.slice(0, CONFLICTS_NAMED).join(', ')}${more > 0 ? ` and ${more} more` : ''})`

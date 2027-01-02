@@ -92,8 +92,8 @@ export async function contractsInProject(
         ? { ok: true, mergeCommitSha: merged.mergedCommit }
         : { ok: false, conflicted: merged.conflictFiles.length > 0, conflictFiles: merged.conflictFiles, error: merged.error };
     },
-    removeWorktree: async ({ worktreePath, branchName, force = true }) => {
-      await removeManagedWorktree(project, worktreePath, { deleteBranch: true, branchName, force });
+    removeWorktree: async ({ worktreePath, branchName, force }) => {
+      await removeManagedWorktree(project, worktreePath, { deleteBranch: true, branchName, force, forceDeleteBranch: true });
       removed.push(worktreePath);
     },
     ...options.provisioner,

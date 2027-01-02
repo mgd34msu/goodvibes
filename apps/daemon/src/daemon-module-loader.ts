@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
@@ -114,6 +115,7 @@ import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { isRemoteAccessOn } from './remote-access-state.ts';
+import { chatsIn, goOnInProject } from './removed-worktree-chats.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentCopyRpcs, registerAgentModelRpcs } from './rpc-agent-models.ts';
@@ -275,7 +277,7 @@ export function createContractWorktreeTools(deps: {
             ok: false,
             conflicted: false,
             conflictFiles: [],
-            error: `The branch ${input.branchName} changed after its check. Check it again, then take it.`,
+            error: `The branch ${input.branchName} changed just now. Take the attempt again: it is checked first then.`,
           };
         }
       }
@@ -298,7 +300,8 @@ export function createContractWorktreeTools(deps: {
       await removeManagedWorktree(input.projectPath, input.worktreePath, {
         deleteBranch: true,
         branchName: input.branchName,
-        force: input.force ?? true,
+        force: input.force,
+        forceDeleteBranch: true,
         requireOsContainment: requireGitOsContainment,
       });
       void codeIndexes.removeGone().catch(() => {});
@@ -739,7 +742,18 @@ export function populateOptInCatalog(deps: {
       },
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
-    contractWorktreeProvisioner,
+    contractWorktreeProvisioner: {
+      ...contractWorktreeProvisioner,
+      removeWorktree: async (input) => {
+        const chats = chatsIn(sink, input.worktreePath);
+        try {
+          await contractWorktreeProvisioner.removeWorktree(input);
+        } finally {
+          // The folder can be gone while its branch could not be deleted.
+          if (!existsSync(input.worktreePath)) await goOnInProject(daemonCtx, chats, input.because);
+        }
+      },
+    },
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;

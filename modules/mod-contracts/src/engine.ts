@@ -1016,6 +1016,7 @@ export class ContractEngine {
       captureContractVerificationSnapshot: (contractId) => this.captureContractVerificationSnapshot(contractId),
       matchesContractVerificationSnapshot: (contractId, snapshot) => this.matchesContractVerificationSnapshot(contractId, snapshot),
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
+      isSessionAtWork: (sessionId) => this.isSessionAtWork(sessionId),
       checkAgain: ({ id, sessionId }) => {
         if (this.isSessionAtWork(sessionId)) return false;
         void this.checkAgain([id]);

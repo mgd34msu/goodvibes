@@ -339,7 +339,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
       <ConfirmDialog
         open={confirmPick !== null}
         title="Take This Attempt?"
-        message={confirmPick ? aboutTaking(confirmPick) : ''}
+        message={confirmPick ? aboutTaking(confirmPick, attempts) : ''}
         confirmLabel="Take It"
         onCancel={() => setConfirmPick(null)}
         onConfirm={async () => {

@@ -9,7 +9,8 @@ test('only the work that was checked comes into the project', async () => {
   const { engine, project, removed, contract, attempt, ends, end } = await contractsInProject();
   try {
     const payments = contract();
-    const [taken, other] = [await attempt(payments, { 'pay.txt': 'paid\n' }), await attempt(payments, { 'other.txt': 'x\n' })];
+    const [taken, other, unsaved] = [await attempt(payments, { 'pay.txt': 'paid\n' }), await attempt(payments, { 'other.txt': 'x\n' }), await attempt(payments, { 'mine.txt': 'x\n' })];
+    await ends(other);
     const checked = await ends(taken, 'I made pay.txt.');
     expect(checked).toMatchObject({ verificationStatus: 'passed', answer: 'I made pay.txt.', diffStat: expect.stringContaining('pay.txt') });
     // What its agent left uncommitted is part of its work too.
@@ -22,11 +23,14 @@ test('only the work that was checked comes into the project', async () => {
     expect(existsSync(join(project, 'pay.txt'))).toBe(false);
 
     expect(await ends(taken)).toMatchObject({ verificationStatus: 'passed' });
-    expect(await engine.pickWinnerWithMerge(payments.id, taken.id)).toMatchObject({ ok: true, merged: true });
+    expect(await engine.pickWinnerWithMerge(payments.id, taken.id)).toMatchObject({
+      ok: true, merged: true, keptWorktrees: [expect.stringMatching(/only there: 1 file that is in no commit: mine\.txt\.$/)],
+    });
     expect(readFileSync(join(project, 'pay.txt'), 'utf8')).toBe('paid twice\n');
     expect(engine.getContract(payments.id)?.status).toBe('completed');
     expect(engine.getAttempt(taken.id)?.winner).toBe(true);
-    expect(removed).toContain(other.worktree);
+    expect(removed.toSorted()).toEqual([taken.worktree, other.worktree].toSorted());
+    expect(readFileSync(join(unsaved.worktree, 'mine.txt'), 'utf8')).toBe('x\n');
   } finally {
     end();
   }

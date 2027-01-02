@@ -1031,6 +1031,14 @@ export class SessionEngine {
     return session;
   }
 
+  /** The worktree of a chat is gone: it works in the folder of its project from then on. That is no news of it either. */
+  leaveWorktree(sessionId: string): void {
+    const existing = this.sink.getSession(sessionId);
+    if (existing?.worktreePath === undefined) return;
+    const { worktreePath, branchName, ...session } = existing;
+    this.sink.commit([{ event: { type: 'session.updated', session }, sessionId }]);
+  }
+
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);

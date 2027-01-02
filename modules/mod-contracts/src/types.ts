@@ -137,11 +137,14 @@ export interface ContractWorktreeProvisioner {
     readonly attemptId: string;
     readonly expectedHeadSha?: string | undefined;
   }) => Promise<ContractWorktreeMergeResult>;
+  /** Removes the worktree with its branch. Without `force` it throws and removes nothing when files in it are in no commit. */
   readonly removeWorktree: (input: {
     readonly projectPath: string;
     readonly worktreePath: string;
     readonly branchName: string;
-    readonly force?: boolean | undefined;
+    readonly force: boolean;
+    /** What its chat says after "because". */
+    readonly because: string;
   }) => Promise<void>;
   readonly verifyWorktree?: ((input: {
     readonly projectPath: string;
@@ -192,7 +195,10 @@ export interface PickWinnerResult {
   readonly conflictFiles?: readonly string[] | undefined;
   readonly error?: string | undefined;
   readonly mergeCommitSha?: string | undefined;
+  /** The worktrees that were removed with their branches. */
   readonly cleanedWorktrees?: readonly string[] | undefined;
+  /** What is left of the attempts and why, one text for each. */
+  readonly keptWorktrees?: readonly string[] | undefined;
 }
 
 export interface ContractPostTurnInput {

@@ -1,6 +1,7 @@
 /** What becomes of an attempt when its turn has ended, and when it is taken. */
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { settleContract } from './budget.ts';
 import { ENDED_WITH_ERROR, STOPPED_EARLY } from './refusal.ts';
@@ -91,6 +92,7 @@ export interface ContractVerificationHost {
   captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null;
   matchesContractVerificationSnapshot(contractId: string, snapshot: ContractVerificationSnapshot): boolean;
   enqueueAttemptWork<T>(attemptId: string, fn: () => Promise<T>): Promise<T>;
+  isSessionAtWork(sessionId: string | undefined): boolean;
   /** Begins to check an attempt once more, unless it is at work: then it is checked at its end, and this is false. */
   checkAgain(attempt: ContractAttemptRecord): boolean;
   failAttemptAndConsumeFixRound(
@@ -424,10 +426,45 @@ function completeWith(host: ContractVerificationHost, contractId: string, attemp
   }).immediate();
 }
 
+/** Removes the worktrees of a contract that is over, with their branches, except what would take files along that are in no commit. */
+async function removeWorktreesOf(
+  host: ContractVerificationHost,
+  contractId: string,
+  takenId: string,
+  provisioner: ContractWorktreeProvisioner,
+  projectPath: string,
+): Promise<Pick<PickWinnerResult, 'cleanedWorktrees' | 'keptWorktrees'>> {
+  const cleanedWorktrees: string[] = [];
+  const keptWorktrees: string[] = [];
+  for (const { id, label, sessionId, worktreePath, branchName } of host.allAttempts(contractId)) {
+    if (!worktreePath || !branchName || !existsSync(worktreePath)) continue;
+    const isLeft = (why: string): void => { keptWorktrees.push(`"${label}": ${why.replace(/[^.!?]$/, '$&.')}`); };
+    if (host.isSessionAtWork(sessionId)) {
+      isLeft(`It is still at work, so its worktree stays: ${worktreePath}`);
+      continue;
+    }
+    try {
+      const folder = canonicalizeExistingDir(worktreePath, 'Contract attempt worktree');
+      const found = await provisioner.verifyWorktree?.({ projectPath, worktreePath: folder, branchName });
+      if (found && (!found.valid || found.branch !== branchName)) {
+        isLeft(`Its worktree ${worktreePath} stays. ${found.reason ?? onOtherBranch(branchName, found.branch)}`);
+        continue;
+      }
+      await provisioner.removeWorktree({
+        projectPath, worktreePath: folder, branchName, force: false,
+        because: id === takenId ? 'its work is in the project now' : 'another attempt was taken',
+      });
+      cleanedWorktrees.push(worktreePath);
+    } catch (err) {
+      isLeft(textOf(err));
+    }
+  }
+  return { cleanedWorktrees, ...(keptWorktrees.length > 0 ? { keptWorktrees } : {}) };
+}
+
 /**
- * Merge a worktree-backed winning candidate FIRST before committing the DB winner flag,
- * returning a structured conflict error WITHOUT flipping DB state if merge fails, and
- * cleaning up losing candidate worktrees cleanly on success.
+ * Takes an attempt: first its work is merged into the project, then the contract is completed, and then the worktrees go
+ * away. When the merge fails, everything stays as it was.
  */
 export async function pickWinnerWithMergeImpl(
   host: ContractVerificationHost,
@@ -501,40 +538,13 @@ export async function pickWinnerWithMergeImpl(
       if (host.getGeneration() !== gen || !completeWith(host, contractId, attemptId, opts?.decisionId)) {
         return { ok: false, merged: true, error: MERGED_NOT_COMPLETED };
       }
-      // Their folders go away below, so nothing may be at work in them any more.
+      // Their worktrees go away below, so nothing may be at work in them any more.
       await host.stopAttempts(contractId, ANOTHER_PICKED, attemptId);
-      const cleanedWorktrees: string[] = [];
-      for (const loser of host.allAttempts(contractId)) {
-        if (loser.id === attemptId || !loser.worktreePath || !loser.branchName) continue;
-        if (!isSafeGitBranchName(loser.branchName)) continue;
-        try {
-          const safeLoserWorktree = canonicalizeExistingDir(loser.worktreePath, 'Contract losing worktree');
-          if (provisioner.verifyWorktree) {
-            const verifiedLoser = await provisioner.verifyWorktree({
-              projectPath,
-              worktreePath: safeLoserWorktree,
-              branchName: loser.branchName,
-            });
-            if (!verifiedLoser.valid || verifiedLoser.branch !== loser.branchName) {
-              continue;
-            }
-          }
-          await provisioner.removeWorktree({
-            projectPath,
-            worktreePath: safeLoserWorktree,
-            branchName: loser.branchName,
-            force: true,
-          });
-          cleanedWorktrees.push(loser.worktreePath);
-        } catch {
-          // Best-effort cleanup of losing worktree after winner commit
-        }
-      }
       return {
         ok: true,
         merged: true,
         ...(merge.mergeCommitSha ? { mergeCommitSha: merge.mergeCommitSha } : {}),
-        cleanedWorktrees,
+        ...await removeWorktreesOf(host, contractId, attemptId, provisioner, projectPath),
       };
     }
 

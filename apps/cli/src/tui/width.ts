@@ -5,6 +5,7 @@
  */
 
 import { isSafeOsc8Sequence, isSafeSgrSequence, sanitizeStyledAnsi, stripAllAnsi } from './ansi-sanitize.ts';
+import { areSignsSplit, signColumns } from './sign-columns.ts';
 
 const SAFE_TOKEN_RE = /\x1b(?:\[[0-9;:]*m|\]8;[^\x00-\x1f;\x7f-\x9f\u202a-\u202e\u2066-\u2069]*;[^\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]*(?:\x07|\x1b\\))/g;
 const OSC8_CLOSE_RE = /^\x1b\]8;[^;]*;(?:\x07|\x1b\\)$/;
@@ -25,6 +26,12 @@ export function stripAnsi(text: string): string {
 const GRAPHEME_SEGMENTER = new Intl.Segmenter('en', { granularity: 'grapheme' });
 const ASCII_PRINTABLE_RE = /^[\x20-\x7e]*$/;
 const EMOJI_EXTENDED_PICTOGRAPHIC_RE = /^\p{Extended_Pictographic}$/u;
+/** Those that are emojis without a mark, and those that are too new to be known here. */
+const WIDE_EMOJI_RE = /^[\p{Emoji_Presentation}\p{Cn}]$/u;
+const TEXT_SIGN_RE = /^\p{Emoji}$/u;
+const SPACING_MARK_RE = /^\p{Mc}$/u;
+const MARK_RE = /^[\p{Mn}\p{Me}]$/u;
+const LETTER_RE = /^\p{L}/u;
 
 /** Segment a plain string into extended grapheme clusters (preserving ZWJ emoji, skin tones, combining marks). */
 export function segmentGraphemes(text: string): string[] {
@@ -76,8 +83,9 @@ export function charDisplayWidth(cp: number): number {
     || (cp >= 0x1100 && cp <= 0x115f)
     || (cp >= 0x231a && cp <= 0x231b) // ⌚⌛
     || (cp >= 0x2329 && cp <= 0x232a)
-    || (cp >= 0x23e9 && cp <= 0x23f3) // ⏩..⏳
-    || (cp >= 0x23f8 && cp <= 0x23fa) // ⏸..⏺
+    || (cp >= 0x23e9 && cp <= 0x23ec) // ⏩..⏬
+    || cp === 0x23f0 // ⏰
+    || cp === 0x23f3 // ⏳
     || (cp >= 0x25fd && cp <= 0x25fe) // ◽◾
     || (cp >= 0x2614 && cp <= 0x2615) // ☔☕
     || (cp >= 0x2648 && cp <= 0x2653) // ♈..♓
@@ -121,35 +129,84 @@ export function charDisplayWidth(cp: number): number {
     || (cp >= 0x1f191 && cp <= 0x1f19a) // 🆑..🆚
     || (cp >= 0x1f1e6 && cp <= 0x1f1ff) // Regional Indicators
     || (cp >= 0x1f201 && cp <= 0x1f251)
-    || (cp >= 0x1f300 && cp <= 0x1faff)
     || (cp >= 0x20000 && cp <= 0x3fffd)
   ) {
     return 2;
   }
-  return 1;
+  if (cp >= 0x1f300 && cp <= 0x1faff) {
+    const sign = String.fromCodePoint(cp);
+    if (WIDE_EMOJI_RE.test(sign)) return 2;
+    return TEXT_SIGN_RE.test(sign) ? columnsOf(signColumns().textSign) : 1;
+  }
+  return hasMarks(cp) && MARK_RE.test(String.fromCodePoint(cp)) ? 0 : 1;
 }
 
-/** Return terminal display width (0, 1, or 2) of a single Unicode grapheme cluster. */
+/** Where the letters are whose marks aren't in the ranges above, like those of Hindi, Thai, Hebrew and Arabic. */
+const hasMarks = (cp: number): boolean => (cp >= 0x0483 && cp <= 0x1cff) || (cp >= 0xa66f && cp <= 0xabed) || (cp >= 0x10000 && cp <= 0x1e94a);
+
+const isSkinTone = (cp: number): boolean => cp >= 0x1f3fb && cp <= 0x1f3ff;
+const isFlagLetter = (cp: number): boolean => cp >= 0x1f1e6 && cp <= 0x1f1ff;
+/** What a syllable of the Korean alphabet goes on with. */
+const isJamoInSyllable = (cp: number): boolean => (cp >= 0x1160 && cp <= 0x11ff) || (cp >= 0xd7b0 && cp <= 0xd7ff);
+
+/** Whether the terminal draws a character beside what the sign has begun with. */
+function standsApart(char: string, before: number): boolean {
+  const cp = char.codePointAt(0)!;
+  const columns = signColumns();
+  if (cp === 0x0e33 || cp === 0x0eb3) return columns.am > 1;
+  if (isSkinTone(cp)) return columns.skinTone > 2;
+  if (isFlagLetter(cp)) return columns.flag > 2;
+  if (before === 0x200d && EMOJI_EXTENDED_PICTOGRAPHIC_RE.test(char)) return columns.joinedEmojis > 2;
+  if (SPACING_MARK_RE.test(char)) return columns.vowelSign > 1;
+  return columns.joinedLetters > 1 && LETTER_RE.test(char) && !isJamoInSyllable(cp);
+}
+
+/** The parts of a grapheme cluster that the terminal draws beside each other, each of them one or two columns wide. */
+function partsOf(cluster: string): string[] {
+  const parts: string[] = [];
+  let part = '';
+  let before = 0;
+  for (const char of cluster) {
+    if (part && standsApart(char, before)) {
+      parts.push(part);
+      part = '';
+    }
+    part += char;
+    before = char.codePointAt(0)!;
+  }
+  parts.push(part);
+  return parts;
+}
+
+/** Text as the cells of this terminal take it. A cursor and a selection go by `segmentGraphemes`. */
+export function segmentCells(text: string): string[] {
+  const clusters = segmentGraphemes(text);
+  return areSignsSplit() ? clusters.flatMap((cluster) => cluster.length > 1 ? partsOf(cluster) : cluster) : clusters;
+}
+
+/** Return terminal display width of a single Unicode grapheme cluster. Above 2 only where the terminal draws its parts beside each other. */
 export function graphemeDisplayWidth(cluster: string): number {
   if (!cluster) return 0;
   if (cluster.length === 1) {
     return charDisplayWidth(cluster.charCodeAt(0));
   }
+  return areSignsSplit() ? partsOf(cluster).reduce((width, part) => width + partWidth(part), 0) : partWidth(cluster);
+}
+
+function partWidth(part: string): number {
   let firstCp: number | undefined;
-  let hasZwj = false;
+  let isJoined = false;
   let hasVs16 = false;
   let hasKeycap = false;
   let hasSkinTone = false;
-  let riCount = 0;
-  for (let i = 0; i < cluster.length; ) {
-    const cp = cluster.codePointAt(i)!;
+  for (let i = 0; i < part.length; ) {
+    const cp = part.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
     if (firstCp === undefined) firstCp = cp;
-    if (cp === 0x200d) hasZwj = true;
+    if (cp === 0x200d) isJoined ||= i < part.length;
     else if (cp === 0xfe0f) hasVs16 = true;
     else if (cp === 0x20e3) hasKeycap = true;
-    else if (cp >= 0x1f3fb && cp <= 0x1f3ff) hasSkinTone = true;
-    else if (cp >= 0x1f1e6 && cp <= 0x1f1ff) riCount += 1;
-    i += cp > 0xffff ? 2 : 1;
+    else if (isSkinTone(cp)) hasSkinTone = true;
   }
   if (firstCp === undefined) return 0;
   if (firstCp === 0x09) return TAB_WIDTH;
@@ -157,19 +214,16 @@ export function graphemeDisplayWidth(cluster: string): number {
   if (firstWidth === 0) return 0;
   if (firstWidth >= 2) return 2;
   if (hasKeycap) {
-    if ((firstCp >= 0x30 && firstCp <= 0x39) || firstCp === 0x23 || firstCp === 0x2a) {
-      return 2;
-    }
-    return firstWidth;
+    const isKey = (firstCp >= 0x30 && firstCp <= 0x39) || firstCp === 0x23 || firstCp === 0x2a;
+    return isKey && hasVs16 ? columnsOf(signColumns().keycap) : firstWidth;
   }
-  if (riCount >= 2 && firstCp >= 0x1f1e6 && firstCp <= 0x1f1ff) {
-    return 2;
-  }
-  if ((hasZwj || hasVs16 || hasSkinTone) && EMOJI_EXTENDED_PICTOGRAPHIC_RE.test(String.fromCodePoint(firstCp))) {
-    return 2;
+  if ((isJoined || hasVs16 || hasSkinTone) && EMOJI_EXTENDED_PICTOGRAPHIC_RE.test(String.fromCodePoint(firstCp))) {
+    return isJoined || hasSkinTone ? 2 : columnsOf(signColumns().markedEmoji);
   }
   return firstWidth;
 }
+
+const columnsOf = (answered: number): number => answered > 1 ? 2 : 1;
 
 /** Return terminal display width of an ANSI-styled or plain string. */
 export function getDisplayWidth(text: string): number {
@@ -458,9 +512,11 @@ export function wrapAnsiLineDetailed(line: string, maxWidth: number, hang = 0): 
         continue;
       }
       if (cw > 0) {
+        // A letter of Hindi or Thai can take two columns too, but its word stays whole.
+        const isWide = cw > 1 && !(LETTER_RE.test(g) && charDisplayWidth(g.codePointAt(0)!) === 1);
         // A break inside the first row's own indent (a bullet, a quote bar) would leave the mark alone on its row.
         const pastIndent = rows.length > 0 || curWidth > hang;
-        if (hasText && pastIndent && (run || cw === 2 || prevWide)) {
+        if (hasText && pastIndent && (run || isWide || prevWide)) {
           lastBreak = {
             headLen: run?.headLen ?? cur.length,
             headSgr: run?.headSgr ?? activeSgr,
@@ -484,7 +540,7 @@ export function wrapAnsiLineDetailed(line: string, maxWidth: number, hang = 0): 
           if (curWidth + cw > widthLimit && curWidth > 0) splitHere();
         }
         hasText = true;
-        prevWide = cw === 2;
+        prevWide = isWide;
       }
       cur += g;
       curWidth += cw;

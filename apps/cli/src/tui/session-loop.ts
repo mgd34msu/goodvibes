@@ -191,6 +191,7 @@ import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
 import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './settings-toggles.ts';
+import { askSignColumns, SAMPLE_COLUMNS, SAMPLE_ROW, SignColumnAnswers } from './sign-columns.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import { loadContextSize } from './context-size.ts';
@@ -2230,6 +2231,30 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     });
   };
 
+  /** Everything again, also what was kept of it. */
+  const drawAnew = (): void => {
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
+    redrawStreamedReply(tui);
+    rebuildTranscriptLines(tui);
+    tui.compositor.invalidate();
+    renderNow();
+  };
+
+  /** To be asked before the first picture, which covers the place. What is on the screen when the answers come is drawn anew. */
+  const askHowSignsAreDrawn = (): void => {
+    if (process.env['TERM'] === 'dumb') return;
+    if (!process.stdout.isTTY && !deps.subscribeStdin) return;
+    const { cols, rows } = tui.getSize();
+    if (cols < SAMPLE_COLUMNS || rows < SAMPLE_ROW) return;
+    const answers = new SignColumnAnswers();
+    tui.decoder.onSampleDrawn = (column) => {
+      if (answers.take(column) && !tui.closed) drawAnew();
+    };
+    tui.writeStdout(askSignColumns());
+  };
+
   let autonomyApplySeq = 0;
   const applyAutonomyLevel = async (nextLvl: AutonomyLevel, isGeneral = false): Promise<void> => {
     const seq = ++autonomyApplySeq;
@@ -3522,13 +3547,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
-    // The rows have other numbers on a window of another width, so other text would be marked.
-    tui.selection.clear();
-    tui.kbSelCursor = null;
-    redrawStreamedReply(tui);
-    rebuildTranscriptLines(tui);
-    tui.compositor.invalidate();
-    renderNow();
+    drawAnew();
   };
 
   const restoreTtySync = (): void => {
@@ -3633,6 +3652,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors
     triggerPaletteProbe();
+    askHowSignsAreDrawn();
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);

@@ -48,6 +48,7 @@ import {
   TERM_MOUSE_ENABLE,
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
+import { SAMPLE_ROW } from './sign-columns.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
 import {
   getThemeTokens,
@@ -172,6 +173,8 @@ export class TerminalInputDecoder {
   private discardingCsi = false;
   /** Whether the person is at this window, as the terminal said last. Undefined until it has said so: many never do. */
   hasFocus: boolean | undefined;
+  /** Told the column that the cursor is in after each sample of `askSignColumns`. */
+  onSampleDrawn: ((column: number) => void) | undefined;
 
   isInPaste(): boolean {
     return this.inPaste;
@@ -694,6 +697,10 @@ export class TerminalInputDecoder {
           }
 
           const parts = params.length > 0 ? params.split(';') : [];
+          if (final === 'R' && parts.length === 2 && Number(parts[0]) === SAMPLE_ROW) {
+            this.onSampleDrawn?.(Number(parts[1]));
+            continue;
+          }
           const modifyOtherKeys = final === '~' && params.startsWith('27;') && parts.length >= 3;
 
           if (final === 'u' || modifyOtherKeys) {

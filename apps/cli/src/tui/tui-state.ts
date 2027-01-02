@@ -185,6 +185,7 @@ import { StreamingMarkdownRenderer } from './renderer.ts';
 import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
 import type { BlockStart } from './transcript-rows.ts';
 import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
+import { signColumnsKey } from './sign-columns.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-chunks.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
@@ -2181,8 +2182,8 @@ function showMessage(s: TuiSessionState, m: MessageHere, newest: MessageRecord |
   else s.shownMessages.add(m.id);
 }
 
-/** The theme's and terminal's colours as text. */
-export const themeKeyOf = (s: TuiSessionState, theme: TuiThemePalette): string => [...Object.values(theme), s.probedPalette?.background].join(' ');
+/** The theme's and terminal's colours as text, and how the terminal draws signs. */
+export const themeKeyOf = (s: TuiSessionState, theme: TuiThemePalette): string => [...Object.values(theme), s.probedPalette?.background, signColumnsKey()].join(' ');
 
 /** The selected look of reply rows, kept so an unchanged screen is made of unchanged rows. */
 const selectedRows = new WeakMap<Line, { readonly themeKey: string; readonly line: Line }>();

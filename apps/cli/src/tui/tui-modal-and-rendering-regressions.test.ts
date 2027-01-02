@@ -370,7 +370,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     // Valid emoji/keycap/flag clusters still measure width 2
     expect(graphemeDisplayWidth('❤\ufe0f')).toBe(2);
     expect(graphemeDisplayWidth('1\ufe0f\u20e3')).toBe(2);
-    expect(graphemeDisplayWidth('#\u20e3')).toBe(2);
+    expect(graphemeDisplayWidth('#\ufe0f\u20e3')).toBe(2);
     expect(graphemeDisplayWidth('🇺🇸')).toBe(2);
     expect(graphemeDisplayWidth('👨‍👩‍👧‍👦')).toBe(2);
   });

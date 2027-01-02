@@ -4,7 +4,8 @@ import { SteerNotSentError } from '@goodvibes/driver-core';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
 import type { ExternalProtocolRunNext, ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import {
-  a2aCallOf, answerToMessage, openingEvent, replyEvent, statusEvent, writtenTask, type A2aForm, type TaskMessage, type TaskView,
+  a2aCallOf, addressOf, answerToMessage, openingEvent, replyEvent, statusEvent, statusOfState, textOf, writtenTask,
+  type A2aForm, type TaskMessage, type TaskView,
 } from './a2a-forms.ts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
@@ -39,7 +40,8 @@ import { UnreadReply } from './http/reply-backpressure.ts';
 import { AnswerPortions } from './http/response-backpressure.ts';
 import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './native-reply-options.ts';
 import {
-  a2aMessage, attachFiles, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage, type SentMessage,
+  a2aMessage, attachFiles, fieldsOf, NotTakenError, openAiMessages, openAiWishes, readyMessage, removeFiles, type ReadyMessage,
+  type SentMessage,
 } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -47,7 +49,7 @@ import { resolveTurnDriver } from './turn-driver.ts';
 // External Protocol Surfaces:
 // - OpenAI-compatible `POST /v1/chat/completions` (JSON + SSE `stream: true`)
 // - Durable Async Runs `POST /v1/runs` & `GET /v1/runs/:id`
-// - A2A `GET /.well-known/agent.json` & `POST /a2a` (`tasks/{send,get,cancel,sendSubscribe}`)
+// - A2A, from its first draft to 1.0: `GET /.well-known/agent-card.json` (at first `agent.json`) & `POST /a2a` (see `a2a-forms.ts`)
 // ---------------------------------------------------------------------------
 
 /** How many runs that have ended stay in memory. The others are read again when somebody asks for them. */
@@ -60,10 +62,15 @@ const HOW_LONG_KEPT = `GoodVibes keeps what became of one for ${RUN_RETENTION_DA
 /** How A2A numbers a task that isn't there, and one that has ended and can't be cancelled any more. */
 const TASK_NOT_FOUND = -32001;
 const TASK_HAS_ENDED = -32002;
+const NO_PUSH = -32003;
+/** Something that isn't possible with this task. */
+const NOT_SUPPORTED = -32004;
 /** What A2A has no number for. */
 const NOT_ALLOWED = -32000;
 const INVALID_PARAMS = -32602;
 const UNKNOWN_METHOD = -32601;
+/** An id as programs make one up for a new chat, with or without dashes. */
+const SESSION_ID = /^[\da-f]{8}(-?[\da-f]{4}){3}-?[\da-f]{12}$/i;
 const KEEP_ALIVE_MS = 15_000;
 /** What an A2A program is told it can send. Other files are taken too. */
 const A2A_INPUT_MODES = ['text', 'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
@@ -100,7 +107,13 @@ interface RunFollower extends Pick<OwnReplyListeners, 'onDelta' | 'onAnew'> {
 /** What a task took of a message: nothing when it was cancelled meanwhile or its sender has gone, or it was over before. */
 type TaskTook = 'message' | 'nothing' | 'over';
 
-const textOf = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+interface TaskRefusal {
+  readonly refusal: string;
+  readonly code: number;
+  readonly httpStatus: number;
+}
+
+type TaskFound = { readonly task: TrackedExternalRun } | TaskRefusal;
 
 const hasEnded = ({ status }: TrackedExternalRun): boolean => status === 'completed' || status === 'failed' || status === 'canceled';
 
@@ -570,14 +583,19 @@ export class ExternalProtocolsHandler {
     principal: AuthPrincipal,
     opts: {
       readonly sessionId?: string | undefined;
+      /** A program may give a new session its id. */
+      readonly mayNameNewOne?: boolean | undefined;
       readonly projectId?: string | undefined;
       readonly model?: string | undefined;
       readonly title: string;
       readonly driverId?: DriverId | undefined;
     },
   ): { readonly ok: true; readonly session: SessionRecord } | { readonly ok: false; readonly status: number; readonly message: string } {
-    if (opts.sessionId) {
-      const existing = this.daemon.sink.getSession(opts.sessionId);
+    const { sink } = this.daemon;
+    const isNewName = opts.mayNameNewOne === true && opts.sessionId !== undefined && !principal.sessionId
+      && SESSION_ID.test(opts.sessionId) && sink.missingSessions([opts.sessionId]).unknown.length > 0;
+    if (opts.sessionId && !isNewName) {
+      const existing = sink.getSession(opts.sessionId);
       if (!existing) {
         return { ok: false, status: 404, message: noSuchChat().message };
       }
@@ -607,6 +625,7 @@ export class ExternalProtocolsHandler {
       return { ok: false, status: 400, message: 'There is no project here that this connection can begin a chat in.' };
     }
     const created = this.daemon.engine.createSession({
+      ...(isNewName ? { id: opts.sessionId } : {}),
       projectId: project.id,
       title: firstChars(opts.title, 120),
       ...(opts.model ? { model: opts.model } : {}),
@@ -1525,7 +1544,7 @@ export class ExternalProtocolsHandler {
   }
 
   // -------------------------------------------------------------------------
-  // A2A `GET /.well-known/agent.json` & `POST /a2a`
+  // A2A `GET /.well-known/agent-card.json` & `POST /a2a`
   // -------------------------------------------------------------------------
 
   /** The newest messages of a chat, as many as a program asks for, or none at all when it doesn't. */
@@ -1548,43 +1567,53 @@ export class ExternalProtocolsHandler {
       status,
       changedAt: updatedAt,
       ...(hasEnded(task) ? { text: this.textFor(principal, output) } : {}),
-      ...(status === 'failed' || status === 'canceled' ? { problem: this.failureText(task, principal) } : {}),
+      ...(status === 'failed' || status === 'canceled' ? { problem: this.failureText(task, principal) }
+        : this.daemon.live.daemonStopped && !hasEnded(task) ? { problem: ASK_ONCE_IT_RUNS } : {}),
       history: this.historyOf(sessionId, historyLength, principal),
     };
-  }
-
-  /** The last that a program hears of a task. When that hasn't ended by then, GoodVibes is being stopped. */
-  private viewBeforeEnd(task: TrackedExternalRun, principal: AuthPrincipal): TaskView {
-    const view = this.viewOf(task, principal);
-    return hasEnded(task) ? view : { ...view, problem: ASK_ONCE_IT_RUNS };
   }
 
   private mayReadTask(principal: AuthPrincipal, { sessionId }: TrackedExternalRun): boolean {
     return (!principal.sessionId || principal.sessionId === sessionId) && this.canReadSession(principal, sessionId);
   }
 
+  /** A task that is there, or why a program doesn't get it. */
+  private namedTask(principal: AuthPrincipal, id: string): TaskFound {
+    const task = this.getRunById(id);
+    if (task?.kind !== 'a2a') return { refusal: `There is no task "${id}". ${HOW_LONG_KEPT}`, code: TASK_NOT_FOUND, httpStatus: 200 };
+    return this.mayReadTask(principal, task) ? { task } : { refusal: whyNotThat(principal), code: NOT_ALLOWED, httpStatus: 403 };
+  }
+
   /** The task that a message is for: the one it names, as long as that works, or else a new one. */
-  private taskFor(principal: AuthPrincipal, asked: {
+  private taskFor(principal: AuthPrincipal, form: A2aForm, asked: {
     readonly id?: string | undefined;
     readonly sessionId?: string | undefined;
     readonly projectId?: string | undefined;
     readonly model?: string | undefined;
     readonly title: string;
-  }): { readonly task: TrackedExternalRun } | { readonly refusal: string; readonly code: number; readonly httpStatus: number } {
+  }): TaskFound {
     const { id, sessionId, projectId, model, title } = asked;
     const before = id === undefined ? undefined : this.getRunById(id);
-    if (before && (before.kind !== 'a2a' || !this.mayReadTask(principal, before))) {
+    if (form !== 'draft' && id !== undefined) {
+      const named = this.namedTask(principal, id);
+      if (!('task' in named)) return named;
+      if (hasEnded(named.task)) {
+        const refusal = `The task "${id}" has ended and takes no more messages. Send this without a task, and with the context "${named.task.sessionId}" to go on in its chat.`;
+        return { refusal, code: NOT_SUPPORTED, httpStatus: 200 };
+      }
+    } else if (before && (before.kind !== 'a2a' || !this.mayReadTask(principal, before))) {
       return { refusal: `Task ID "${before.id}" is already used in a session this caller cannot open`, code: NOT_ALLOWED, httpStatus: 409 };
     }
     if (before && !hasEnded(before)) {
       if (sessionId === undefined || sessionId === before.sessionId) return { task: before };
-      const refusal = `The task "${before.id}" still works in another chat. Send this with another id, or once that task has ended.`;
+      const refusal = `The task "${before.id}" is in another chat. Name that chat or none, or send this as a new task.`;
       return { refusal, code: INVALID_PARAMS, httpStatus: 200 };
     }
     // A task that has ended goes on in its chat, if that is still there.
     const chatBefore = before && this.daemon.sink.getSession(before.sessionId);
     const found = this.resolveOrCreateSession(principal, {
       sessionId: sessionId ?? (chatBefore?.status === 'closed' ? undefined : chatBefore?.id),
+      mayNameNewOne: true,
       projectId,
       model,
       title,
@@ -1605,6 +1634,42 @@ export class ExternalProtocolsHandler {
     return { task };
   }
 
+  /** The tasks that a program of 1.0 may see, the last changed one first. */
+  private listTasks(principal: AuthPrincipal, params: Record<string, unknown>): { readonly answer: Record<string, unknown> } | TaskRefusal {
+    const { pageSize = 50, historyLength } = params;
+    if (typeof pageSize !== 'number' || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      return { refusal: 'pageSize is a whole number from 1 to 100.', code: INVALID_PARAMS, httpStatus: 200 };
+    }
+    const [chatId, state, after, pageToken] = ['contextId', 'status', 'statusTimestampAfter', 'pageToken'].map((name) => textOf(params[name]));
+    const changedSince = after === undefined ? 0 : Date.parse(after);
+    const [, lastAt, lastId] = /^(\d+) (.+)$/s.exec(pageToken ?? '') ?? [];
+    if (Number.isNaN(changedSince) || (pageToken !== undefined && lastId === undefined)) {
+      const refusal = Number.isNaN(changedSince) ? 'statusTimestampAfter is no time.' : 'This pageToken is not from here.';
+      return { refusal, code: INVALID_PARAMS, httpStatus: 200 };
+    }
+    const status = state === undefined || state === 'TASK_STATE_UNSPECIFIED' ? undefined : statusOfState(state);
+    const isInNoState = state !== undefined && state !== 'TASK_STATE_UNSPECIFIED' && status === undefined;
+    const rows = isInNoState ? [] : this.daemon.sink.listExternalProtocolRuns(status ? { statuses: [status] } : {});
+    const tasks = rows.map((row) => this.runsById.get(row.id) ?? runFromRecord(row)).filter((task) => task.kind === 'a2a'
+      && (chatId === undefined || task.sessionId === chatId) && task.updatedAt >= changedSince && this.mayReadTask(principal, task));
+    const isLater = ({ updatedAt, id }: TrackedExternalRun): boolean => lastId === undefined
+      || updatedAt < Number(lastAt) || (updatedAt === Number(lastAt) && id < lastId);
+    const rest = tasks.filter(isLater);
+    const page = rest.slice(0, pageSize);
+    const last = page.at(-1);
+    return {
+      answer: {
+        tasks: page.map((task) => {
+          const { artifacts, ...others } = writtenTask('1.0', this.viewOf(task, principal, historyLength));
+          return params['includeArtifacts'] === true && artifacts !== undefined ? { ...others, artifacts } : others;
+        }),
+        nextPageToken: last && rest.length > page.length ? `${last.updatedAt} ${last.id}` : '',
+        pageSize,
+        totalSize: tasks.length,
+      },
+    };
+  }
+
   handleAgentCard(
     req: Request,
     _httpCtx: HttpRequestContext,
@@ -1616,31 +1681,42 @@ export class ExternalProtocolsHandler {
     if (req.headers.has('origin') && !helpers.isAllowedForRequest(false)) {
       return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
-    const baseOrigin = `${helpers.url.protocol}//${helpers.url.host}`;
+    const url = `${helpers.url.protocol}//${helpers.url.host}/a2a`;
+    const outputModes = ['text', 'text/plain'];
     // Strictly free of host filesystem paths, bearer/device tokens, and owner PII
     const card = {
       name: 'GoodVibes Agent',
       description: 'Autonomous coding and operations agent exposing A2A JSON-RPC task execution.',
-      url: `${baseOrigin}/a2a`,
       version: this.daemon.version,
+      // Where it is and how to sign in: in the words of 0.3, and then in those of 1.0 and of the first draft.
+      url,
+      preferredTransport: 'JSONRPC',
+      protocolVersion: '0.3.0',
+      supportedInterfaces: ['1.0', '0.3'].map((protocolVersion) => ({ url, protocolBinding: 'JSONRPC', protocolVersion })),
+      securitySchemes: { bearer: { type: 'http', scheme: 'bearer', httpAuthSecurityScheme: { scheme: 'bearer' } } },
+      security: [{ bearer: [] }],
+      securityRequirements: [{ schemes: { bearer: { list: [] } } }],
+      authentication: {
+        schemes: ['bearer'],
+      },
       capabilities: {
         streaming: true,
         pushNotifications: false,
         // A task has the messages of its chat, and no list of the states it was in.
         stateTransitionHistory: false,
+        extendedAgentCard: false,
       },
-      authentication: {
-        schemes: ['bearer'],
-      },
+      supportsAuthenticatedExtendedCard: false,
       defaultInputModes: A2A_INPUT_MODES,
-      defaultOutputModes: ['text'],
+      defaultOutputModes: outputModes,
       skills: [
         {
           id: 'general-engineering',
           name: 'Engineering & Operations',
           description: 'Execute policy-governed software engineering and operational tasks.',
+          tags: ['coding', 'operations'],
           inputModes: A2A_INPUT_MODES,
-          outputModes: ['text'],
+          outputModes,
         },
       ],
     };
@@ -1687,9 +1763,12 @@ export class ExternalProtocolsHandler {
     const a2aAnswer = (result: Record<string, unknown>): Response =>
       helpers.withCors(Response.json({ jsonrpc: '2.0', id: rpcId, result }, { status: 200, headers: { 'cache-control': 'no-store' } }));
 
+    const refuse = ({ code, refusal, httpStatus }: TaskRefusal): Response => a2aError(code, refusal, httpStatus);
+
     const call = a2aCallOf(method);
     if (!call) return a2aError(UNKNOWN_METHOD, `Unknown A2A method "${method}"`);
     const { action, form } = call;
+    if (action === 'push') return a2aError(NO_PUSH, 'GoodVibes sends no push notifications. Follow the task, or ask for it again.');
     const authAfterBody = parsed.authRes ?? auth.authRes;
     const isMessage = action === 'send' || action === 'stream';
     const taken = isMessage && this.canStartTurns(authAfterBody.principal)
@@ -1700,33 +1779,42 @@ export class ExternalProtocolsHandler {
     const principal = liveAuth.principal;
 
     const answer = requestPrincipalStorage.run(principal, async () => {
-      if (action !== 'get' && !this.canStartTurns(principal)) return a2aError(NOT_ALLOWED, whyNot(principal), 403);
-      const taskId = textOf(params['id']);
+      if ((isMessage || action === 'cancel') && !this.canStartTurns(principal)) return a2aError(NOT_ALLOWED, whyNot(principal), 403);
+      const toFollow = { req, httpCtx, helpers, liveAuth, rpcId, form };
+      if (action === 'list') {
+        const listed = this.listTasks(principal, params);
+        return 'refusal' in listed ? refuse(listed) : a2aAnswer(listed.answer);
+      }
       if (!isMessage) {
-        if (taskId === undefined) return a2aError(INVALID_PARAMS, `${method} requires string params.id`);
-        const task = this.getRunById(taskId);
-        if (task?.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
-        if (!this.mayReadTask(principal, task)) return a2aError(NOT_ALLOWED, whyNotThat(principal), 403);
+        const id = textOf(params['id']);
+        if (id === undefined) return a2aError(INVALID_PARAMS, `${method} requires string params.id`);
+        const named = this.namedTask(principal, id);
+        if (!('task' in named)) return refuse(named);
+        const { task } = named;
         if (action === 'get') return a2aAnswer(writtenTask(form, this.viewOf(task, principal, params['historyLength'])));
-        if (hasEnded(task)) return a2aError(TASK_HAS_ENDED, `The task "${taskId}" has ended, so it can't be cancelled any more.`);
+        if (action === 'follow') {
+          if (form !== '1.0' || !hasEnded(task)) return this.streamTask({ ...toFollow, task, isSender: false });
+          return a2aError(NOT_SUPPORTED, `The task "${id}" has ended, so nothing more comes. Ask for the task itself.`);
+        }
+        if (hasEnded(task)) return a2aError(TASK_HAS_ENDED, `The task "${id}" has ended, so it can't be cancelled any more.`);
         this.stopRun(task, STOPPED);
         return a2aAnswer(writtenTask(form, this.viewOf(task, principal)));
       }
 
       if (!prompt) return a2aError(INVALID_PARAMS, `${method} requires params.message with a text or a file`);
-      const meta = params['metadata'] && typeof params['metadata'] === 'object' && !Array.isArray(params['metadata'])
-        ? (params['metadata'] as Record<string, unknown>)
-        : {};
+      const { taskId, chatId, historyLength, isAnsweredAtOnce } = addressOf(form, params);
+      const meta = fieldsOf(params['metadata']);
       for (;;) {
-        const found = this.taskFor(principal, {
+        const found = this.taskFor(principal, form, {
           id: taskId,
-          sessionId: textOf(params['sessionId']),
+          sessionId: chatId,
           projectId: textOf(meta['projectId']),
           model: textOf(meta['model']),
           title: `A2A Task: ${firstChars(prompt, 48)}`,
         });
-        if (!('task' in found)) return a2aError(found.code, found.refusal, found.httpStatus);
+        if (!('task' in found)) return refuse(found);
         const { task } = found;
+        if (isAnsweredAtOnce || action === 'stream') task.goesOnAlone = true;
         /** What became of the message. */
         const given: { as: TaskTook | { readonly refusal: string } } = { as: 'nothing' };
         const managed = await this.withManagedAuth({
@@ -1740,7 +1828,7 @@ export class ExternalProtocolsHandler {
             } catch (err) {
               given.as = { refusal: err instanceof Error ? err.message : String(err) };
             }
-            if (given.as === 'message' && action === 'send') await this.followRun(task, stop);
+            if (given.as === 'message' && action === 'send' && !isAnsweredAtOnce) await this.followRun(task, stop);
           },
         });
         const isNew = task.reply === undefined && task.afterRestart === undefined;
@@ -1759,17 +1847,14 @@ export class ExternalProtocolsHandler {
           if (!isNew) return a2aError(NOT_ALLOWED, refusal);
           this.endRun(task, 'failed', refusal);
         }
-        if (action === 'stream') {
-          task.goesOnAlone = true;
-          return this.streamTask({ req, httpCtx, helpers, liveAuth, rpcId, form, task });
-        }
-        return a2aAnswer(answerToMessage(form, this.viewBeforeEnd(task, managed.principal)));
+        if (action === 'stream') return this.streamTask({ ...toFollow, task, isSender: true, historyLength });
+        return a2aAnswer(answerToMessage(form, this.viewOf(task, managed.principal, historyLength)));
       }
     });
     return answer.finally(() => removeFiles(files));
   }
 
-  /** Tells a program that has sent something to a task how that goes on, until its end. */
+  /** Tells a program how a task goes on, until its end. */
   private streamTask(input: {
     readonly req: Request;
     readonly httpCtx: HttpRequestContext;
@@ -1778,8 +1863,11 @@ export class ExternalProtocolsHandler {
     readonly rpcId: string | number | null;
     readonly form: A2aForm;
     readonly task: TrackedExternalRun;
+    /** Whether it has sent the task something, and doesn't only read along. */
+    readonly isSender: boolean;
+    readonly historyLength?: unknown;
   }): Response {
-    const { rpcId, form, task, ...request } = input;
+    const { rpcId, form, task, isSender, historyLength, ...request } = input;
     const answerOf = (result: Record<string, unknown>): Record<string, unknown> => ({ jsonrpc: '2.0', id: rpcId, result });
     /** Whether the program has something of the reply. */
     let isBegun = false;
@@ -1789,23 +1877,23 @@ export class ExternalProtocolsHandler {
     };
     return this.createManagedSseResponse({
       ...request,
-      authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, task.sessionId),
+      authorizePrincipal: (p) => (!isSender || this.canStartTurns(p)) && this.mayReadTask(p, task),
       partOf: (text) => pieceOf(text),
       refusalOf: (why) => ({ jsonrpc: '2.0', id: rpcId, error: { code: NOT_ALLOWED, message: why } }),
       run: ({ signal, isRefused, sendText, send, closeNormal }) => {
         /** Says how the task is at this moment, whenever that goes out. */
-        const tell = (event: typeof openingEvent, isLast = false): void => {
+        const tell = (event: typeof openingEvent, messages?: unknown): void => {
           const now = { ...task };
-          send((principal) => answerOf(event(form, isLast ? this.viewBeforeEnd(now, principal) : this.viewOf(now, principal))));
+          send((principal) => answerOf(event(form, this.viewOf(now, principal, messages))));
         };
-        tell(openingEvent);
+        tell(openingEvent, historyLength);
         if (hasEnded(task)) {
           closeNormal();
           return;
         }
         // Without the program the task goes on, unless that may not use the chat any more.
         signal.addEventListener('abort', () => {
-          if (!this.daemon.live.daemonStopped && !hasEnded(task) && isRefused()) this.withholdReply(task);
+          if (isSender && !this.daemon.live.daemonStopped && !hasEnded(task) && isRefused()) this.withholdReply(task);
         }, { once: true });
         const before = task.reply?.content ?? '';
         if (before) sendText(before, () => before);
@@ -1830,7 +1918,7 @@ export class ExternalProtocolsHandler {
           } else if (!this.daemon.live.daemonStopped) {
             return;
           }
-          tell(statusEvent, true);
+          tell(statusEvent);
           closeNormal();
         });
       },

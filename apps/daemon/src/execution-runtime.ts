@@ -58,6 +58,7 @@ import { checkpointsMadeWith, keepInSession, sayWithoutCheckpoint } from './safe
 const EXECUTION_RESERVED_EXACT_PATHS = new Set<string>([
   '/v1',
   '/a2a',
+  '/.well-known/agent-card.json',
   '/.well-known/agent.json',
   '/mcp/up',
   '/api/mcp/apps',

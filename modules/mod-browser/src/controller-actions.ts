@@ -913,8 +913,14 @@ export async function clickInternalImpl(
           .join('|'),
       };
     }
+    // The numbers in a name that counts on, as in a countdown, are others by the time the mouse is there.
+    const countsOn = pinnedOrigin === undefined && options?.press === undefined
+      && host.controlSnapshots.get(pageId)?.controls.some((each) => each.selector === selector && host.controlRefs.get(pageId)?.names.get(each.ref)?.hasChanged);
+    const [label = '', formSubmitLabel = '', targetSignature = ''] = [expectedState?.label, expectedState?.formSubmitLabel, expectedState?.targetSignature]
+      .map((each) => (countsOn ? each?.replace(/\d+/g, '#') : each));
     const changedSince = expectedState
       ? `
+          const _n = (text) => ${countsOn ? 'String(text).replace(/\\d+/g, \'#\')' : 'text'};
           const _s = describeNode(el);
           const _ts = resolveActivationTargets(el).map(describeNode);
           const _sub = _s.submits || _ts.some((t) => t.submits);
@@ -924,9 +930,9 @@ export async function clickInternalImpl(
           if (${JSON.stringify(expectedState.tag ?? null)} !== null && _s.tag !== ${JSON.stringify(expectedState.tag ?? '')}) return 'toctou_tag_changed';
           if (_sub !== ${JSON.stringify(Boolean(expectedState.submits))}) return 'toctou_submits_changed';
           if (${JSON.stringify(expectedState.inForm !== undefined)} && _inf !== ${JSON.stringify(Boolean(expectedState.inForm))}) return 'toctou_inform_changed';
-          if (String(_s.label || '').trim() !== ${JSON.stringify(expectedState.label ?? '')}) return 'toctou_label_changed';
-          if (_fsl !== ${JSON.stringify(expectedState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
-          if (_tsig !== ${JSON.stringify(expectedState.targetSignature ?? '')}) return 'toctou_targets_changed';`
+          if (_n(String(_s.label || '').trim()) !== ${JSON.stringify(label)}) return 'toctou_label_changed';
+          if (_n(_fsl) !== ${JSON.stringify(formSubmitLabel)}) return 'toctou_form_submit_changed';
+          if (_n(_tsig) !== ${JSON.stringify(targetSignature)}) return 'toctou_targets_changed';`
       : '';
     const toctouClickGuard = `${DESCRIBE_DOM_ACTIVATION_HELPER}${changedSince}`;
     const button = options?.press?.frame;

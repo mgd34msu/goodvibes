@@ -304,7 +304,7 @@ fn put_aside(path: &Path, why: &str) -> Option<String> {
     moved.ok().map(|()| place.display().to_string())
 }
 
-/// Makes the folder if it isn't there, closed to other users of this computer.
+/// Makes the folder if it isn't there. Only the account GoodVibes runs as can open it.
 pub(crate) fn ensure_safe_state_dir(data_dir: &Path) -> Result<(), String> {
     let folder = data_dir.display();
     let no_folder = || format!("{folder} must be a folder and not a link, so that GoodVibes can keep its data there.");
@@ -317,7 +317,7 @@ pub(crate) fn ensure_safe_state_dir(data_dir: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("The folder {folder} could not be closed to other users of this computer: {e}"))?;
+        .map_err(|e| format!("The folder {folder} could not be set so that only your account can open it: {e}"))?;
     Ok(())
 }
 

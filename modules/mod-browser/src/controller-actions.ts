@@ -969,7 +969,7 @@ export async function clickInternalImpl(
       }
     }
     if (typeof rawVal === 'string' && rawVal.startsWith('toctou_')) {
-      throw new Error(`Nothing was pressed: "${publicSelector}" changed right before the click, as some controls do when the mouse is over them. Take a new snapshot (browser_snapshot), then click it if it is still the one you want.`);
+      throw new Error(`Nothing was pressed: "${publicSelector}" changed right before the click. Take a new snapshot (browser_snapshot), then click it if it is still the one you want.`);
     }
     if (pinnedOrigin !== undefined) {
       if (rawVal === 'origin_protocol' || rawVal === 'origin_userinfo') {

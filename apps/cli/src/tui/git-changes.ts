@@ -377,3 +377,30 @@ export function describeChangesError(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
   return /not a git repository/i.test(text) ? 'This folder is not in a Git repository.' : whyNotLoaded(err);
 }
+
+/** What Git says of a folder: its branch and whether something is not committed, or why it says nothing. */
+export type FolderInGit = { readonly cwd: string } & (
+  | { readonly branch: string; readonly isChanged: boolean }
+  | { readonly problem: string }
+);
+
+export async function readFolderInGit(call: Call, cwd: string): Promise<FolderInGit> {
+  try {
+    const { branch, files } = await call<{ branch: string; files: readonly GitFileState[] }>('git.status', { cwd });
+    return { cwd, branch: sanitizeDisplayText(branch), isChanged: files.length > 0 };
+  } catch (err) {
+    return { cwd, problem: describeChangesError(err) };
+  }
+}
+
+/** The branch that is checked out, if one is. */
+export const branchOf = (git: FolderInGit | undefined): string | undefined =>
+  (git && 'branch' in git && git.branch !== 'HEAD' ? git.branch : undefined);
+
+export const hasChanges = (git: FolderInGit | undefined): boolean => git !== undefined && 'isChanged' in git && git.isChanged;
+
+export function folderInGitLine(git: FolderInGit): string {
+  if ('problem' in git) return git.problem;
+  const branch = branchOf(git);
+  return `${branch === undefined ? 'On no branch' : `Branch ${branch}`}, ${git.isChanged ? 'with changes that are not committed' : 'everything committed'}`;
+}

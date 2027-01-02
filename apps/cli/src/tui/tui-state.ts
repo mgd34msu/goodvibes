@@ -114,6 +114,7 @@ import { EnteredLines, type EnteredLine } from './input-line-queue.ts';
 import { messageFileRows } from './file-rows.ts';
 import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
+import type { FolderInGit } from './git-changes.ts';
 import { guideOfChat } from './model-guide.ts';
 import type { CanAnswer } from '@goodvibes/client-runtime';
 import { NO_MODEL_YET } from '@goodvibes/contracts';
@@ -869,11 +870,12 @@ export interface TuiSessionState extends KeptChats {
   readonly fileSearch: FileSearch;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
-  /** As the service last said it; empty until then. */
+  /** As the service last said it for the open chat; empty until then. */
   decisionModel: DecisionModelState;
   /** Whether GoodVibes' own agent has a model to answer with; undefined until the service has said it. */
   canAnswer: CanAnswer | undefined;
-  gitDirty: boolean;
+  /** What Git last said, which may be of the folder before; see `gitOfChat`. */
+  git: FolderInGit | undefined;
   lastSlashQuery: string;
   turnStartedAt: number | null;
   /** Something was typed, sent, opened or chosen since the window opened. */
@@ -969,7 +971,8 @@ export interface TuiSessionActions {
   readonly openInBrowser: (url: string | undefined) => void;
   /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */
   readonly lendTerminal: (onInput: (typed: string) => void, onResize: () => void) => () => void;
-  readonly refreshGitDirty: () => void;
+  /** Asks Git how it stands with the folder of the open chat. */
+  readonly refreshGit: () => void;
   readonly followCommits: () => void;
   readonly refreshAutonomyFallback: () => void;
   /** Loads the chat anew. The notice comes when it is there, and so do the lines, below it. */
@@ -1228,7 +1231,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     slashSelectionMoved: false,
     decisionModel: {},
     canAnswer: undefined,
-    gitDirty: false,
+    git: undefined,
     lastSlashQuery: '',
     turnStartedAt: null,
     isUsed: false,
@@ -1299,6 +1302,10 @@ export function sessionFolder(s: TuiSessionState): string {
 export function sessionFolderHere(s: TuiSessionState): string {
   return s.deps.sshActive ? s.cwd : folderOfSessionHere(s.client, s.activeSessionId, s.cwd);
 }
+
+/** What Git says of the folder of the open chat, once it has answered. The folders of other computers aren't asked about. */
+export const gitOfChat = (s: TuiSessionState): FolderInGit | undefined =>
+  (s.git?.cwd === sessionFolder(s) && !getActiveSession(s).machine ? s.git : undefined);
 
 export function isTurnRunning(s: TuiSessionState): boolean {
   const cur = getActiveSession(s);

@@ -953,6 +953,8 @@ export interface CompositorHeaderState {
   readonly isLimited?: boolean | undefined;
   readonly keys?: Pick<MainKeys, 'menu' | 'autonomy' | 'fleet'> | undefined;
   readonly gitBranch?: string | undefined;
+  /** The chat was given none of its own. Where there is little room, this one goes first. */
+  readonly isBranchOfFolder?: boolean | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
   readonly pendingApprovals: number;
@@ -1924,7 +1926,7 @@ export function buildScreenFrame(
   const rightCandidates: Array<{ readonly priority: number; readonly rendered: string }> = [];
   if (safeBranch) {
     const dirtySuffix = state.header.gitDirty ? `${fg(tokens.warning)}, changed${rst}` : '';
-    rightCandidates.push({ priority: 2, rendered: `${fg(tokens.textFaint)}branch ${safeBranch}${rst}${dirtySuffix}` });
+    rightCandidates.push({ priority: state.header.isBranchOfFolder ? 0 : 2, rendered: `${fg(tokens.textFaint)}branch ${safeBranch}${rst}${dirtySuffix}` });
   }
   if (typeof state.header.contextPercent === 'number' && Number.isFinite(state.header.contextPercent)) {
     const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));

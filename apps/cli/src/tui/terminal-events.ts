@@ -1773,7 +1773,7 @@ export function handleDaemonEvent(
     tui.turnStartedAt = tui.client.serviceNow();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
-    if (env.event.type === 'turn.completed') actions.refreshGitDirty();
+    actions.refreshGit();
   }
   syncMessages(tui);
   actions.syncSpinner();

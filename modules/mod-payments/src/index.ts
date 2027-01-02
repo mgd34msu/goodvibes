@@ -2,12 +2,13 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
+  calendarDayIn, chatsOf, defineModule, startOfDayIn, unrefTimer, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { redactPaymentCards } from '@goodvibes/redaction';
+import { NEXT_TRY_MS, regularJob } from '@goodvibes/sandbox';
 import { MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
 import { BankChecks, joinCode, type BankCheck } from './bank-checks.ts';
 import { BrowserCheckoutDriver, type SubmitOrderResult } from './browser-checkout-driver.ts';
@@ -680,6 +681,7 @@ export function createPaymentsModule(
         onChanged: () => {
           options?.purchaseHost?.changed();
           tellOthers();
+          watchTime();
         },
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
         onAnsweredByChannel: (win, text) => options?.purchaseHost?.tellByChannel(win, text, true),
@@ -808,6 +810,27 @@ export function createPaymentsModule(
       }
     }
     pruneStalePartialFillLocks();
+  };
+
+  const purchasesInHand = (): ReadonlySet<string> => new Set([...inFlightFillWindows, ...inFlightSubmitWindows, ...bankChecks.openIds()]);
+  let isRunning = false;
+  let nextEnd: ReturnType<typeof setTimeout> | undefined;
+  const setNextEnd = regularJob('Looking when the time of a purchase is up', (waitWhenOver: number) => {
+    clearTimeout(nextEnd);
+    const at = isRunning ? getWindows().nextEnd(purchasesInHand()) : undefined;
+    if (at === undefined) return;
+    const left = at - Date.now();
+    nextEnd = setTimeout(endOverdue, left > 0 ? left : waitWhenOver);
+    unrefTimer(nextEnd);
+  });
+  const watchTime = (): void => { setNextEnd(0); };
+  const endThem = regularJob('Ending the purchases whose time is up', () => {
+    if (getWindows().endOverdue(purchasesInHand()) > 0) pruneStalePartialFillLocks();
+  });
+  /** A purchase that wasn't made in its time is over, and the lists say so at once. */
+  const endOverdue = (): void => {
+    endThem();
+    setNextEnd(NEXT_TRY_MS);
   };
 
   const clearPartialFillLocksOnCleanFill = (windowId: string, pageKey: string): void => {
@@ -945,6 +968,8 @@ export function createPaymentsModule(
         return purchase.windowId;
       };
       const { cutOffOrders } = w.runRecoverySweep();
+      isRunning = true;
+      watchTime();
       if (cutOffOrders.length > 0) options?.purchaseHost?.tellCutOffOrders(cutOffOrders.map((win) => {
         const wasAtBank = win.resolutionNote === BANK_CUT_OFF;
         return {
@@ -1532,6 +1557,8 @@ export function createPaymentsModule(
         }).optional(),
         handler: async (p) => {
           const sessionId = chats.ofCall(p?.sessionId);
+          // While the computer slept, the time went on and no timer ran.
+          endOverdue();
           const manager = getWindows();
           const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
           const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
@@ -1628,8 +1655,7 @@ export function createPaymentsModule(
         description: 'Run checkout crash-recovery sweep marking expired or interrupted checkouts safely',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          const activeInFlight = new Set<string>([...inFlightFillWindows, ...inFlightSubmitWindows, ...bankChecks.openIds()]);
-          const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: activeInFlight });
+          const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: purchasesInHand() });
           pruneStalePartialFillLocks();
           return res;
         },
@@ -1754,6 +1780,7 @@ export function createPaymentsModule(
         } finally {
           inFlightFillWindows.delete(p.windowId);
           inFlightFillPages.delete(pageKey);
+          watchTime();
         }
       };
 
@@ -2008,6 +2035,7 @@ export function createPaymentsModule(
         } finally {
           inFlightSubmitWindows.delete(p.windowId);
           inFlightSubmitPages.delete(pageKey);
+          watchTime();
         }
       };
 
@@ -2324,6 +2352,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = chatOfTool(toolCtx);
             const parsed = toolWindowStatusSchema.parse(input ?? {});
+            endOverdue();
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
               // Any session can look for an open order, since none buys the same again before it is settled.
@@ -2462,6 +2491,8 @@ export function createPaymentsModule(
       });
     },
     dispose() {
+      isRunning = false;
+      clearTimeout(nextEnd);
       for (const list of shared) list.stop();
       shared = [];
       for (const windowId of bankChecks.openIds()) endBankCheck(windowId);

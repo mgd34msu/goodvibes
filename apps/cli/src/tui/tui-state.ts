@@ -248,6 +248,8 @@ export type ActiveWorkspaceModal =
       /** What the hooks or Git printed about the last commit, until another file is looked at. */
       commitReport?: readonly string[] | undefined;
       isLoading?: boolean | undefined;
+      /** Nothing was changed in the folder at all, whatever the view. */
+      isClean?: boolean | undefined;
       /** Why the changes could not be read. */
       problem?: string | undefined;
       statusNotice?: string | undefined;

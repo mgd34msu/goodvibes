@@ -392,6 +392,7 @@ function buildWorkspaceModalLayerUncached(
       commit: commitViewOf(wm, s.client.getState().rights),
       problem: wm.problem,
       isLoading: wm.isLoading,
+      isClean: wm.isClean,
       isLight,
       tokens,
     });

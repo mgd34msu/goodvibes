@@ -1,4 +1,4 @@
-import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
+import { commitHooksLine, commitRunLine, nothingInView } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
@@ -44,6 +44,18 @@ const VIEW_NAMES: Readonly<Record<ChangesViewScope, string>> = {
   staged: 'Staged',
   head: 'All',
   session: 'This Chat',
+};
+
+/** In place of the files. The column has no room for the longer sentence of the web app about a folder without changes. */
+const emptyText = (scope: ChangesViewScope, isClean: boolean | undefined): string =>
+  (isClean || scope === 'head' ? 'Nothing was changed.' : nothingInView(({ working: 'unstaged', staged: 'staged', session: 'chat' } as const)[scope], false));
+
+/** Beside the title of a view without a file, while there are changes in others. */
+const NOTHING_IN: Readonly<Record<ChangesViewScope, string>> = {
+  working: 'nothing unstaged',
+  staged: 'nothing staged',
+  head: 'no changes',
+  session: 'nothing from this chat',
 };
 
 export interface ChangedFileEntry {
@@ -277,6 +289,8 @@ export function buildChangesModal(input: {
   /** Why the changes could not be read. */
   readonly problem?: string | undefined;
   readonly isLoading?: boolean | undefined;
+  /** Nothing was changed in the folder at all, whatever the view. */
+  readonly isClean?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -293,7 +307,7 @@ export function buildChangesModal(input: {
   const totalRemoved = input.files.reduce((sum, f) => sum + f.removed, 0);
   const subLabel = input.files.length > 0
     ? `${input.files.length} file${input.files.length === 1 ? '' : 's'} · +${totalAdded}/-${totalRemoved}`
-    : input.problem || input.isLoading ? '' : 'clean';
+    : input.problem || input.isLoading ? '' : input.isClean ? 'clean' : NOTHING_IN[input.scope];
   const frame = beginModal(input.cols, input.rows, {
     title: 'Changes',
     sub: subLabel,
@@ -323,7 +337,7 @@ export function buildChangesModal(input: {
   const fileRows: KitRow[] = input.files.length === 0
     ? [
         ...(onCompare ? [compareRow] : []),
-        { label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Nothing was changed.', muted: true },
+        { label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : emptyText(input.scope, input.isClean), muted: true },
       ]
     : [compareRow, ...input.files.map((f, idx): KitRow => ({
         mark: f.reviewed ? '✓' : f.staged ? '●' : f.partlyStaged ? '◐' : '○',

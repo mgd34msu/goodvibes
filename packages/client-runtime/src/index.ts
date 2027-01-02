@@ -78,6 +78,7 @@ export * from './templates.ts';
 export { endSignIn, isPairingToken, isWithCookie, type SignInToEnd } from './sign-out.ts';
 export * from './fetch-all-pages.ts';
 export * from './restore-report.ts';
+export * from './git-files.ts';
 export * from './long-running-calls.ts';
 export { StoppedCallError, type WaitingCall } from './rpc-call-liveness.ts';
 export * from './connection-errors.ts';

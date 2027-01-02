@@ -22,8 +22,10 @@ import {
   fleetNodeStatus,
   folderOfChat,
   isNotInstalled,
+  nothingInView,
   stateWords,
   type ClientRuntimeState,
+  type GitFileState,
   type GoodVibesClient,
   type KeptAnswer,
   type ProgramRpcCall,
@@ -36,7 +38,7 @@ import {
 import { firstChars, isAtWork, isBranchName, mayCall, shortTitle, toBranchName, type DriverId, type FleetNodeRecord, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { resolveClientAuthToken } from '../lib/auth-token.ts';
-import { isPartlyStaged, listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
+import { isPartlyStaged, listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, followDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isLoopbackHostName, isTauriDesktop, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
@@ -1211,7 +1213,7 @@ export function InspectorPanels(props: {
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   {gitChanges === null
                     ? gitChangesError || 'Loading changes…'
-                    : gitChanges.mode === 'staged' ? 'Nothing is staged.' : gitChanges.mode === 'unstaged' ? 'All changes are staged.' : 'Nothing was changed since the last commit.'}
+                    : nothingInView(gitChanges.mode, gitChanges.status.length === 0)}
                 </div>
               ) : (
                 changedFiles.slice(0, drawnFiles).map((changed) => {

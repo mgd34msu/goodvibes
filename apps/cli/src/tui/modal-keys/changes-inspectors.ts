@@ -29,6 +29,7 @@ import { openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
+import { CHANGES_OVER_SSH } from '../settings-toggles.ts';
 import { addTemplate, openTemplate } from '../template-screen.ts';
 import { pressedInLine } from '../text-input-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -209,10 +210,12 @@ export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: 
   const isCurrent = (): boolean =>
     !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.scope === scope && tui.changesLoadSeq === ticket;
   let files: ChangedFileEntry[] = [];
+  let isClean = false;
   let problem: string | undefined;
   const known = (): readonly ChangedFileEntry[] => (wm.files.length > 0 ? wm.files : wm.reviewedIn?.[scope] ?? []);
   try {
-    files = await loadChangesModalFiles(tui, scope);
+    if (tui.deps.sshActive) problem = CHANGES_OVER_SSH;
+    else ({ files, isClean } = await loadChangesModalFiles(tui, scope));
     // Whether a large file is still as it was reviewed shows only in all of its lines
     const reviewed = new Set(known().filter((file) => file.reviewed && !file.isCut).map(({ path }) => path));
     if (files.some((file) => file.isCut && reviewed.has(file.path))) {
@@ -227,6 +230,7 @@ export async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: 
   const seen = new Map(known().map((file) => [file.path, file]));
   const selected = wm.files[wm.selectedIndex]?.path;
   wm.isLoading = false;
+  wm.isClean = isClean;
   wm.problem = problem;
   // What was reviewed stays reviewed until it changes.
   wm.files = files.map((file) => {

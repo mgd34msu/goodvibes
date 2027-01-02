@@ -1,15 +1,7 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
+import { isConflicted, isInFolder, isInIndex, whyNotLoaded, type GitFileState } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { computeSemanticDiff } from './semantic-diff.ts';
 import type { ChangedFileEntry, ChangesViewScope } from './modals/changes-diff.ts';
-
-/** What `git.status` says of a file. */
-export interface GitFileState {
-  readonly path: string;
-  readonly oldPath?: string | undefined;
-  readonly indexStatus?: string | undefined;
-  readonly worktreeStatus?: string | undefined;
-}
 
 export interface GitFileCount {
   readonly path: string;
@@ -204,11 +196,6 @@ function splitDiff(diff: string): FileChanges[] {
   return files;
 }
 
-const isConflicted = (s: GitFileState): boolean =>
-  s.indexStatus === 'U' || s.worktreeStatus === 'U' || (s.indexStatus === s.worktreeStatus && (s.indexStatus === 'A' || s.indexStatus === 'D'));
-const isInIndex = (s: GitFileState): boolean => !isConflicted(s) && Boolean(s.indexStatus) && !/[ ?!]/.test(s.indexStatus!);
-const isInFolder = (s: GitFileState): boolean => isConflicted(s) || (Boolean(s.worktreeStatus) && s.worktreeStatus !== ' ');
-
 /** What happened to a file besides its changed lines. */
 function describeFile(file: FileChanges): string {
   return [
@@ -306,13 +293,20 @@ export function readChangedFiles(
 
 const MODES = { working: 'unstaged', staged: 'staged', head: 'head', session: 'head' } as const;
 
+export interface ChangedFiles {
+  /** Those of the view. */
+  readonly files: ChangedFileEntry[];
+  /** Nothing was changed in the folder at all, whatever the view. */
+  readonly isClean: boolean;
+}
+
 /** The changed files of a folder, with every changed line and the contents of new files. */
-export async function loadChangedFiles(call: Call, cwd: string, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {
-  const [status, changes] = await Promise.all([
+export async function loadChangedFiles(call: Call, cwd: string, scope: ChangesViewScope): Promise<ChangedFiles> {
+  const [{ files = [] }, changes] = await Promise.all([
     call<{ files?: readonly GitFileState[] }>('git.status', { cwd }),
     call<GitChanges>('git.diff', { cwd, mode: MODES[scope], newFiles: true }),
   ]);
-  return readChangedFiles(changes.diff ?? '', status.files ?? [], scope, changes);
+  return { files: readChangedFiles(changes.diff ?? '', files, scope, changes), isClean: files.length === 0 };
 }
 
 /** The text of all changes of a folder, for where there is no window for them. */
@@ -328,7 +322,7 @@ export async function readChangesAsText(call: Call, cwd: string): Promise<string
 
 /** The changed files of a folder as text, for where there is no window for them. */
 export async function listChangedFiles(call: Call, cwd: string): Promise<string> {
-  const [status, files] = await Promise.all([
+  const [status, { files }] = await Promise.all([
     call<{ branch?: string }>('git.status', { cwd }),
     loadChangedFiles(call, cwd, 'head'),
   ]);

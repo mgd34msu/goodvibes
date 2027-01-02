@@ -35,14 +35,13 @@ import {
   filterMcpServers,
   filterProviderModalEntries,
   SETTINGS_TOPICS,
-  type ChangedFileEntry,
   type ChangesViewScope,
   type McpWorkspaceServerEntry,
   type ResourceInspectorItem,
   type SettingsModalEntry,
   type SettingsTopic,
 } from '../modals.ts';
-import { loadChangedFiles } from '../git-changes.ts';
+import { loadChangedFiles, type ChangedFiles } from '../git-changes.ts';
 import { mcpFormAfter, mcpPlaceAfter, type McpForm } from '../mcp-form.ts';
 import { describeTool } from '@goodvibes/client-runtime/tool-call-text';
 import type { ListedWorkflow } from '../modals/inspectors.ts';
@@ -756,14 +755,13 @@ export async function loadRecentCommits(tui: TuiSessionState): Promise<readonly 
   }
 }
 
-export async function loadChangesModalFiles(tui: TuiSessionState, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {
-  if (tui.deps.sshActive) return [];
+export async function loadChangesModalFiles(tui: TuiSessionState, scope: ChangesViewScope): Promise<ChangedFiles> {
   const cwd = sessionFolder(tui);
-  const [files, own] = await Promise.all([
+  const [{ files, isClean }, own] = await Promise.all([
     loadChangedFiles((method, params) => tui.client.call(method, params), cwd, scope),
     scope === 'session' ? filesOfSession(tui, cwd) : undefined,
   ]);
-  return own ? files.filter((file) => own.has(file.path) || (file.oldPath !== undefined && own.has(file.oldPath))) : files;
+  return { files: own ? files.filter((file) => own.has(file.path) || (file.oldPath !== undefined && own.has(file.oldPath))) : files, isClean };
 }
 
 const EDIT_TOOLS = new Set(['edit', 'write', 'multi_edit', 'undo_edit']);

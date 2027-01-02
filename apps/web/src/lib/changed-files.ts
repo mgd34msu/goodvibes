@@ -1,12 +1,5 @@
+import { isInFolder, isInIndex, type GitFileState } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff, type ParsedDiffFile } from './diff-parser.ts';
-
-/** What `git.status` says of a file. */
-export interface GitFileState {
-  readonly path: string;
-  readonly oldPath?: string | undefined;
-  readonly indexStatus?: string | undefined;
-  readonly worktreeStatus?: string | undefined;
-}
 
 /** What `git.diff` says of the changes, new files included. */
 export interface GitChanges {
@@ -33,11 +26,6 @@ export interface ChangedFile extends ParsedDiffFile {
   readonly toStage: readonly string[];
   readonly toUnstage: readonly string[];
 }
-
-const isConflicted = (s: GitFileState): boolean =>
-  s.indexStatus === 'U' || s.worktreeStatus === 'U' || (s.indexStatus === s.worktreeStatus && (s.indexStatus === 'A' || s.indexStatus === 'D'));
-const isInIndex = (s: GitFileState): boolean => !isConflicted(s) && Boolean(s.indexStatus) && !/[ ?!]/.test(s.indexStatus!);
-const isInFolder = (s: GitFileState): boolean => isConflicted(s) || (Boolean(s.worktreeStatus) && s.worktreeStatus !== ' ');
 
 /** Whether some of the changes are staged and others are not. */
 export const isPartlyStaged = (files: readonly GitFileState[]): boolean => files.some(isInIndex) && files.some(isInFolder);

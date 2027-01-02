@@ -194,11 +194,16 @@ export async function connectCliDaemonSession(input: {
   readonly snapshot: ShellSnapshot;
 }> {
   const { parsed, options, dataDir, lifecycle } = input;
+  const opensChat = parsed.command === 'tui' || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
+  const isLongLivedClient = opensChat || Boolean(parsed.watch);
+  // An editor keeps its `goodvibes acp` for as long as it runs
+  const staysOpen = isLongLivedClient || parsed.command === 'acp';
   const conn = await bootstrapDaemonConnection({
     standalone: parsed.standalone,
     sshTarget: parsed.sshTarget,
     dataDir,
     standaloneDaemonOptions: options.standaloneDaemonOptions,
+    staysOpen,
   });
   const wsUrl = conn.wsUrl;
   const token = conn.token;
@@ -207,8 +212,6 @@ export async function connectCliDaemonSession(input: {
   lifecycle.embeddedDaemon = conn.embeddedDaemon;
   lifecycle.ephemeralStandaloneDir = conn.ephemeralStandaloneDir;
 
-  const opensChat = parsed.command === 'tui' || (parsed.command === 'sessions' && parsed.subArgs[0] === 'resume');
-  const isLongLivedClient = opensChat || Boolean(parsed.watch);
   const derivedHttpBaseUrl = (() => {
     try {
       const u = new URL(wsUrl);
@@ -227,8 +230,7 @@ export async function connectCliDaemonSession(input: {
     ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
     token,
     ...(lifecycle.renewAccess ? { renewAccess: lifecycle.renewAccess } : {}),
-    // An editor keeps its `goodvibes acp` for as long as it runs
-    reconnect: isLongLivedClient || parsed.command === 'acp',
+    reconnect: staysOpen,
     compact: true,
     // `goodvibes run` hands on what comes in, with all of it
     ...(isLongLivedClient ? { showsFiles: false } : {}),

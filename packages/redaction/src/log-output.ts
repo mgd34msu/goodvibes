@@ -24,6 +24,22 @@ function cleanLine(args: readonly unknown[]): string {
 /** A text as it may stand in the log, for what is kept of it elsewhere. */
 export const cleanForLog = (text: string): string => cleanLine([text]);
 
+const MOST_UNSHOWN = 100;
+let unshown: string[] | undefined;
+
+/**
+ * For a program that draws on the whole terminal, across which its log would stand: what it logs from here on is kept instead.
+ * What this returns ends that, and gives the last of it.
+ */
+export function keepLogOffScreen(): () => readonly string[] {
+  const kept: string[] = [];
+  unshown = kept;
+  return () => {
+    if (unshown === kept) unshown = undefined;
+    return kept;
+  };
+}
+
 /** Gets an error that nobody has handled, and says whether the program can go on. Without one, no program does. */
 let goesOnAfter: ((err: unknown) => boolean) | undefined;
 
@@ -46,7 +62,12 @@ export function cleanLogOutput(endProgram: (code: number) => void): void {
   isCleaned = true;
   for (const method of METHODS) {
     const write = console[method].bind(console);
-    console[method] = (...args: unknown[]) => write(cleanLine(args));
+    console[method] = (...args: unknown[]) => {
+      const line = cleanLine(args);
+      if (!unshown) return write(line);
+      unshown.push(line);
+      if (unshown.length > MOST_UNSHOWN) unshown.shift();
+    };
   }
   const onError = (err: unknown): void => {
     try {

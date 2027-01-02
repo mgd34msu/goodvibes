@@ -22,6 +22,7 @@ import {
 import { MailEndUnknownError } from './mail-handover.ts';
 import { EmailService, SWITCHED_OFF } from './service.ts';
 import { sharedMailboxes } from './shared-accounts.ts';
+import { sharedAwaitedMails } from './shared-awaited-mails.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
@@ -66,13 +67,18 @@ export function createEmailModule(
   let disposed = true;
   const getService = (): EmailService => {
     if (disposed) throw new Error(SWITCHED_OFF);
-    if (!service) service = new EmailService(db, exposure, sender, transport);
+    if (!service) {
+      service = new EmailService(db, exposure, sender, transport);
+      service.onSettingsMailbox = () => tellAccounts();
+      service.supervisor.onExpectationsChanged = () => sharedAwaited?.changed();
+    }
     return service;
   };
   const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
   let shared: SharedListHandle | undefined;
+  let sharedAwaited: SharedListHandle | undefined;
   const tellAccounts = (): void => {
-    transport?.onAccounts?.(getService().accounts.listAccounts());
+    transport?.onAccounts?.(getService().accounts.listAccounts(), getService().settingsMailbox.sharedName);
     shared?.changed();
   };
   const openings = new FileOpenings(transport?.device ?? (() => 'owner'), (id, others) => getService().filesOfSameMail(id, others));
@@ -117,6 +123,7 @@ export function createEmailModule(
         for (const id of ids) if (getService().accounts.getAccount(id)) getService().mailboxConnected(id);
         getService().mailsChanged();
       }));
+      sharedAwaited = transport?.shareList?.(sharedAwaitedMails(getService));
       stopListening = transport?.onOutsideKeys?.(() => service?.outsideKeysHeard());
       transport?.onOpenings?.(openings);
       const chats = chatsOf({ ...transport, isKnownSession: (id) => getService().isVerifiedSession(id) }, 'your email');
@@ -685,6 +692,7 @@ export function createEmailModule(
       disposed = true;
       stopListening?.();
       shared?.stop();
+      sharedAwaited?.stop();
       service?.dispose();
       service = null;
       openings.forget(() => true);

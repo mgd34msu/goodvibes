@@ -377,6 +377,9 @@ type ConnectedMailbox = {
 
 type NewMail = Pick<ImapFetchedMessage, 'receivedAt' | 'arrivedAt'>;
 
+/** A mail as it is compared with those that are waited for. */
+type MailToCompare = Parameters<InboundMailSupervisor['triagePersistedInbound']>[0];
+
 /** A mail that came in while nobody looked can carry an earlier date than the last one that was here. */
 const GAP_MARGIN_MS = 2 * 24 * 3600_000;
 
@@ -539,7 +542,9 @@ export class EmailService {
   private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly sentMails: SentMails;
-  private readonly settingsMailbox: SettingsMailbox;
+  readonly settingsMailbox: SettingsMailbox;
+  /** Hears when another mailbox is set up in the settings. */
+  onSettingsMailbox: (() => void) | undefined;
   /** Mailboxes in which the sent mails and the copies of drafts are being looked at. */
   private readonly tidying = new Set<string>();
   /** When a sent mail is looked for or put into its mailbox again, by its id. */
@@ -1067,8 +1072,7 @@ export class EmailService {
 
     if (!isReceived) return finalId;
 
-    // Record-before-notice inbound triage against active expectations
-    const notice = this.supervisor.triagePersistedInbound({
+    this.triage({
       emailId: finalId,
       accountId: input.accountId ?? 'default',
       fromAddr,
@@ -1078,9 +1082,6 @@ export class EmailService {
       ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
       ...(messageId ? { messageId } : {}),
     });
-    if (notice.matchedExpectationIds.length > 0) {
-      this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);
-    }
     if (input.isNews && folder === 'inbox') {
       this.transport?.onMailCameIn?.({
         id: finalId, accountId: acctScope, fromAddr, subject, text: text.body, receivedAt, arrivedAt: input.arrivedAt, ...(messageId ? { messageId } : {}),
@@ -1088,6 +1089,24 @@ export class EmailService {
     }
 
     return finalId;
+  }
+
+  /** Compares a mail that is stored with those that are waited for, and tells of it when it is one of them. */
+  private triage(mail: MailToCompare): void {
+    const { matchedExpectationIds } = this.supervisor.triagePersistedInbound(mail);
+    if (matchedExpectationIds.length > 0) this.db.query("UPDATE mod_emails SET triage_status = 'matched' WHERE id = ?").run(mail.emailId);
+  }
+
+  /** What another machine of the group waits for is known here now. It can have come in before that. */
+  lookForAwaited(ids: readonly string[]): void {
+    this.mailsChanged();
+    const since = this.supervisor.listExpectations().filter(({ id }) => ids.includes(id)).map(({ createdAt }) => createdAt);
+    if (since.length === 0) return;
+    const mails = this.db.query<Omit<MailToCompare, 'messageId'> & { readonly messageId: string | null }, [number]>(
+      `SELECT id AS emailId, COALESCE(account_id, 'default') AS accountId, from_addr AS fromAddr, subject, received_at AS receivedAt, message_id AS messageId
+       FROM mod_emails WHERE folder IN ('inbox', 'archive') AND received_at >= ? ORDER BY received_at`,
+    ).all(Math.min(...since));
+    for (const { messageId, ...mail } of mails) this.triage({ ...mail, ...(messageId === null ? {} : { messageId }) });
   }
 
   private isStored(id: string): boolean {
@@ -2060,7 +2079,9 @@ export class EmailService {
   }
 
   private settingsMailboxIs(name: string): void {
+    const before = this.settingsMailbox.sharedName;
     if (this.settingsMailbox.isNow(name)) this.mailsChanged();
+    if (this.settingsMailbox.sharedName !== before) this.onSettingsMailbox?.();
   }
 
   /**

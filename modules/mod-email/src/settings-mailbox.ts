@@ -60,6 +60,12 @@ export class SettingsMailbox {
     this.name = db.query<{ name: string }, []>('SELECT name FROM mod_email_settings_mailbox').get()?.name;
   }
 
+  /** The same on every machine that has it, in its settings or as an account: its address, or else the server and the user. */
+  get sharedName(): string | undefined {
+    const user = this.name && userIn(this.name);
+    return user?.includes('@') ? user : this.name;
+  }
+
   /** Whether the settings name another one by now. */
   isGone(name: string): boolean {
     return this.name !== undefined && isOtherMailbox(this.name, name);

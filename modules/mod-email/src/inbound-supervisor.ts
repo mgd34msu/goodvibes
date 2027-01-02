@@ -28,13 +28,16 @@ export interface EmailExpectation {
   readonly fromPattern?: string | undefined;
   readonly subjectPattern?: string | undefined;
   readonly expiresAt: number;
+  /** Missing when another machine of the group has fetched it. */
   readonly matchedEmailId?: string | undefined;
+  /** When it arrived; missing while it is waited for. */
   readonly matchedAt?: number | undefined;
   readonly createdAt: number;
 }
 
 export interface InboundTriageNotice {
   readonly emailId: string;
+  /** `default` is the mailbox set up in the settings. */
   readonly accountId: string;
   readonly fromAddr: string;
   readonly subject: string;
@@ -145,6 +148,8 @@ export class InboundMailSupervisor {
   private activeTickAbort: AbortController | null = null;
   private pollGen = 0;
   private stopped = false;
+  /** Hears when the user waits for another mail or for one less, and when one has arrived. */
+  onExpectationsChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -289,6 +294,7 @@ export class InboundMailSupervisor {
       `INSERT INTO mod_email_expectations (id, label, from_pattern, subject_pattern, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     ).run(id, label, fromPattern, subjectPattern, expiresAt, now);
+    this.onExpectationsChanged?.();
     return {
       id,
       label,
@@ -299,9 +305,21 @@ export class InboundMailSupervisor {
     };
   }
 
+  /** One that was added or changed on another machine. What has arrived here stays arrived. */
+  putExpectation({ id, label, fromPattern, subjectPattern, expiresAt, matchedAt, createdAt }: EmailExpectation): void {
+    this.db.query(
+      `INSERT INTO mod_email_expectations (id, label, from_pattern, subject_pattern, expires_at, matched_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET label = excluded.label, from_pattern = excluded.from_pattern, subject_pattern = excluded.subject_pattern,
+         expires_at = excluded.expires_at, matched_at = COALESCE(excluded.matched_at, matched_at), created_at = excluded.created_at`,
+    ).run(id, label, fromPattern ?? null, subjectPattern ?? null, expiresAt, matchedAt ?? null, createdAt);
+  }
+
   /** Stops waiting for it, or takes it off the list when that is over. */
   removeExpectation(id: string): boolean {
-    return this.db.query('DELETE FROM mod_email_expectations WHERE id = ?').run(id).changes > 0;
+    const isRemoved = this.db.query('DELETE FROM mod_email_expectations WHERE id = ?').run(id).changes > 0;
+    if (isRemoved) this.onExpectationsChanged?.();
+    return isRemoved;
   }
 
   /** What is still waited for; with `isWithPast` also what arrived or did not come in time, after it, until the owner takes it off the list. */
@@ -310,7 +328,7 @@ export class InboundMailSupervisor {
       { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
       [number, boolean]
     >(
-      `SELECT * FROM (SELECT *, matched_email_id IS NULL AND expires_at > ? AS is_waiting FROM mod_email_expectations)
+      `SELECT * FROM (SELECT *, matched_at IS NULL AND expires_at > ? AS is_waiting FROM mod_email_expectations)
        WHERE is_waiting OR ? ORDER BY is_waiting DESC, created_at DESC, id`,
     ).all(Date.now(), isWithPast);
     return rows.map((r) => ({
@@ -356,7 +374,7 @@ export class InboundMailSupervisor {
       const subjOk = !exp.subjectPattern || subject.includes(comparableSubject(exp.subjectPattern));
       if (fromOk && subjOk) {
         const res = this.db.query(
-          'UPDATE mod_email_expectations SET matched_email_id = ?, matched_at = ? WHERE id = ? AND matched_email_id IS NULL',
+          'UPDATE mod_email_expectations SET matched_email_id = ?, matched_at = ? WHERE id = ? AND matched_at IS NULL',
         ).run(msg.emailId, now, exp.id);
         if (res.changes > 0) {
           matchedIds.push(exp.id);
@@ -374,6 +392,7 @@ export class InboundMailSupervisor {
       ...(msg.messageId ? { messageId: msg.messageId } : {}),
     };
     if (matchedIds.length > 0) {
+      this.onExpectationsChanged?.();
       this.onNotice?.(notice);
     }
     return notice;

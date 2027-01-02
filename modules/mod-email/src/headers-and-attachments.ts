@@ -108,8 +108,11 @@ export interface EmailTransportOptions {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
-  /** Gets the connected accounts at the start, whenever they change, and when the module ends. */
-  readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
+  /**
+   * Gets the connected accounts at the start, whenever they change, and when the module ends. `inSettings` is the address
+   * of the mailbox set up in the settings, or what else stands for it on every machine that has it.
+   */
+  readonly onAccounts?: ((accounts: readonly EmailAccountRecord[], inSettings?: string) => void) | undefined;
   /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
   readonly onMailsChanged?: (() => void) | undefined;
   /** Gets each mail that comes into an inbox, once. Those that were there when it was connected are none of them. */

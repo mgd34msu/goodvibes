@@ -276,8 +276,6 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {
     takeWay(tui, actions, action.takeWay);
-  } else if (action.openProcessId) {
-    actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
     openProgramServer(tui, actions, action.openServer);
   } else if (action.openFile) {

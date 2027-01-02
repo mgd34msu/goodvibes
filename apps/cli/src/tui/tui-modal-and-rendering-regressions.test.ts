@@ -327,9 +327,9 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
 
     // 5. DiffEngine.diff overwrites stale cell even if an orphan `''` continuation cell appears after width-1 char
     const prev = new TerminalBuffer(4, 1);
-    prev.blitLine(0, stringToLine('ABCD', { width: 4 }));
+    prev.shareRow(0, stringToLine('ABCD', { width: 4 }));
     const next = new TerminalBuffer(4, 1);
-    next.blitLine(0, [
+    next.shareRow(0, [
       { char: 'a', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
       { char: '', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },
       { char: 'C', fg: '', bg: '', bold: false, dim: false, underline: false, italic: false, strikethrough: false },

@@ -884,36 +884,6 @@ export class TerminalBuffer {
     this.dirtyRows[y] = true;
   }
 
-  blitLine(y: number, incoming: Line): void {
-    if (y < 0 || y >= this.height) return;
-    const current = this.cells[y]!;
-    let matches = true;
-    for (let x = 0; x < this.width; x += 1) {
-      const inc = x < incoming.length ? incoming[x]! : createEmptyCell();
-      const cur = current[x]!;
-      if (
-        !cellsVisuallyEqual(cur, inc)
-        || cur.chrome !== inc.chrome
-        || cur.wrapJoin !== inc.wrapJoin
-        || cur.verbatim !== inc.verbatim
-      ) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return;
-    const row = this.ensureOwnRow(y);
-    for (let x = 0; x < this.width; x += 1) {
-      const c = x < incoming.length ? cloneCell(incoming[x]!) : createEmptyCell();
-      // Never place a 2-column wide lead glyph at the rightmost column without its continuation cell
-      if (x === this.width - 1 && isWideGlyph(c.char)) {
-        c.char = ' ';
-      }
-      row[x] = c;
-    }
-    this.dirtyRows[y] = true;
-  }
-
   /** Puts a whole row in, which is not changed afterwards: a later write copies it first. */
   shareRow(y: number, row: Line): void {
     this.cells[y] = row;

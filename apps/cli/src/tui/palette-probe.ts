@@ -202,11 +202,6 @@ export class OscPaletteFilter {
     return this.inOsc === null && (this.pending === '\x1b' || this.pending === '\x1b]');
   }
 
-  /** True whenever the filter is holding ANY buffered state (in-flight OSC, trailing ESC, or partial introducer). */
-  hasPendingState(): boolean {
-    return this.inOsc !== null || this.pending.length > 0;
-  }
-
   getPalette(): TerminalPalette {
     return {
       mode: classifyLuminance(this.background),
@@ -398,26 +393,6 @@ export class OscPaletteFilter {
     }
 
     return passthrough;
-  }
-
-  /**
-   * Flush on probe timeout: discards incomplete OSC garbage (including partial introducers
-   * with `pending.length > 2`), EXCEPT preserves a held standalone `Esc` (`\x1b`, even if
-   * buffered at the tail of an unterminated OSC body) or bare `Alt+]` (`\x1b]`).
-   */
-  flushOnTimeout(): string {
-    const wasInOsc = this.inOsc !== null;
-    const sawTrailingOscEsc = Boolean(this.inOsc?.sawEsc && !this.inOsc.discarding);
-    this.inOsc = null;
-    const held = this.pending;
-    this.pending = '';
-    if (held === '\x1b' || sawTrailingOscEsc) {
-      return '\x1b';
-    }
-    if (!wasInOsc && held === '\x1b]') {
-      return held;
-    }
-    return '';
   }
 
   /**

@@ -1,4 +1,4 @@
-import { readPrivateJson, writePrivateJsonAtomic } from '../private-state-file.ts';
+import { readPrivateJson } from '../private-state-file.ts';
 import { keyNamed, shortcutKey } from './keyboard.ts';
 import { segmentGraphemes } from './width.ts';
 import {
@@ -14,9 +14,8 @@ export {
 };
 
 /**
- * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
- * conflict detection, atomic `keybindings.json` persistence) and Emacs `KillRing` with Unicode
- * word boundaries.
+ * `KeybindingsManager` (the user's `keybindings.json`, leader sequences, context scopes, navigation
+ * translation, conflict detection) and Emacs `KillRing` with Unicode word boundaries.
  */
 
 export interface KeyCombo {
@@ -187,7 +186,7 @@ export class KeybindingsManager {
   private readonly contexts = new Map<string, KeyContext>();
   private readonly overrides = new Map<string, readonly string[]>();
   private readonly notTaken: string[] = [];
-  /** What `combosOf` has worked out. Emptied whenever a context or a binding changes. */
+  /** What `combosOf` has worked out. Emptied when a context is added. */
   private readonly combos = new Map<string, readonly string[]>();
   private leaderPending = false;
 
@@ -248,27 +247,6 @@ export class KeybindingsManager {
       ...unknown.map((id) => `keybindings.json has a key for "${id}", which is no action.`),
       ...this.getConflicts().map(({ sentence }) => sentence),
     ];
-  }
-
-  save(): void {
-    if (!this.filePath) return;
-    const obj: Record<string, readonly string[]> = {};
-    for (const [k, v] of this.overrides.entries()) obj[k] = v;
-    writePrivateJsonAtomic(this.filePath, `${JSON.stringify({ version: 1, overrides: obj }, null, 2)}\n`, 'keybindings');
-  }
-
-  /** Rebind an action (persists unrecognized context keys in `overrides` for lazy contexts). */
-  setBinding(actionId: string, bindings: readonly string[]): void {
-    const valid = bindings.filter((b) => parseKeyText(b) !== null);
-    this.overrides.set(actionId, valid);
-    this.combos.clear();
-    this.save();
-  }
-
-  resetBinding(actionId: string): void {
-    this.overrides.delete(actionId);
-    this.combos.clear();
-    this.save();
   }
 
   getBindings(actionId: string): readonly string[] {

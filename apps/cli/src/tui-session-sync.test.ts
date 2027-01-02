@@ -13,7 +13,7 @@ import { stringToLine } from './tui/cell-grid.ts';
 import { TerminalInputDecoder } from './tui/compositor.ts';
 import { renderMermaidBlock } from './tui/mermaid.ts';
 import { placeDisplayText } from './tui/sequence-diagram.ts';
-import { OscPaletteFilter, sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
+import { sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { getDisplayWidth, stripAnsi } from './tui/width.ts';
@@ -352,7 +352,7 @@ describe('tui session sync', () => {
     ]);
   });
 
-  test('Stateless `sweepPaletteReplies` & hardened `OscPaletteFilter` handle late OSC replies, truncated OSC + typing/Esc, and rapid Alt+]+1+a without wedging', async () => {
+  test('Stateless `sweepPaletteReplies` handles late OSC replies, truncated OSC + typing/Esc, and rapid Alt+]+1+a without wedging', async () => {
     // 3a. Late complete OSC 11/10/4 replies are stripped and reported statelessly
     const replies: OscReplyEvent[] = [];
     const swept = sweepPaletteReplies('hi\x1b]11;rgb:ffff/ffff/ffff\x1b\\there\x1b]10;rgb:0000/0000/0000\x07!', (r) => replies.push(r));
@@ -369,20 +369,7 @@ describe('tui session sync', () => {
     expect(sweepPaletteReplies('hello').passthrough).toBe('hello');
     expect(sweepPaletteReplies('\x1b').passthrough).toBe('\x1b');
 
-    // 3c. Hardened `OscPaletteFilter`: `hasPendingState()` & `flushOnTimeout()` preserve trailing `\x1b` during `inOsc` and clear `pending.length > 2`
-    const filter = new OscPaletteFilter();
-    expect(filter.feed('\x1b]11;rgb:0000\x1b')).toBe('');
-    expect(filter.hasPendingState()).toBe(true);
-    expect(filter.flushOnTimeout()).toBe('\x1b');
-    expect(filter.hasPendingState()).toBe(false);
-
-    expect(filter.feed('\x1b]1')).toBe('');
-    expect(filter.hasPendingState()).toBe(true);
-    expect(filter.flushOnTimeout()).toBe('');
-    expect(filter.hasPendingState()).toBe(false);
-    expect(filter.feed('hello')).toBe('hello');
-
-    // 3d. End-to-end in `runFullScreenTuiSession` (post-probe):
+    // 3c. End-to-end in `runFullScreenTuiSession` (post-probe):
     // - late complete OSC 11 reply updates theme mode to light & strips payload
     // - truncated OSC 11 + Esc never swallows Esc
     // - rapid Alt+] + '1' + 'a' never wedges or discards '1'/'a'

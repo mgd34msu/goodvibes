@@ -86,7 +86,6 @@ export {
 } from './tui/composer.ts';
 export {
   buildScreenFrame,
-  diffFramesToAnsi,
   TerminalInputDecoder,
   TuiCompositor,
 } from './tui/compositor.ts';

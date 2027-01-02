@@ -65,8 +65,6 @@ import { linkedText } from './url-detection.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
 
-export const SYNC_OUTPUT_START = '\x1b[?2026h';
-export const SYNC_OUTPUT_END = '\x1b[?2026l';
 export const ALT_SCREEN_ENTER = `${TERM_ALT_ENTER}${TERM_CLEAR_VIEWPORT}${TERM_KEYBOARD_EXT_ENABLE}${TERM_PASTE_ENABLE}${TERM_FOCUS_ENABLE}${TERM_MOUSE_ENABLE}`;
 export const ALT_SCREEN_LEAVE = `${TERM_MOUSE_DISABLE}${TERM_FOCUS_DISABLE}${TERM_PASTE_DISABLE}${TERM_KEYBOARD_EXT_DISABLE}${TERM_CURSOR_SHOW}${TERM_ALT_EXIT}`;
 
@@ -2399,26 +2397,6 @@ export function buildScreenFrame(
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),
   };
-}
-
-/**
- * Compute minimal ANSI diff string to transition from `prevRows` to `nextFrame`
- * wrapped in Synchronized Output markers (`\x1b[?2026h`...`\x1b[?2026l`).
- */
-export function diffFramesToAnsi(nextFrame: ScreenFrame, prevRows: readonly string[] | null): string {
-  const parts: string[] = [SYNC_OUTPUT_START, '\x1b[?25l'];
-  const fullRedraw = !prevRows || prevRows.length !== nextFrame.rows.length;
-  for (let r = 0; r < nextFrame.rows.length; r += 1) {
-    const nextRow = nextFrame.rows[r]!;
-    if (fullRedraw || prevRows[r] !== nextRow) {
-      parts.push(`\x1b[${r + 1};1H\x1b[2K${nextRow}\x1b[0m`);
-    }
-  }
-  if (nextFrame.cursor.visible) {
-    parts.push(`\x1b[${nextFrame.cursor.row};${nextFrame.cursor.col}H\x1b[?25h`);
-  }
-  parts.push(SYNC_OUTPUT_END);
-  return parts.join('');
 }
 
 /**

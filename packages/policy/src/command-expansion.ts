@@ -255,9 +255,12 @@ const DD_OF_RAW_DEV_RE = new RegExp(`\\bof=${RAW_BLOCK_DEV_SUFFIX_SRC}`);
 const TEE_HEAD_RE = /\btee\b/;
 const TEE_RAW_DEV_RE = new RegExp(`\\s${RAW_BLOCK_DEV_SUFFIX_SRC}(?=$|[\\s;|&)])`);
 
+/** A file such as `mkfs.c` and a folder such as `mkfs-tools` have only the name in them. */
+const MKFS_RE = /\bmkfs(?![-/]|\.(?:\d|ac|adoc|am|bash|c|cc|cfg|conf|cpp|css|cxx|d|diff|go|h|hh|hpp|html|in|ini|java|[cm]?js|json|jsx|kt|log|lua|md|mk|o|out|patch|php|pl|py|rb|rs|rst|s|sh|swift|toml|[cm]?ts|tsx|txt|xml|ya?ml|zig)\b)(?:\.[a-z0-9]+)?\b/;
+
 export const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [
   { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'a command that starts itself over and over until nothing else can run (fork bomb)' },
-  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a disk (mkfs)' },
+  { test: (s) => MKFS_RE.test(s), label: 'formatting a disk (mkfs)' },
   {
     test: (s) => s.includes('/dev/') && commandHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
     label: 'overwriting a disk (dd)',

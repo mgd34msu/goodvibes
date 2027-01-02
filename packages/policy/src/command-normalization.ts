@@ -60,7 +60,7 @@ const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
 /** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
 const canReplace = (command: string): boolean => command.includes('$') || command.includes('<<') || REPLACEABLE_RE.test(command);
-const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[efp]?grep|pkill|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z|s)?sh|which|whereis|whatis|type|command|hash|man|apropos)\b/;
+const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[efp]?grep|pkill|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z|s)?sh|which|whereis|whatis|type|command|hash|man|apropos|mkfs)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
@@ -407,9 +407,9 @@ function readArguments(node: CommandNode, given: readonly ShellWord[], r: Readin
   const raw = (i: number): string => (words[i] ? now(words[i]!, r) : '');
   const program = raw(0);
   const at = program === 'npx' || program === 'bunx' ? 1 : 0;
+  let sub = 1;
+  while (program === 'git' && raw(sub).startsWith('-')) sub += /^-[cC]$/.test(raw(sub)) ? 2 : 1;
   if (program === 'git') {
-    let sub = 1;
-    while (raw(sub).startsWith('-')) sub += /^-[cC]$/.test(raw(sub)) ? 2 : 1;
     const message = GIT_MESSAGE_RE.test(raw(sub));
     const looksFor = /^(?:log|diff|show|rev-list)$/.test(raw(sub));
     setTextAside(words, sub + 1, r, (option) =>
@@ -434,6 +434,10 @@ function readArguments(node: CommandNode, given: readonly ShellWord[], r: Readin
     for (const word of words.slice(1)) put(word, parseShellWord(now(word, r)).built ? withoutText(now(word, r)) : 'x', r);
   } else if (Object.hasOwn(LOOKS_UP, program) && !r.functions.has(program)) {
     setNamesAside(words.slice(1), LOOKS_UP[program]!, r);
+  } else if (TAKES_NAMES_RE.test(program === 'git' ? `git ${raw(sub)}` : program) && !r.functions.has(program)) {
+    for (const word of words.slice(1)) {
+      if (/^(["']?)(?!-)[\w.+@/~-]*\bmkfs\b[\w.+@/-]*\1$/.test(now(word, r))) put(word, now(word, r).replaceAll('mkfs', 'x'), r);
+    }
   }
   setBodyAside(node, words, given === node.words, r);
 }
@@ -450,6 +454,9 @@ const LOOKS_UP: Readonly<Record<string, RegExp>> = {
   which: /^(?:-[as]|--all)$/, whereis: /^-[bmsu]+$/, type: /^-[afptP]+$/, command: /^-p?[vV]$/, hash: /^(?!)/,
   man: /^(?:-[akfwK]|--(?:all|apropos|whatis|where|path))$/, whatis: /^-[\w-]+$/, apropos: /^-[\w-]+$/,
 };
+
+/** What these are given are names of files and of what is to be built, which they don't run: `ls /sbin/mkfs.ext4`, `make mkfs`. */
+const TAKES_NAMES_RE = /^(?:cat|clang(?:\+\+)?|diff|file|[cg]\+\+|g?cc|head|less|ls|make|mkdir|more|nano|ninja|n?vim?|stat|tail|touch|wc|git (?:add|blame|checkout|diff|log|ls-files|mv|restore|rm|show|status))$/;
 
 /** Put `x` for each name of a program. One with a slash names a file, which `man` would show. */
 function setNamesAside(words: readonly ShellWord[], options: RegExp, r: Reading): void {

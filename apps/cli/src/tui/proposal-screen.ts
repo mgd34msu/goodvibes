@@ -89,20 +89,12 @@ class ProposalScreen extends PagesScreen<Page> {
         },
         {
           id: 'reject',
-          label: 'Turn it down…',
+          label: 'Turn it down',
           isDanger: true,
-          run: () => this.edit({
-            label: 'Why you turn it down',
-            help: 'If you like. Enter turns it down.',
-            before: '',
-            enter: 'turn it down',
-            save: (_, reason) => {
-              this.screen.editor = undefined;
-              this.settle(proposal, 'Turning it down', async () => {
-                await rejectSkillProposal(this.callSkills, id, reason.trim() || undefined);
-                return `Turned down "${name}"`;
-              });
-            },
+          decides: true,
+          run: () => this.settle(proposal, 'Turning it down', async () => {
+            await rejectSkillProposal(this.callSkills, id);
+            return `Turned down "${name}"`;
           }),
         },
       ],

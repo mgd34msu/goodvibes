@@ -48,7 +48,7 @@ import type {
   KanbanBoardStore,
 } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
-import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
+import type { FoundInReply, KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
@@ -465,6 +465,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
+  /** The agent of this chat has looked up memories or knowledge. */
+  readonly onFound?: ((sessionId: string, found: FoundInReply) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
   readonly getProjectRoot?: (() => string | undefined) | undefined;
   readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -831,6 +833,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         onUntrustedRead: recordUntrustedModuleRead,
+        onFound: deps.onFound,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         getExtraSecrets: deps.getExtraSecrets,
         onReady: deps.onMemoryReady,
@@ -854,6 +857,7 @@ export function createDefaultOptInCatalog(deps: {
         getSessionProjectId: deps.getSessionProjectId,
         getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
+        onFound: deps.onFound,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         onReady: (store) => {
           deps.onKnowledgeReady?.(store);
@@ -1139,7 +1143,6 @@ export function createDefaultOptInCatalog(deps: {
       };
       const { dataDir } = deps;
       const skillOpts = {
-        isKeySaved: hasVaultKey,
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),

@@ -476,6 +476,8 @@ async function readResourceInspector(
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
+          path: string;
+          sourceTier?: string;
           problem?: string;
         }>;
         leftOut?: ReadonlyArray<{ path: string; why: string }>;
@@ -505,9 +507,11 @@ async function readResourceInspector(
               ? 'ok'
               : 'warn';
           const where = s.project ? 'this project' : 'all projects';
+          const file = s.sourceTier === 'db' ? undefined : s.path;
           return {
             id: s.id,
             project: s.project ?? '',
+            file,
             label: s.name,
             desc: `for ${where}`,
             right: enabled ? reviewState : `${reviewState}, off`,
@@ -517,8 +521,9 @@ async function readResourceInspector(
               '',
               ...(s.problem ? [s.problem, ''] : []),
               `ID: ${s.id}`,
+              ...(file ? [`File: ${file}`] : []),
               `Status: ${reviewState}, ${enabled ? 'on' : 'off'}`,
-              'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',
+              `Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject${file ? '' : ' · Ctrl+D: delete'}`,
             ],
           };
         }), ...notUsed],

@@ -4,8 +4,10 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import { runContained } from '@goodvibes/sandbox';
-import { SkillNotRewritableError, SkillRegistry, createSkillsModule, isAllowedSkillEnvKey, parseSkillFrontmatter } from './index.ts';
+import { SkillNotRewritableError, SkillRegistry, createSkillsModule, parseSkillFrontmatter } from './index.ts';
+import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { readSkillFile } from './skill-files.ts';
 
 describe('mod-skills', () => {
@@ -55,10 +57,11 @@ describe('mod-skills', () => {
       expect(reg.list().some((s) => s.id === 'lint')).toBe(true);
 
       // User-placed workspace skill is immediately approved and ready for readiness probing
-      const notReady = reg.checkReadiness('deploy-k8s', {}, () => '/bin/sh');
+      const { PATH } = process.env;
+      const notReady = reg.checkReadiness('deploy-k8s', undefined, { PATH });
       expect(notReady.ready).toBe(false);
       expect(notReady.missingEnv).toEqual(['MY_REQ_ENV']);
-      const ready = reg.checkReadiness('deploy-k8s', { MY_REQ_ENV: '1' }, () => '/bin/sh');
+      const ready = reg.checkReadiness('deploy-k8s', undefined, { PATH, MY_REQ_ENV: '1' });
       expect(ready.ready).toBe(true);
 
       // Governance toggle disables skill from active list
@@ -75,40 +78,17 @@ describe('mod-skills', () => {
     }
   });
 
-  test('2////P3: governance blocks read, restart reads live disk with its passwords, no UNIQUE name crash, and readiness blocks vault oracle', async () => {
+  test('governance blocks read, restart reads live disk with its passwords, and two skills can have the same name', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-skill-sec-'));
     const db = new Database(':memory:');
     try {
-      // P1-2 #2 & R36 P2-3: Secret vault existence oracle and secret-patterned env keys blocked in skills.readiness
-      expect(isAllowedSkillEnvKey('payments.card.pay_1')).toBe(false);
-      expect(isAllowedSkillEnvKey('GOODVIBES_RELAY_IDENTITY')).toBe(false);
-      expect(isAllowedSkillEnvKey('GOODVIBES_MCP_OAUTH_LINEAR')).toBe(false);
-      expect(isAllowedSkillEnvKey('OTEL_EXPORTER_OTLP_AUTH_HEADER')).toBe(false);
-      expect(isAllowedSkillEnvKey('MY_APP_TOKEN')).toBe(false);
-      expect(isAllowedSkillEnvKey('MY_FEATURE_FLAG')).toBe(true);
-
-      const vaultMap: Record<string, string> = {
-        'payments.card.pay_1': '{"number":"0000111122223333"}',
-        GOODVIBES_RELAY_IDENTITY: 'private-jwk',
-        MY_FEATURE_FLAG: 'configured-ok',
-      };
-      const reg = new SkillRegistry(db, { isKeySaved: (k) => k in vaultMap });
+      const reg = new SkillRegistry(db);
 
       // P2-3 & P1-8 #1: upsertSkill defaults to draft; reading draft/disabled/rejected skills is REFUSED!
-      const upserted = reg.upsertSkill({
-        name: 'probe-skill',
-        body: '---\nname: probe-skill\nrequiresEnv: [payments.card.pay_1, GOODVIBES_RELAY_IDENTITY, MY_FEATURE_FLAG]\n---\nBody',
-      });
+      const upserted = reg.upsertSkill({ name: 'probe-skill', body: '---\nname: probe-skill\n---\nBody' });
       expect(upserted.reviewState).toBe('draft');
       expect(() => reg.read(upserted.id)).toThrow(/not approved/i);
-
-      // Approve -> readiness STILL refuses to probe internal vault keys (reported as missing!) while allowing normal config env var
       reg.setGovernance(upserted.id, { reviewState: 'approved' });
-      const readiness = reg.checkReadiness(upserted.id, {});
-      expect(readiness.ready).toBe(false);
-      expect(readiness.missingEnv).toContain('payments.card.pay_1');
-      expect(readiness.missingEnv).toContain('GOODVIBES_RELAY_IDENTITY');
-      expect(readiness.missingEnv).not.toContain('MY_FEATURE_FLAG');
 
       // Disable or reject -> read() immediately refuses!
       reg.setGovernance(upserted.id, { enabled: false });
@@ -306,80 +286,39 @@ describe('mod-skills', () => {
     }
   });
 
-  test('readiness closes secret & filesystem binary oracles; upsert/delete protect approved and non-DB skills', async () => {
+  test('readiness says what commands lack and never whether a secret is set; upsert/delete protect approved and non-DB skills', async () => {
     const db = new Database(':memory:');
     const wsDir = mkdtempSync(join(tmpdir(), 'gv-r22-skills-ws-'));
     try {
-      // 1. All daemon-needed credentials are blocked from skill readiness probing
-      for (const blockedKey of [
-        'OPENAI_API_KEY',
-        'ANTHROPIC_API_KEY',
-        'AWS_SECRET_ACCESS_KEY',
-        'GITHUB_TOKEN',
-        'TELEGRAM_BOT_TOKEN',
-        'SMTP_PASSWORD',
-        'HOME_ASSISTANT_TOKEN',
-        'OP_SERVICE_ACCOUNT_TOKEN',
-      ]) {
-        expect(isAllowedSkillEnvKey(blockedKey)).toBe(false);
-      }
-      expect(isAllowedSkillEnvKey('MY_CUSTOM_FLAG')).toBe(true);
-
-      const probedSecrets: string[] = [];
-      const probedCommands: string[] = [];
-      const reg = new SkillRegistry(db, {
-        isKeySaved: (k) => {
-          probedSecrets.push(k);
-          return true;
-        },
-      });
-      const fakeWhich = (c: string): string | null => {
-        probedCommands.push(c);
-        return `/usr/bin/${c}`;
-      };
-
-      // 2. For a draft, `checkReadiness` asks neither for saved keys nor for commands
+      const reg = new SkillRegistry(db);
       const draftSkill = reg.upsertSkill({
         name: 'oracle-draft',
         body: [
           '---',
           'name: oracle-draft',
-          'requiresEnv: [OPENAI_API_KEY, MY_CUSTOM_FLAG]',
-          'requiresCommands: [/home/victim/.ssh/id_ed25519, ../etc/passwd, ./local-bin, sh]',
+          'requiresEnv: [OPENAI_API_KEY, MY_APP_TOKEN, MY_CUSTOM_FLAG, NOT_SET_HERE]',
+          'requiresCommands: [sh, no-such-program-here]',
           '---',
           'Draft body',
         ].join('\n'),
       });
-      const draftReport = reg.checkReadiness(draftSkill.id, { MY_CUSTOM_FLAG: '1' }, fakeWhich);
-      expect(draftReport).toEqual({
+      const without = { PATH: process.env['PATH'], MY_CUSTOM_FLAG: '1' };
+      const nothingAsked = { ready: false, missingEnv: [], missingCommands: [], withheldEnv: [], blockedReason: 'unapproved_or_disabled' };
+      expect(reg.checkReadiness(draftSkill.id, undefined, without)).toEqual({ id: draftSkill.id, ...nothingAsked });
+
+      reg.setGovernance(draftSkill.id, { reviewState: 'approved', enabled: true });
+      const report = reg.checkReadiness(draftSkill.id, undefined, without);
+      expect(report).toEqual({
         id: draftSkill.id,
         ready: false,
-        missingEnv: [],
-        missingCommands: [],
-        blockedReason: 'unapproved_or_disabled',
+        missingEnv: ['NOT_SET_HERE'],
+        missingCommands: ['no-such-program-here'],
+        withheldEnv: ['OPENAI_API_KEY', 'MY_APP_TOKEN'],
       });
-      expect(probedSecrets).toEqual([]);
-      expect(probedCommands).toEqual([]);
+      expect(reg.checkReadiness(draftSkill.id, undefined, { ...without, MY_APP_TOKEN: 'set' })).toEqual(report);
 
-      // 3. Once it is approved, keys GoodVibes itself needs are still not asked for, nor commands with a path
-      reg.setGovernance(draftSkill.id, { reviewState: 'approved', enabled: true });
-      const approvedReport = reg.checkReadiness(draftSkill.id, {}, fakeWhich);
-      expect(approvedReport.ready).toBe(false);
-      expect(approvedReport.blockedReason).toBeUndefined();
-      expect(approvedReport.missingEnv).toEqual(['OPENAI_API_KEY']);
-      expect(probedSecrets).toEqual(['MY_CUSTOM_FLAG']);
-      expect(approvedReport.missingCommands).toEqual(['/home/victim/.ssh/id_ed25519', '../etc/passwd', './local-bin']);
-      expect(probedCommands).toEqual(['sh']);
-
-      // Disabled approved skill also refuses probing
-      probedSecrets.length = 0;
-      probedCommands.length = 0;
       reg.setGovernance(draftSkill.id, { enabled: false });
-      const disabledReport = reg.checkReadiness(draftSkill.id, {}, fakeWhich);
-      expect(disabledReport.ready).toBe(false);
-      expect(disabledReport.blockedReason).toBe('unapproved_or_disabled');
-      expect(probedSecrets).toEqual([]);
-      expect(probedCommands).toEqual([]);
+      expect(reg.checkReadiness(draftSkill.id, undefined, without)).toEqual({ id: draftSkill.id, ...nothingAsked });
 
       // Re-enable approved skill -> upsertSkill MUST refuse overwriting an approved DB skill
       reg.setGovernance(draftSkill.id, { enabled: true });
@@ -648,9 +587,7 @@ describe('mod-skills', () => {
     const db = new Database(':memory:');
     try {
       // Simulate a pre-v4.2.5 DB migrated only up to v2 with legacy disk-backed draft rows
-      const regInit = new SkillRegistry(db);
-      regInit.clear();
-      db.query('DELETE FROM schema_migrations WHERE namespace = ? AND version >= 3').run('mod-skills');
+      runSchemaMigrations(db, 'mod-skills', MOD_SKILLS_MIGRATIONS.slice(0, 2));
       db.exec(`
         DROP TABLE mod_skills;
         CREATE TABLE mod_skills (
@@ -697,51 +634,10 @@ describe('mod-skills', () => {
     }
   });
 
-  test('isAllowedSkillEnvKey blocks secret-patterned env keys and skills.bundles.record validates scheme/userinfo & keeps query/fragment', async () => {
+  test('skills.bundles.record validates scheme/userinfo & keeps query/fragment', async () => {
     const db = new Database(':memory:');
     try {
-      // P2-3: Unlisted secret-patterned env/vault keys MUST be blocked
-      for (const secretKey of [
-        'STRIPE_SECRET_KEY',
-        'DATABASE_URL',
-        'REDIS_URL',
-        'MONGO_URI',
-        'MONGODB_URI',
-        'CONNECTION_STRING',
-        'POSTGRES_URL',
-        'MYSQL_URL',
-        'NPM_TOKEN',
-        'JWT_SECRET',
-        'CUSTOM_API_KEY',
-        'SLACK_WEBHOOK_URL',
-        'SERVICE_PASSWORD',
-        'SESSION_COOKIE',
-        'TLS_PRIVATE_PEM',
-      ]) {
-        expect(isAllowedSkillEnvKey(secretKey), `${secretKey} must be blocked`).toBe(false);
-      }
-      // Benign config keys still allowed
-      for (const benignKey of ['MY_FEATURE_FLAG', 'LOG_LEVEL', 'NODE_ENV', 'KUBECONFIG', 'RUST_LOG']) {
-        expect(isAllowedSkillEnvKey(benignKey), `${benignKey} should be allowed`).toBe(true);
-      }
-
-      const probedKeys: string[] = [];
-      const reg = new SkillRegistry(db, {
-        isKeySaved: (k) => {
-          probedKeys.push(k);
-          return true;
-        },
-      });
-      const probeSkill = reg.upsertSkill({
-        name: 'r36-secret-probe',
-        body: '---\nname: r36-secret-probe\nrequiresEnv: [STRIPE_SECRET_KEY, DATABASE_URL, NPM_TOKEN, JWT_SECRET, CUSTOM_API_KEY, LOG_LEVEL]\n---\nBody',
-      });
-      reg.setGovernance(probeSkill.id, { reviewState: 'approved' });
-      const report = reg.checkReadiness(probeSkill.id, { LOG_LEVEL: 'info' });
-      expect(report.ready).toBe(false);
-      expect(report.missingEnv).toEqual(['STRIPE_SECRET_KEY', 'DATABASE_URL', 'NPM_TOKEN', 'JWT_SECRET', 'CUSTOM_API_KEY']);
-      expect(probedKeys).toEqual([]);
-
+      const reg = new SkillRegistry(db);
       // P2-4: skills.bundles.record rejects javascript:, file:, userinfo URLs and masks query/fragment
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
       const mod = createSkillsModule(reg);

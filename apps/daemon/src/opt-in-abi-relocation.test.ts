@@ -47,7 +47,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_stepup_reg_offers',
   ],
   'mod-schedules': ['mod_schedules', 'mod_schedule_runs'],
-  'mod-skills': ['mod_skills', 'mod_skill_blobs', 'mod_skill_ledger', 'mod_skill_bundles', 'mod_skill_proposals', 'mod_skill_choices'],
+  'mod-skills': ['mod_skills', 'mod_skill_blobs', 'mod_skill_ledger', 'mod_skill_bundles', 'mod_skill_proposals', 'mod_skill_settled_texts', 'mod_skill_choices'],
   'mod-ssh': ['mod_ssh_hosts'],
   'mod-templates': ['mod_templates'],
   'mod-triggers': [

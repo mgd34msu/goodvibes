@@ -83,6 +83,20 @@ export interface TurnInjectionRecord {
   readonly injectedMemories: readonly InjectedMemoryProvenance[];
   readonly injectedNodes: readonly InjectedKnowledgeNodeProvenance[];
   readonly untrustedOrigins: readonly string[];
+  /** What the agent looked up itself while it wrote the reply. */
+  readonly found?: FoundInReply | undefined;
+}
+
+export interface FoundInReply {
+  readonly memories?: readonly Pick<InjectedMemoryProvenance, 'id' | 'title' | 'scope'>[] | undefined;
+  readonly nodes?: readonly Pick<InjectedKnowledgeNodeProvenance, 'id' | 'title' | 'space' | 'slug' | 'revision'>[] | undefined;
+}
+
+/** Both together, each entry once. */
+function foundTogether(before: FoundInReply | undefined, now: FoundInReply): FoundInReply {
+  const each = <T extends { readonly id: string }>(...lists: ReadonlyArray<readonly T[] | undefined>): T[] =>
+    [...new Map(lists.flatMap((list) => list ?? []).map((entry) => [entry.id, entry])).values()];
+  return { memories: each(before?.memories, now.memories), nodes: each(before?.nodes, now.nodes) };
 }
 
 export interface TurnInjectionResult {
@@ -140,6 +154,22 @@ export function isUntrustedKnowledgeSpace(space: string): boolean {
     || s === 'channel'
     || s.startsWith('channel:');
 }
+
+const nothingInjected = (sessionId: string, turnId: string | undefined): TurnInjectionRecord => ({
+  sessionId,
+  ...(turnId === undefined ? {} : { turnId }),
+  timestamp: Date.now(),
+  scopeSelected: 'none',
+  estimatedTokens: 0,
+  budgetTokens: DEFAULT_BUDGET_TOKENS,
+  truncated: false,
+  injectedIds: [],
+  memoryIds: [],
+  nodeIds: [],
+  injectedMemories: [],
+  injectedNodes: [],
+  untrustedOrigins: [],
+});
 
 /**
  * Bounded per-session ring buffer of turn knowledge injection audit receipts + 512-entry LRU relevance cache.
@@ -207,6 +237,25 @@ export class TurnInjectionHistory {
       if (oldest === undefined) break;
       this.bySession.delete(oldest);
     }
+  }
+
+  /** Adds what the agent has looked up itself to what the reply of this turn was given. */
+  addFound(sessionId: string, turnId: string, found: FoundInReply): void {
+    const isOfReply = (entry: TurnInjectionRecord): boolean => entry.turnId === turnId;
+    const before = this.list(sessionId).findLast(isOfReply);
+    if (!before) {
+      this.record({ ...nothingInjected(sessionId, turnId), found: foundTogether(undefined, found) });
+      return;
+    }
+    const entry = { ...before, found: foundTogether(before.found, found) };
+    if (this.db) {
+      this.db.query(`
+        UPDATE mod_turn_injections SET record_json = ?
+        WHERE id = (SELECT MAX(id) FROM mod_turn_injections WHERE session_id = ? AND turn_id = ?)
+      `).run(JSON.stringify(entry), sessionId, turnId);
+      return;
+    }
+    this.bySession.set(sessionId, this.list(sessionId).map((one) => (one === before ? entry : one)));
   }
 
   deleteSession(sessionId: string): void {
@@ -311,21 +360,8 @@ export async function buildTurnKnowledgeInjection(
   const trimmedQuery = opts.query.trim();
   const trimmedSessionId = opts.sessionId.trim();
 
-  const emptyRecord = (scopeSelected: 'workspace' | 'global' | 'both' | 'none'): TurnInjectionRecord => ({
-    sessionId: opts.sessionId,
-    ...(opts.turnId ? { turnId: opts.turnId } : {}),
-    timestamp: now,
-    scopeSelected,
-    estimatedTokens: 0,
-    budgetTokens,
-    truncated: false,
-    injectedIds: [],
-    memoryIds: [],
-    nodeIds: [],
-    injectedMemories: [],
-    injectedNodes: [],
-    untrustedOrigins: [],
-  });
+  const emptyRecord = (scopeSelected: 'workspace' | 'global' | 'both' | 'none'): TurnInjectionRecord =>
+    ({ ...nothingInjected(opts.sessionId, opts.turnId || undefined), timestamp: now, scopeSelected, budgetTokens });
 
   const emptyResult = (scopeSelected: 'workspace' | 'global' | 'both' | 'none'): TurnInjectionResult => ({
     promptBlock: '',

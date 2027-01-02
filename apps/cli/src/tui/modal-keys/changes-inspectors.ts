@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, describeWayBack, followCommit,limitedLine, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, describeWayBack, followCommit, limitedLine, lostWithTemplate, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../pending-commits.ts';
@@ -21,7 +21,7 @@ import {
   type ChangesViewScope,
   type ResourceInspectorItem,
 } from '../modals.ts';
-import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
+import { doneNotice, failedNotice, failure, isListNotLoaded, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { addChannel, openChannel } from '../channel-screen.ts';
 import { askToDeleteContract, openContractChange, showContracts } from '../contract-change.ts';
@@ -58,7 +58,7 @@ import {
   clearModalConfirm,
   tellFailure,
 } from './loaders.ts';
-import { foundItems, isForItemBefore, reloadList, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { foundItems, isForItemBefore, reloadList, searchMemories, showItems, shownItems, type InspectorModal } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
@@ -737,6 +737,12 @@ function handleOpenItemKey(
   return true;
 }
 
+/** What was asked or said about an entry goes when another search begins. Why the list isn't there stays. */
+function forgetQuestion(wm: InspectorModal): void {
+  clearModalConfirm(wm);
+  if (!isListNotLoaded(wm.statusNotice)) wm.statusNotice = undefined;
+}
+
 export function handleInspectorModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -779,7 +785,7 @@ export function handleInspectorModalKey(
     return;
   }
   if (ev.ctrl && ev.name === 'u') {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query = '';
     wm.selectedIndex = 0;
     actions.renderNow();
@@ -851,6 +857,7 @@ export function handleInspectorModalKey(
         ? 'approved'
         : 'rejected';
     const hostGen = tui.hostGen;
+    const noticeBefore = wm.statusNotice;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
     const spendAgain = tui.onePress.spend();
@@ -859,11 +866,11 @@ export function handleInspectorModalKey(
       .then(async () => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, 'skills');
-        if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          showItems(wm, fresh);
-          wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
-          actions.renderNow();
-        }
+        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+        const isNewest = inspectorRefreshTicketMap.get(wm) === ticket;
+        if (isNewest) showItems(wm, fresh);
+        if (isNewest || wm.statusNotice === noticeBefore) wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
+        actions.renderNow();
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
@@ -987,22 +994,31 @@ export function handleInspectorModalKey(
       askToDeleteContract(tui, actions, wm, focused.contract);
       return;
     }
-    const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);
+    const deletableKinds = new Set(['memory', 'knowledge', 'skills', 'hooks', 'schedules', 'templates', 'browser']);
     if (!deletableKinds.has(wm.resourceKind) || focused.isNote) return;
+    if (focused.file) {
+      wm.statusNotice = failedNotice(`This skill is a file. Delete it there: ${focused.file}`);
+      actions.renderNow();
+      return;
+    }
     const opKey = `insp:del:${wm.resourceKind}:${focused.id}`;
     if (isModalInFlight(wm, opKey)) return;
     if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove "${focused.label}" (Esc to keep it)`;
+      const what = `"${focused.label}"${wm.resourceKind === 'skills' ? ' with its history' : ''}`;
+      const lost = focused.template ? lostWithTemplate(focused.template) : '';
+      wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to remove ${what} (Esc to keep it)${lost && `. ${lost}`}`;
       actions.renderNow();
       return;
     }
     const hostGen = tui.hostGen;
+    const question = wm.statusNotice;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
     setModalInFlight(wm, opKey, true);
     const doDelete = async (): Promise<void> => {
       if (wm.resourceKind === 'memory') await callAutoEnableRpc(tui, 'mod-memory', 'memory.delete', { id: focused.id });
       else if (wm.resourceKind === 'knowledge') await callAutoEnableRpc(tui, 'mod-knowledge', 'knowledge.deleteNode', { id: focused.id });
+      else if (wm.resourceKind === 'skills') await callAutoEnableRpc(tui, 'mod-skills', 'skills.delete', { id: focused.id, project: focused.project });
       else if (wm.resourceKind === 'hooks') await callAutoEnableRpc(tui, 'mod-hooks', 'hooks.remove', { id: focused.id });
       else if (wm.resourceKind === 'schedules') await callAutoEnableRpc(tui, 'mod-schedules', 'schedules.delete', { id: focused.id });
       else if (wm.resourceKind === 'templates') await callAutoEnableRpc(tui, 'mod-templates', 'templates.delete', { id: focused.id });
@@ -1010,11 +1026,11 @@ export function handleInspectorModalKey(
       else return;
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);
-      if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-        showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((item) => item !== focused) });
-        wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
-        actions.renderNow();
-      }
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      const isNewest = inspectorRefreshTicketMap.get(wm) === ticket;
+      if (isNewest) showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((item) => item !== focused) });
+      if (isNewest || wm.statusNotice === question) wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
+      actions.renderNow();
     };
     void doDelete()
       .catch((err) => {
@@ -1027,12 +1043,12 @@ export function handleInspectorModalKey(
         setModalInFlight(wm, opKey, false);
       });
   } else if (ev.name === 'backspace') {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query = deleteLastCodePoint(wm.query);
     wm.selectedIndex = 0;
     actions.renderNow();
   } else if (ev.char && !ev.ctrl && !ev.alt) {
-    clearModalConfirm(wm);
+    forgetQuestion(wm);
     wm.query += ev.char;
     wm.selectedIndex = 0;
     actions.renderNow();

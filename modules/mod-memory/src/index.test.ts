@@ -52,7 +52,7 @@ describe('mod-memory', () => {
       expect(decided.ok).toBe(true);
       expect(decided.status).toBe('merged');
       // Repeated decision on an already-decided proposal is rejected
-      expect(() => store.decideProposal(run.proposals[0]!.id, 'delete')).toThrow(/already merged/i);
+      expect(() => store.decideProposal(run.proposals[0]!.id, 'delete')).toThrow(/decided already/i);
       expect(store.list().length).toBe(1);
       expect(store.list()[0]!.content).toContain('single quotes');
 

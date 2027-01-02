@@ -22,6 +22,12 @@ function endingOf(language: string): string {
   return Object.hasOwn(ENDINGS, name) ? ENDINGS[name]! : SAME.has(name) ? name : 'txt';
 }
 
+/** What an answer calls a piece of code. `note` stands behind its language: `src/app.py`, or `title="src/app.py"`. */
+export function codeTitle(note: string): string {
+  const [, quoted, single, word] = /(?:^|\s)(?:title|file|filename)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i.exec(note) ?? [];
+  return (quoted ?? single ?? word ?? note).trim();
+}
+
 const MOST_CHARS = 48;
 /** What has an ending, and files such as `Dockerfile` and `Makefile` that have none. */
 const FILE_NAME = /^\S*(?:\.[a-z]\w*|(?:^|\/)(?:[a-z]+file|license|readme))$/i;

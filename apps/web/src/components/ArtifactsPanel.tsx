@@ -3,7 +3,7 @@ import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from '
 import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import { codeBlocks } from '@goodvibes/contracts/code-fence';
-import { codeFileName } from '../lib/code-file-names.ts';
+import { codeFileName, codeTitle } from '../lib/code-file-names.ts';
 import { canCopyPictures, copyPicture, copyTextOnceRead, textOfPdf } from '../lib/copy-file-contents.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
@@ -80,10 +80,11 @@ function artifactsOf(msg: MessageRecord): readonly SessionArtifact[] {
   for (const { lang, note, code, isWhole } of msg.role === 'assistant' && typeof msg.content === 'string' ? codeBlocks(msg.content) : []) {
     if (!isWhole || code.trim().length < 8) continue;
     idx += 1;
-    const hintPath = extractSafeWorkspaceHintPath(note);
+    const title = codeTitle(note);
+    const hintPath = extractSafeWorkspaceHintPath(title);
     out.push({
       id: `${msg.id}_art_${idx}`,
-      title: note,
+      title,
       language: lang || 'text',
       code,
       messageId: msg.id,

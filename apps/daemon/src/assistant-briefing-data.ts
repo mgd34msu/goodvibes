@@ -1,5 +1,5 @@
 /** What a day has for the briefing of the assistant, beside its list and what came in: calendar, dates, agents, failures, open questions. */
-import { calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
+import { askedInShort, calendarDayIn, firstChars, momentIn, type SessionRecord } from '@goodvibes/contracts';
 import { CLOCKS_AGREE_MS } from '@goodvibes/kernel';
 import type { AssistantChat, OutsideSource } from '@goodvibes/mod-assistant';
 import type { AssistantClock } from './assistant-clock.ts';
@@ -70,7 +70,7 @@ export async function dayForBriefing(
   const agents = changed.filter((session) => live.assistantWork?.isItsAgent(session));
   const elsewhere = sink.listAskedElsewhere();
   const cards = [
-    ...[...sink.listApprovals(true), ...elsewhere.approvals].map((card) => ({ ...card, what: card.summary })),
+    ...[...sink.listApprovals(true), ...elsewhere.approvals].map((card) => ({ ...card, what: askedInShort(card) })),
     ...[...sink.listSecretPrompts(), ...elsewhere.secretPrompts].map((card) => ({ ...card, what: card.label })),
   ];
   const parts: ReadonlyArray<readonly [string, readonly Line[]]> = [

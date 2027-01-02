@@ -3,7 +3,7 @@
  * in its chat, and what schedules, triggers and watchers have begun, which is something new for it to look at. Each is
  * noted while it works, so that no end is missed over a restart.
  */
-import { firstChars, lastChars, unrefTimer, worksInCopy, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
+import { askedInShort, firstChars, lastChars, unrefTimer, worksInCopy, type Happened, type MessageRecord, type SessionEvent, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { Assistant, OutsideText } from '@goodvibes/mod-assistant';
 import { canBeStoredLater, NEXT_TRY_MS, StoreWhenPossible } from '@goodvibes/sandbox';
@@ -212,7 +212,7 @@ export class AssistantWork {
         this.notes.keep(() => this.settle(event.sessionId));
         return;
       case 'approval.requested':
-        if (event.approval.status === 'pending') this.notes.keep(() => this.ask(event.approval.id, event.approval.sessionId, event.approval.summary));
+        if (event.approval.status === 'pending') this.notes.keep(() => this.ask(event.approval.id, event.approval.sessionId, askedInShort(event.approval)));
         return;
       case 'approval.resolved':
         this.notes.keep(() => this.answered(event.approval.id, event.approval.sessionId));
@@ -424,7 +424,7 @@ export class AssistantWork {
     const { live: { clusterService }, sink } = this.daemon;
     for (const [sessionId, nodeId] of [...this.awaited]) if (!clusterService?.known.isAnswering(nodeId)) this.isAwaitedNoMore(sessionId);
     for (const { jobId } of this.jobsHere()) this.look(jobRun(jobId));
-    for (const { id, sessionId, summary } of sink.listApprovals(true)) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, summary);
+    for (const card of sink.listApprovals(true)) if (this.rootOf(card.sessionId)?.sentFrom !== undefined) this.ask(card.id, card.sessionId, askedInShort(card));
     for (const { id, sessionId, label } of sink.listSecretPrompts()) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(id, sessionId, label);
     for (const [card, { sessionId, what }] of this.askedInBrowser) if (this.rootOf(sessionId)?.sentFrom !== undefined) this.ask(card, sessionId, what, IN_BROWSER);
   }

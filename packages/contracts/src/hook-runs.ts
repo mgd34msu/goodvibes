@@ -230,6 +230,10 @@ export function hookText({ stage, toolPattern, action, runner = 'pattern' }: Lis
 export const askedBeforeReply = ({ toolName, askedBy = 'A hook', reason }: Pick<ApprovalRecord, 'toolName' | 'askedBy' | 'reason'>): string | undefined =>
   (toolName === 'message' ? `${askedBy} asks before a reply${reason ? `: ${reason.replace(/[^.!?]$/, '$&.')}` : '.'}` : undefined);
 
+/** What a card asks, where nothing else of it is shown. */
+export const askedInShort = (card: Pick<ApprovalRecord, 'toolName' | 'askedBy' | 'reason' | 'summary'>): string =>
+  [askedBeforeReply(card), card.summary].filter(Boolean).join(' ');
+
 /** Whether something is refused only as long as this hook is there. */
 export const refusesSomething = ({ stage, toolPattern, action }: ListedHook): boolean =>
   action === 'deny' && isBeforehand(stage) && !isNeverCalled(stage, toolPattern);

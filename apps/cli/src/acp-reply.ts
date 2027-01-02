@@ -2,7 +2,7 @@ import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient 
 import { resolve } from 'node:path';
 import {
   answerLimitText,
-  askedBeforeReply,
+  askedInShort,
   beforeQuestions,
   parseDiffLines,
   type ApprovalAnswer,
@@ -571,7 +571,7 @@ export class AcpReply {
     const known = acpToolKind(card.toolName);
     // Only a command goes out as one; a card GoodVibes judges names no kind.
     const isCommand = card.detailKind === 'command' || (!card.detailKind && isRun);
-    const title = [askedBeforeReply(card), card.summary].filter(Boolean).join('\n');
+    const title = askedInShort(card);
     const decision = await this.editor.extra?.requestPermission?.({
       sessionId: this.sessionId,
       toolCallId: card.callId,

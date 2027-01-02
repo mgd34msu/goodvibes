@@ -101,29 +101,33 @@ export function collectIssuedTokenSpans(text: string, outSpans: RedactionSpan[])
   }
 }
 
+/** The addresses in which a login without a password may be a token. */
 const URL_SCHEME_RE =
   /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats)$/i;
 /** `mongodb+srv` and the character in front of it. */
 const MAX_SCHEME_CHARS = 12;
-const URL_PASSWORD_RE = /([^:@/\s]{0,128}):[^@/\s]+@/y;
+/** Not the port of an address that ends at a quote, nor the tag in `docker://node:22@sha256:...`. */
+const URL_PASSWORD_RE = /([^:@/\s]{0,128}):(?!\d{1,5}\\?["'])[^@/\s]+@(?!sha256:)/y;
 const URL_USERINFO_RE = /([^:@/\s?#\\]{8,})@(?=[^@\s/?#\\])/y;
 
-/** The password of `https://user:password@host`, and the token of `https://token@host` where `isSecretLogin` takes it for one. */
+/**
+ * The password of `https://user:password@host`, whatever kind of address it is, and the token of `https://token@host` where
+ * `isSecretLogin` takes it for one.
+ */
 export function collectUrlLoginSpans(text: string, outSpans: RedactionSpan[], isSecretLogin: (scheme: string, login: string) => boolean): void {
   for (let at = text.indexOf('://'); at !== -1; at = text.indexOf('://', at + 3)) {
     const start = at + 3;
     URL_PASSWORD_RE.lastIndex = start;
     const password = URL_PASSWORD_RE.exec(text);
-    URL_USERINFO_RE.lastIndex = start;
-    const login = password ? null : URL_USERINFO_RE.exec(text);
-    if (!password && !login) continue;
-    const scheme = URL_SCHEME_RE.exec(text.slice(Math.max(0, at - MAX_SCHEME_CHARS), at))?.[0];
-    if (scheme === undefined) continue;
     if (password) {
       outSpans.push({ start: start + password[1]!.length + 1, end: URL_PASSWORD_RE.lastIndex - 1, replacement: '[REDACTED]', priority: 20 });
-    } else if (login && isSecretLogin(scheme, login[1]!)) {
-      outSpans.push({ start, end: start + login[1]!.length, replacement: '[REDACTED]', priority: 20 });
+      continue;
     }
+    URL_USERINFO_RE.lastIndex = start;
+    const login = URL_USERINFO_RE.exec(text)?.[1];
+    if (login === undefined) continue;
+    const scheme = URL_SCHEME_RE.exec(text.slice(Math.max(0, at - MAX_SCHEME_CHARS), at))?.[0];
+    if (scheme !== undefined && isSecretLogin(scheme, login)) outSpans.push({ start, end: start + login.length, replacement: '[REDACTED]', priority: 20 });
   }
 }
 

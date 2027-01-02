@@ -624,6 +624,10 @@ describe('@goodvibes/redaction tiers', () => {
     expect(urlsOut).toContain('amqp://admin:[REDACTED]@broker.internal:5672/vhost');
     expect(urlsOut).toContain('socks5://user:[REDACTED]@proxy.internal:1080');
     expect(urlsOut).toContain('nats://pub:[REDACTED]@bus.internal:4222');
+    // Whatever kind of address it is
+    expect(redactLocalText(natsUrl.replace('nats', 'made-up+x'))).toBe('made-up+x://pub:[REDACTED]@bus.internal:4222');
+    const withoutPassword = 'docker://node:22@sha256:0a1b ["mqtt://localhost:1883","dan@example.com"]';
+    expect(redactLocalText(withoutPassword)).toBe(withoutPassword);
   });
 
   test('redacts 16-char key- credentials while preserving shorter identifiers', () => {

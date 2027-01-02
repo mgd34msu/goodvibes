@@ -1734,9 +1734,10 @@ export function shellPathCandidateReachesHomes(
   isBuilt?: boolean,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
   failClosedOnDynamicBase = true,
+  isPlainText = false,
 ): boolean {
   const reaches = (path: string, isPathBuilt: boolean | undefined): boolean =>
-    pathReachesHomes(path, baseDir, gvHomes, homeDir, enclosingAncestorCounts, isPathBuilt, assignedValues, failClosedOnDynamicBase);
+    pathReachesHomes(path, baseDir, gvHomes, homeDir, enclosingAncestorCounts, isPathBuilt, assignedValues, failClosedOnDynamicBase, isPlainText);
   if (!reaches(raw, isBuilt)) return false;
   const isNamed = GOODVIBES_HOME_VAR_RE.test(raw) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(raw, gvHomes));
   if (gvHomes.unclear && !isNamed && isBuilt !== false && /[$`]/.test(raw)) {
@@ -1758,6 +1759,7 @@ function pathReachesHomes(
   isBuilt: boolean | undefined,
   assignedValues: ReadonlyMap<string, readonly string[]> | undefined,
   failClosedOnDynamicBase: boolean,
+  isPlainText: boolean,
 ): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
@@ -1804,7 +1806,7 @@ function pathReachesHomes(
     candidateInputs.push(trimmed);
   }
 
-  const about = { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase };
+  const about = { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase, isPlainText };
   return candidateInputs.some((input) => (input.length < LONG_INPUT ? inputReachesHomes(input, gvHomes, about) : longInputReachesHomes(input, gvHomes, about)));
 }
 
@@ -1816,6 +1818,8 @@ interface AboutInput {
   readonly enclosingAncestorCounts: boolean;
   readonly isBuilt: boolean | undefined;
   readonly failClosedOnDynamicBase: boolean;
+  /** It is in quotes, so that a brace in it is a character like any other. */
+  readonly isPlainText: boolean;
 }
 
 /** No path is as long, but the value of a variable can be, and it can be used again and again. */
@@ -1834,12 +1838,12 @@ function longInputReachesHomes(input: string, gvHomes: StateHomes, about: AboutI
 }
 
 function inputReachesHomes(
-  input: string, gvHomes: StateHomes, { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase }: AboutInput,
+  input: string, gvHomes: StateHomes, { raw, baseDir, homeDir, enclosingAncestorCounts, isBuilt, failClosedOnDynamicBase, isPlainText }: AboutInput,
 ): boolean {
   if (GOODVIBES_HOME_VAR_RE.test(input) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(input, gvHomes))) {
     return true;
   }
-  const variants = expandShellBraces(input, baseDir, gvHomes, raw);
+  const variants = expandShellBraces(input, baseDir, gvHomes, raw) ?? (isPlainText ? [input] : null);
   if (variants === null) {
     const looksPathLike =
       input.includes('/')

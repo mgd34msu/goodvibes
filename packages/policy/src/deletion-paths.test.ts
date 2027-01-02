@@ -66,7 +66,7 @@ describe('a deletion names the actual path', () => {
       expect(decision, command).toMatchObject({ action: 'allow', deletes: paths });
     }
     // A clean-up runs in the folder of the end. Where nobody can name that, no path is shown, not one in another folder.
-    for (const command of ['trap "rm a.log" EXIT; cd "$X"; ls', "cd \"$X\"; bash <<'EOF'\nrm a.log\nEOF", 'ls *','clean() { rm *.log; }; echo done', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
+    for (const command of ['trap "rm a.log" EXIT; cd "$X"; ls', "cd \"$X\"; bash <<'EOF'\nrm a.log\nEOF", 'ls *', 'clean() { rm *.log; }; echo done', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision.action, command).toBe('allow');
       expect(decision).not.toHaveProperty('deletes');

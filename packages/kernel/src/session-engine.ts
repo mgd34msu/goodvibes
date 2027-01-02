@@ -2416,7 +2416,6 @@ export class SessionEngine {
     readonly canIsolateNetwork?: boolean | undefined;
     /** No card can be shown for this call. The level judges it the same; what would be a card is not run. */
     readonly autonomous?: boolean | undefined;
-    readonly interactiveOwnerPresent?: boolean | undefined;
     /** The user asked for it and not the agent: it goes on when the turn is over. */
     readonly outlivesTurn?: boolean | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -2610,7 +2609,7 @@ export class SessionEngine {
     if (
       input.cardTurn
       && (decision.action === 'ask' || (decision.action === 'allow' && hookRequestedAsk && !isKept()))
-      && (!input.autonomous || input.interactiveOwnerPresent)
+      && !input.autonomous
       && await input.cardTurn()
     ) {
       // Judged anew only when the answer can be another one by now: the decision model takes a moment.
@@ -2677,8 +2676,8 @@ export class SessionEngine {
     if (this.disposed || this.sink.isClosed()) return { allowed: false, scope: 'once', reason: 'GoodVibes is stopping.' };
     if (input.signal?.aborted) return { allowed: false, scope: 'once', reason: OVER_BEFORE_ANSWER, ...hookExtras };
 
-    // Nobody can answer in a session a schedule or an incoming event started.
-    if (input.autonomous && !input.interactiveOwnerPresent) {
+    // Nobody can answer in a session a schedule or an incoming event started, as long as the user hasn't written there.
+    if (input.autonomous) {
       return {
         allowed: false,
         scope: 'once',

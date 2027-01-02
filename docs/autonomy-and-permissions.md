@@ -45,7 +45,7 @@ The same goes for one that is set but doesn't answer: GoodVibes waits for it onc
 
 ### Runs nobody is watching
 
-A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` with one, only extremely serious damage is. At `medium` without a decision model such a run can only read, so set one up, or choose a higher level. The one card that waits for you there too is the one about a [purchase](#purchases).
+A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. Once you write in the chat of such a run, you get the cards there as in any other chat, also those of agents it has started. At `max` and `yolo`, and at `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` with one, only extremely serious damage is. At `medium` without a decision model such a run can only read, so set one up, or choose a higher level. The one card that waits for you there too is the one about a [purchase](#purchases).
 
 ### Purchases
 

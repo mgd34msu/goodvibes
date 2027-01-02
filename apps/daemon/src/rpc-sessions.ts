@@ -207,6 +207,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     runPreSessionHooks,
     intoReplies,
     markTriggerOrigin,
+    noteUserWrites,
     isTriggerOrigin,
     deleteSessionProvenance,
     auth,
@@ -225,8 +226,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const noteForBank = (sessionId: string, text: string | undefined): void => {
     if (text && isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.wroteForBank(sessionId, text);
   };
-  /** The same for a message to an agent that works on another machine. */
+  /** To be called before a message of the user is sent: what the session asks goes to them, and an agent on another machine hears who wrote it. */
   const noteByUser = (sessionId: string, messageId: string): void => {
+    noteUserWrites(sessionId);
     if (isAdminPrincipal(requestPrincipalStorage.getStore())) daemon.clusterBridges?.chats.noteByUser(sessionId, messageId);
   };
 

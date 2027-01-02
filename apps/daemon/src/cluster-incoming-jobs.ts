@@ -330,7 +330,10 @@ export class JobsHere {
     job.openSteers += 1;
     let refusal: string | undefined;
     for (const { surface, origin } of readFrom) this.daemon.exposure.record(sessionId, surface, origin);
-    if (isByUser) this.daemon.live.activePaymentsHandle?.wroteForBank(sessionId, message);
+    if (isByUser) {
+      this.daemon.noteUserWrites(sessionId);
+      this.daemon.live.activePaymentsHandle?.wroteForBank(sessionId, message);
+    }
     try {
       await this.daemon.fleet.steerNodeAsync(`session:${sessionId}`, message, steerId);
     } catch (err) {
@@ -542,7 +545,10 @@ export class JobsHere {
         daemon.narrowSessionCeiling(id, undefined, levelOf(frame));
       });
     }
-    if (isByUser) daemon.live.activePaymentsHandle?.wroteForBank(id, prompt);
+    if (isByUser) {
+      daemon.noteUserWrites(id);
+      daemon.live.activePaymentsHandle?.wroteForBank(id, prompt);
+    }
     daemon.fleet.clearSessionTerminated(id);
     daemon.engine.sendMessage(id, prompt, { ...by, messageId: taskId(frame.jobId), turnId, ...(files.length > 0 ? { attachments: files } : {}) });
     for (const control of job.waitingControls.splice(0)) this.control(control);

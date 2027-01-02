@@ -44,6 +44,7 @@ import {
 import {
   applyShellCaseAttr,
   bumpFnMutation,
+  cloneForSubshell,
   cloneWalkState,
   CWD_BUILTIN_FN_NAMES,
   didCwdBuiltinFunctionChange,
@@ -69,11 +70,15 @@ import {
   taintChangedFunctions,
   untilLeft,
   WrittenPaths,
+  type CarriedOut,
   type CommandWalkOptions,
   type CommandWalkSummary,
   type CommandWalkVisitor,
+  type ShellEnding,
   type StoredFunction,
+  type Stretch,
   type WalkContext,
+  type WalkedCode,
   type WalkedProgram,
   type WalkProgramCallContext,
   type WalkProgramOptions,
@@ -179,6 +184,9 @@ interface Walk {
   readonly usesFolders: boolean;
 }
 
+/** Functions that a shell calls by itself: for a program it doesn't find, and zsh before a prompt, in a new folder or for a signal. */
+const CALLED_BY_SHELL_RE = /^(?:command_not_found_handler?|precmd|preexec|chpwd|periodic|zshexit|zshaddhistory|TRAP[A-Z]+\d*)$/;
+
 /** So many steps take some ten milliseconds. What needs more is done in a thread, which takes longer than that to start. */
 const MOST_STEPS_IN_HASTE = 800;
 
@@ -217,8 +225,14 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const told: Told[] = [];
   const visitor: Required<CommandWalkVisitor> = {
     onProgram: (...about) => { told.push(['onProgram', ...about]); },
-    onCode: (...about) => { told.push(['onCode', ...about]); },
-    onStdinCode: (...about) => { told.push(['onStdinCode', ...about]); },
+    onCode: (about) => {
+      told.push(['onCode', about]);
+      codes.push({ language: about.language, code: about.code, by: programs.at(-1) });
+    },
+    onStdinCode: (about) => {
+      told.push(['onStdinCode', about]);
+      codes.push({ ...about, by: programs.at(-1) });
+    },
     onUnread: (...about) => { told.push(['onUnread', ...about]); },
     onLeftOut: (...about) => { told.push(['onLeftOut', ...about]); },
     onScript: (...about) => { told.push(['onScript', ...about]); },
@@ -239,6 +253,10 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const homeDir = homeOf(options);
 
   const programs: WalkedProgram[] = [];
+  const codes: WalkedCode[] = [];
+  const definitions: Array<{ readonly name: string; readonly fn: StoredFunction; readonly here: Stretch }> = [];
+  const called = new Set<StoredFunction>();
+  const endings: ShellEnding[] = [];
   const unreadReasons: string[] = [];
   const reconstructedCommands: string[] = [];
   const allAssignments: string[] = [];
@@ -251,6 +269,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const walkFunction = (fn: StoredFunction, args: readonly ShellWord[], state: WalkState, depth: number, pipedStdin: boolean): void => {
     const times = openFunctions.get(fn) ?? 0;
     if (options.isToItsEnd && times === 2) return;
+    called.add(fn);
     openFunctions.set(fn, times + 1);
     const given = calledWith;
     calledWith = args.flatMap(passedOn);
@@ -320,6 +339,13 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     noteTooDeep,
     consumeWalkStep,
     noteWork,
+    stretchOf: (walk) => {
+      const from = programs.length;
+      const { totalScriptReads } = ctx;
+      walk();
+      return { from, to: programs.length, hasReadScript: ctx.totalScriptReads !== totalScriptReads };
+    },
+    noteEnding: (ending) => { endings.push(ending); },
     walkText: (...a) => walkText(...a),
     walkNode: (...a) => walkNode(...a),
     walkProgramWords: (...a) => walkProgramWords(...a),
@@ -359,6 +385,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       noteTooDeep(NESTED_TOO_DEEP);
       return;
     }
+    state.shell ??= { state };
     const parsed = parseCommandASTBounded(text, {
       maxNodes: limits.nodes, maxDepth: limits.nodeDepth, readsUnclosed: options.isToItsEnd,
     });
@@ -392,9 +419,14 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     const command = node.kind === 'pipeline' && !node.negated && node.commands.length === 1 ? node.commands[0]! : node;
     if (command.kind !== 'command' || command.words[0]?.raw !== 'cd' || command.words.length > 2 || command.assignments.length > 0) return false;
     if (before.cwdOpaque || after.cwdOpaque || before.functions.has('cd') || before.aliases.has('cd')) return false;
-    if (programs.some((p) => canTakeAway(p, after))) return false;
+    if (programs.some((p, at) => canTakeAway(p, after) && !isNotYetRun(at))) return false;
     return canBeEntered(after.cwd);
   };
+
+  const isWithin = ({ from, to }: Stretch, at: number): boolean => from <= at && at < to;
+  /** Whether the program at this place in the list is one that `trap … EXIT` keeps for the end, or of a function as it is defined. */
+  const isNotYetRun = (at: number): boolean => endings.some(({ isOnlyThen, here }) => isOnlyThen && isWithin(here, at))
+    || (unreadReasons.length === 0 && definitions.some(({ here }) => isWithin(here, at)));
 
   /** Whether the program deletes or moves the folder, one that it is in, or something nobody can name yet. */
   const canTakeAway = ({ program, words, cwd, cwdOpaque }: WalkedProgram, { cwd: folder, logicalCwd, homeMutated }: WalkState): boolean => {
@@ -569,7 +601,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           const terminator = chain[chain.length - 1]?.operator;
           if (terminator === '&') {
             // Background lists execute asynchronously in a subshell (still inherit piped/redirected stdin if any).
-            const bgState = cloneWalkState(state);
+            const bgState = cloneForSubshell(state);
             walkAndOrChain(chain, bgState, depth, pipedStdin);
             mergeFilesystemWrites(state, bgState);
             continue;
@@ -614,7 +646,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           // Sub-commands in a pipeline run in subshells, EXCEPT under `shopt -s lastpipe` where
           // the final stage runs in the current shell — merge mutations conservatively if enabled.
           const pipeState: WalkState = node.commands.length > 1
-            ? cloneWalkState(state)
+            ? cloneForSubshell(state)
             : state;
           const isRedefined = (name: string): boolean => state.functions.has(name) || state.opaqueFunctions.has(name) || state.aliases.has(name) || state.opaqueAliases.has(name);
           if (idx > 0) {
@@ -659,7 +691,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             noteUnread(onlyWhenRun(firstChars(arithRaw, 80)));
           }
         }
-        const subState = cloneWalkState(state);
+        const subState = cloneForSubshell(state);
         walkNode(node.body, subState, depth + 1, pipedStdin || hasInputRedirect(node.redirects));
         mergeFilesystemWrites(state, subState);
         return;
@@ -842,8 +874,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           // Monotonic fail-closed rule: defining ANY cwd-builtin override (`cd`/`pushd`/`popd`/`dirs`/`unset`)
           // permanently marks `cwdBuiltinsOpaque = true` for the rest of this shell so no `unset`/`readonly`/arithmetic
           // trick can ever claim `cd` was cleanly restored.
+          const fn: StoredFunction = { body: node.body, redirects: node.redirects };
           if (node.name) {
-            state.functions.set(node.name, { body: node.body, redirects: node.redirects });
+            state.functions.set(node.name, fn);
             state.functionAlternatives.delete(node.name);
             state.mutations += 1;
             bumpFnMutation(state, node.name);
@@ -851,12 +884,15 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
               state.cwdBuiltinsOpaque = true;
             }
           }
-          const fnState = cloneWalkState(state);
-          emitRedirectOnlyProgram(node.redirects, fnState);
-          const fnPiped = hasInputRedirect(node.redirects);
-          for (const child of node.body) {
-            walkNode(child, fnState, depth + 1, fnPiped);
-          }
+          const fnState = cloneForSubshell(state);
+          const here = ctx.stretchOf(() => {
+            emitRedirectOnlyProgram(node.redirects, fnState);
+            const fnPiped = hasInputRedirect(node.redirects);
+            for (const child of node.body) {
+              walkNode(child, fnState, depth + 1, fnPiped);
+            }
+          });
+          if (node.name) definitions.push({ name: node.name, fn, here });
           return;
         }
         // Conditional / looping compound commands (`if`/`while`/`until`/`for`/`case`):
@@ -1204,7 +1240,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             walkText(csub, state, depth + 1);
           }
           for (const sub of promptSubs) {
-            const subState = cloneWalkState(state);
+            const subState = cloneForSubshell(state);
             walkText(sub, subState, depth + 1);
             mergeFilesystemWrites(state, subState);
           }
@@ -1271,7 +1307,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       }
     }
     for (const sub of ps4Subs) {
-      const subState = cloneWalkState(state);
+      const subState = cloneForSubshell(state);
       subState.xtraceEnabled = false;
       walkText(sub, subState, depth + 1);
       mergeFilesystemWrites(state, subState);
@@ -1301,7 +1337,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       }
       const isWriteProcSub = w.raw.startsWith('>(') || /\s>\(/.test(w.raw);
       for (const sub of w.substitutions) {
-        const subState = cloneWalkState(state);
+        const subState = cloneForSubshell(state);
         subState.outputTaken = true;
         walkText(sub, subState, depth + 1, isWriteProcSub);
         mergeFilesystemWrites(state, subState);
@@ -1353,7 +1389,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
             walkText(csub, state, depth + 1);
           }
           for (const sub of subs) {
-            const subState = cloneWalkState(state);
+            const subState = cloneForSubshell(state);
             walkText(sub, subState, depth + 1);
             mergeFilesystemWrites(state, subState);
           }
@@ -1954,6 +1990,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   walkText(
     command,
     {
+      shell: undefined,
       cwd: initialCwd,
       logicalCwd: initialCwd,
       cwdOpaque: false,
@@ -1997,6 +2034,63 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     0,
   );
 
+  /** Walks each text that `trap … EXIT` sets with its shell as it is at its end. Only this list is told what it comes to. */
+  const walkEndings = (): ReadonlyArray<CarriedOut & { readonly here: Stretch }> | undefined => {
+    const { tooDeep, isCutShort, scriptTooLarge, budgetExhausted } = ctx;
+    const lists = [programs, codes, told, unreadReasons, reconstructedCommands, allAssignments, binaryExecutables];
+    const lengths = lists.map((list) => list.length);
+    const visited = [...visitedScripts];
+    const found = [...endings].map(({ text, depth, shell, here }) => {
+      const [from, fromCode] = [programs.length, codes.length];
+      visitedScripts.clear();
+      if (shell) walkText(text, cloneWalkState(shell.state), depth);
+      return { here, programs: programs.slice(from), codes: codes.slice(fromCode) };
+    });
+    const isAllRead = !ctx.tooDeep && !ctx.isCutShort;
+    for (const [i, list] of lists.entries()) list.length = lengths[i]!;
+    visitedScripts.clear();
+    for (const [path, folders] of visited) visitedScripts.set(path, folders);
+    ctx.tooDeep = tooDeep;
+    ctx.isCutShort = isCutShort;
+    ctx.scriptTooLarge = scriptTooLarge;
+    ctx.budgetExhausted = budgetExhausted;
+    return isAllRead ? found : undefined;
+  };
+
+  /** Whether the body of a function runs nowhere but where a call was walked. */
+  const isOnlyDefined = (): ((name: string) => boolean) => {
+    const canRunUnseen = unreadReasons.length > 0 || programs.some(({ program, args }) => program === 'functions'
+      || (!readScripts && (program === 'source' || program === '.'))
+      || (program === 'set' && (args.length === 0 || args.some((arg) => /^-\w*a|^allexport$/.test(arg))))
+      || (/^(?:export|declare|typeset|local|readonly)$/.test(program) && args.some((arg) => /^-\w*[fF]/.test(arg))));
+    if (canRunUnseen) return () => false;
+    // `complete -F name`, `PROMPT_COMMAND=name`: what is given its name can call it, but not what prints it or was walked itself.
+    const namesIn = (text: string): readonly string[] => text.match(/[^\s'"`$;|&()<>={}]+/g) ?? [];
+    const named = new Set([
+      ...programs.flatMap(({ program, args }) => (/^(?:echo|printf|trap|eval)$/.test(program) ? []
+        : /^(?:bind|complete|compgen|sched)$/.test(program) ? args.flatMap(namesIn) : args)),
+      ...allAssignments.flatMap(namesIn),
+    ]);
+    return (name) => !named.has(name) && !CALLED_BY_SHELL_RE.test(name);
+  };
+
+  const whatRuns = (): CarriedOut => {
+    const all = { programs, codes };
+    if (ctx.tooDeep || ctx.isCutShort || (definitions.length === 0 && endings.length === 0)) return all;
+    const isOnly = definitions.length > 0 ? isOnlyDefined() : undefined;
+    const atEnd = endings.length > 0 ? walkEndings() : [];
+    const bodies = definitions.flatMap(({ name, fn, here }) => (isOnly?.(name) && !(here.hasReadScript && called.has(fn)) ? [here] : []));
+    const leftOut = new Set([...bodies, ...(atEnd ?? []).flatMap(({ here }) => (here.hasReadScript ? [] : [here]))]
+      .flatMap(({ from, to }) => programs.slice(from, to)));
+    // What a function sets that is only defined isn't set.
+    const atEndOfRun = (atEnd ?? []).filter(({ here }) => !bodies.some((body) => isWithin(body, here.from)));
+    return {
+      programs: [...programs.filter((prog) => !leftOut.has(prog)), ...atEndOfRun.flatMap((end) => end.programs)],
+      codes: [...codes.filter(({ by }) => !by || !leftOut.has(by)), ...atEndOfRun.flatMap((end) => end.codes)],
+    };
+  };
+  const carriedOut = whatRuns();
+
   return {
     told,
     isAboutScripts: ctx.isAboutScripts,
@@ -2010,6 +2104,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       reconstructedCommands: [...new Set(reconstructedCommands)],
       assignments: [...new Set(allAssignments)],
       binaryExecutables,
+      carriedOut,
     },
   };
 }

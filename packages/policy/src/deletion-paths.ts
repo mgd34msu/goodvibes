@@ -265,19 +265,12 @@ export function findDeletions(req: DeletionRequest): Deletions {
 
   // What a script or a build command deletes is not looked at: only what this command itself says.
   const readCommand = (command: string, cwd: string, machine?: { readonly name: string; readonly cwd: string }): void => {
-    const given: Array<Code & { readonly by: WalkedProgram | undefined }> = [];
-    let by: WalkedProgram | undefined;
-    const add = ({ language, code }: Code): void => {
-      given.push({ language, code, by });
-    };
     const how = { cwd, readScripts: false };
-    const { isCutShort } = walkShellCommand(command, how);
-    const walked = walkShellCommand(command, isCutShort ? { ...how, isToItsEnd: true } : how, {
-      onProgram: (prog) => { by = prog; }, onCode: add, onStdinCode: add,
-    });
-    for (const prog of walked.programs) readProgram(prog, machine);
-    if (walked.tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
-    for (const code of given) {
+    const short = walkShellCommand(command, how);
+    const { tooDeep, carriedOut } = short.isCutShort ? walkShellCommand(command, { ...how, isToItsEnd: true }) : short;
+    for (const prog of carriedOut.programs) readProgram(prog, machine);
+    if (tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
+    for (const code of carriedOut.codes) {
       const folder = code.by?.cwd ?? cwd;
       if (code.language === 'shell') {
         if (mayDelete(code.code)) readCommand(code.code, folder, machine);

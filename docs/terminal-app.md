@@ -133,6 +133,8 @@ On a Mac, `Alt` is the `Option` key, and the app names it so there. Terminal typ
 | `Esc` or `Ctrl+C` (while a reply runs) | Stop the reply; again ends another program at once |
 | `Esc` (after the reply) | Stop what another program still does in the background, or what GoodVibes works on for more than a few seconds, such as an MCP server that starts slowly. The line above the message box says what that is |
 | `Esc` or `Ctrl+C` (while a command typed with `!` runs) | Stop the command. While a reply runs too, `Esc` stops the command and `Ctrl+C` the reply |
+| `Esc` or `Ctrl+C` (when nothing runs) | Empty the message box. `Ctrl+Z` brings the text back |
+| `Ctrl+Z` | Take back what you typed, cut or emptied last |
 | `Shift+Tab` | Go to the next autonomy level |
 | `Ctrl+R` | Search what you wrote before |
 | `Ctrl+F` | Search in the chat |

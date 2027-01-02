@@ -83,6 +83,7 @@ import {
 import {
   bringNextProblem,
   dropSentPrompt,
+  emptyComposer,
   forgetDraft,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -1226,7 +1227,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     } else if (command) {
       command.stop();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     } else {
       tui.finishLoop?.();
@@ -1273,7 +1274,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (cardBeingDenied(tui)) {
       tui.denialFor = undefined;
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.setTransientStatus('Left it: nothing was denied');
       actions.renderNow();
       return;
@@ -1319,7 +1320,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       tui.fleetPaneOpen = false;
       actions.renderNow();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     }
     return;

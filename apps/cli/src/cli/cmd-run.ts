@@ -238,20 +238,21 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   // In `--ssh` mode, bind the session's project to an empty non-Git directory beside the
   // session's own data so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
   // prune, or restore Git checkpoints against the operator's local working tree.
-  let project: StartedIn;
-  if (parsed.sshTarget) {
+  const startHere = async (): Promise<StartedIn> => {
+    if (!parsed.sshTarget) return projectToStartIn(activeClient, cwd);
     const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
     mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
-    project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
-  } else {
-    project = await projectToStartIn(activeClient, cwd);
-  }
+    return activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
+  };
+  let startedHere: StartedIn | undefined;
+  /** The project of this folder, which it becomes only for what begins here: a run that goes on in a chat works in the folder of that one. */
+  const projectHere = async (): Promise<StartedIn> => (startedHere ??= await startHere());
 
   if (parsed.trust && !parsed.sshTarget) {
     const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? lastChat(snapshot)?.id : undefined);
     const continued = snapshot.sessions.find((s) => s.id === continuedId);
     await activeClient.call('workspace.trust.set', {
-      path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? project.path,
+      path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? (await projectHere()).path,
       trusted: true,
     });
   }
@@ -266,7 +267,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!target) {
       if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
         session = await activeClient.call<SessionRecord>('session.create', {
-          ...inStartFolder(project),
+          ...inStartFolder(await projectHere()),
           ...(title ? { title } : {}),
           ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),
@@ -326,7 +327,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       return { kind: 'exit', exitCode: exitCodeForStopReason('preflight_failed') };
     }
     session = await activeClient.call<SessionRecord>('session.create', {
-      ...inStartFolder(project),
+      ...inStartFolder(await projectHere()),
       ...(title ? { title } : {}),
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
@@ -433,7 +434,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     ?? permissionModeToAutonomyLevel(snapshot.permissionMode);
   return {
     kind: 'interactive',
-    project,
+    project: await projectHere(),
     session,
     isNewChat: !snapshot.sessions.some(({ id }) => id === session.id),
     activeAutonomyLevel,

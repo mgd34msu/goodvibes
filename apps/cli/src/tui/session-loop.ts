@@ -1476,7 +1476,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:theme',
           category: 'Appearance',
           label: 'Theme',
-          description: 'The colors of this app. "auto" takes those of your terminal. Your own themes are in the list too.',
+          description: 'The colors of this app. "auto" is light or dark, as your terminal is. Your own themes are in the list too.',
           kind: 'cycle',
           settingKey: 'display.theme',
           value: tui.themeId,
@@ -2082,7 +2082,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       model: [
         { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: nameOfProgram(cur.driverId) },
         { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
-        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
+        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" is light or dark, as your terminal is. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
       'sign-in': [
         { id: SIGN_IN_SETTING, label: 'Provider to Sign In To', kind: 'text', description: 'The one /login signs in to when you give it no name. Space or Enter goes on to the next one.', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },

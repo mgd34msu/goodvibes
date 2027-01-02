@@ -1403,7 +1403,8 @@ export function createBuiltinCoreTools(options?: {
       content: z.string().optional().describe('The whole text, needed for action="write". An empty text makes the file empty'),
     }),
     describeActivity(input) {
-      return { label: `Artifact ${input.action}${input.name ? ` ${input.name}` : ''}`, detail: input.name };
+      const label = input.action === 'list' ? 'Listing the artifacts' : `${input.action === 'write' ? 'Writing' : 'Reading'} the artifact ${input.name ?? ''}`.trimEnd();
+      return { label, detail: input.name };
     },
     async execute(input, ctx) {
       const rawDir = resolve(resolve(ctx.workspaceRoot), '.goodvibes-artifacts');

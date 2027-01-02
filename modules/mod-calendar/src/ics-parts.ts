@@ -75,6 +75,7 @@ export function* unfoldedLines(pieces: readonly string[]): Generator<string, voi
 export interface IcsSurvey {
   /** A server can also give a web page, as to sign in. */
   readonly isCalendar: boolean;
+  /** Those that have their end. */
   readonly events: number;
   /** The UIDs in it, also of events that cannot be read. */
   readonly uids: ReadonlySet<string>;
@@ -82,6 +83,8 @@ export interface IcsSurvey {
   readonly zoneLines: readonly string[];
   /** Whether the last calendar in it has its end. Some servers put a line of their own behind it. */
   readonly whole: boolean;
+  /** Whether it ends within a calendar or an event. */
+  readonly isCutOff: boolean;
 }
 
 export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
@@ -91,6 +94,8 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
   let zone: string[] | undefined;
   let isBegun = false;
   let isOpen = false;
+  let hasEvent = false;
+  let isInEvent = false;
   let events = 0;
   await inSlices(() => {
     const next = lines.next();
@@ -114,7 +119,11 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
         zone = undefined;
       }
     } else if (/^BEGIN:VEVENT$/i.test(line)) {
-      events += 1;
+      hasEvent = true;
+      isInEvent = true;
+    } else if (/^END:VEVENT$/i.test(line)) {
+      if (isInEvent) events += 1;
+      isInEvent = false;
     } else if (CALENDAR_ZONE_LINE_RE.test(line)) {
       zones.add(line);
     } else {
@@ -124,11 +133,12 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
     return true;
   });
   return {
-    isCalendar: isBegun || events > 0,
+    isCalendar: isBegun || hasEvent,
     events,
     uids,
     zoneLines: [...zones].flatMap((text) => text.split('\n')),
     whole: isBegun && !isOpen,
+    isCutOff: isOpen || isInEvent,
   };
 }
 

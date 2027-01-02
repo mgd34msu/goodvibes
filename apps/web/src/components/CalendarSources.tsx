@@ -111,10 +111,10 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
   );
   const importFile = (text: string): void => {
     const emptied = emptiedSince();
-    void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), (events) => {
+    void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), ({ said, isPartly }) => {
       const now = typedRef.current;
       setTyped({ file: emptied(text)(now.file), calendarId: emptied(calendarId)(now.calendarId) });
-      done(syncedText('the file', events));
+      onNotify(said, isPartly ? 'info' : 'success');
     });
   };
 

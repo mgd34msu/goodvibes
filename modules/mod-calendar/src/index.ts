@@ -2171,17 +2171,21 @@ export class CalendarStore {
     return { ...finalRecord, isSent };
   }
 
-  /** Store the events of a file. `timeZone` is the clock for times it gives without a zone (default: the owner's). */
+  /**
+   * Store the events of a file. `timeZone` is the clock for times it gives without a zone (default: the owner's). `leftOut` is
+   * the number of events in it that can't be read.
+   */
   async importIcs(
     ics: string | readonly string[],
     calendarId = 'imported',
     untrustedExternal = false,
     timeZone?: string,
-  ): Promise<{ readonly imported: number }> {
+  ): Promise<{ readonly imported: number; readonly leftOut: number; readonly isCutOff: boolean }> {
     const pieces = typeof ics === 'string' ? [ics] : ics;
     const survey = await surveyIcs(pieces);
+    if (!survey.isCalendar) throw new Error('This is not a calendar file, so nothing was imported. Calendar programs save one with the ending .ics.');
     const { imported } = await this.notice.after(() => this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone }));
-    return { imported };
+    return { imported, leftOut: survey.events - imported, isCutOff: survey.isCutOff };
   }
 
   /**
@@ -3851,9 +3855,9 @@ export function createCalendarModule(
       changes.registerRpc({
         method: 'calendar.importIcs',
         riskClass: 'admin',
-        description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense)',
+        description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense). Text that is no calendar is refused; `leftOut` is the number of events that could not be read, and `isCutOff` says that the file breaks off',
         inputSchema: z.object({
-          ics: z.string().min(1),
+          ics: z.string(),
           calendarId: z.string().optional(),
           timeZone: z.string().optional(),
           // A file that is too large for one call comes in parts, in their order. It is imported when the last one is there.

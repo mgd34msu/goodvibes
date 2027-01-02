@@ -62,7 +62,7 @@ import { monthFormat } from '@goodvibes/contracts/month-names';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './status-notice.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
-import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, type ChangeKind, type PartlyDone, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import { tokenRows } from './mail-oauth-rows.ts';
@@ -308,7 +308,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   /** Does what brings other events or calendars. */
-  private change(doing: string, work: () => Promise<string>): void {
+  private change(doing: string, work: () => Promise<string | PartlyDone>): void {
     this.work(doing, async () => {
       const said = await work();
       await Promise.all([this.load(), this.loadCalendars()]);
@@ -397,7 +397,7 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private importFile(path: string): void {
     this.screen.editor = undefined;
-    this.change('Importing', async () => syncedText('the file', await importIcs(this.client, (await readTypedFile(path)).trim(), undefined)));
+    this.change('Importing', async () => importIcs(this.client, (await readTypedFile(path)).trim(), undefined));
   }
 
   redraw(): void {

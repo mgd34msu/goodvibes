@@ -103,7 +103,7 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
 }
 
 /** What was done, and with `isPartly` also what was not. */
-interface PartlyDone {
+export interface PartlyDone {
   readonly said: string;
   readonly isPartly: boolean;
 }

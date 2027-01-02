@@ -408,28 +408,33 @@ export async function loadCalendarEvents(client: Caller, fromIso: string, toIso:
   return { events: [...events.values()], isPartial, notRead: [...notRead.values()] };
 }
 
-/** Import the text of a calendar file, in several calls when it is too large for one. */
-export async function importIcs(client: Caller, ics: string, calendarId: string | undefined): Promise<number> {
-  const send = async (text: string, part?: object): Promise<number> => {
-    const res = await client.call<{ imported?: number }>('calendar.importIcs', {
-      ics: text,
+/**
+ * Imports the text of a calendar file, in several calls when it is too large for one. What came of it, for the reader, and
+ * whether something of it is missing.
+ */
+export async function importIcs(client: Caller, ics: string, calendarId: string | undefined): Promise<{ readonly said: string; readonly isPartly: boolean }> {
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const count = Math.max(1, Math.ceil(ics.length / CHARS_PER_CALL));
+  let got: { readonly imported?: number; readonly leftOut?: number; readonly isCutOff?: boolean } = {};
+  for (let index = 0; index < count; index += 1) {
+    got = await client.call('calendar.importIcs', {
+      ics: ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL),
       ...(calendarId ? { calendarId } : {}),
       // The file may give times without a zone: they are on the clock of the person reading this page.
       timeZone: deviceTimeZone(),
-      ...(part ? { part } : {}),
+      ...(count > 1 ? { part: { id, index, count } } : {}),
     });
-    return res.imported ?? 0;
-  };
-  if (ics.length <= CHARS_PER_CALL) return send(ics);
-  const file = {
-    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-    count: Math.ceil(ics.length / CHARS_PER_CALL),
-  };
-  let imported = 0;
-  for (let index = 0; index < file.count; index += 1) {
-    imported = await send(ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL), { ...file, index });
   }
-  return imported;
+  const { imported = 0, leftOut = 0, isCutOff = false } = got;
+  const isPartly = leftOut > 0 || isCutOff;
+  return {
+    said: [
+      `${syncedText('the file', imported)}${isPartly ? '.' : ''}`,
+      ...(leftOut > 0 ? [`${leftOut} more in it could not be read and ${leftOut === 1 ? 'is' : 'are'} missing here.`] : []),
+      ...(isCutOff ? ['The file is cut off, so events can be missing.'] : []),
+    ].join(' '),
+    isPartly,
+  };
 }
 
 /** What stands in the form for an event: what is known of one that is changed, or an hour from the next full one on. */

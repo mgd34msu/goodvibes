@@ -1800,6 +1800,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runPreSessionHooks,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      noteUserWrites: provenance.noteUserWrites,
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,

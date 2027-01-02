@@ -216,6 +216,7 @@ export function createDaemonChannelBridge(deps: {
   readonly runPreSessionHooks: DaemonContext['runPreSessionHooks'];
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly noteUserWrites: (sessionId: string) => void;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
@@ -267,6 +268,7 @@ export function createDaemonChannelBridge(deps: {
     runPreSessionHooks,
     markTriggerOrigin,
     isTriggerOrigin,
+    noteUserWrites,
     markDelegatedChild,
     releaseDelegatedChild,
     deleteSessionProvenance,
@@ -824,6 +826,7 @@ export function createDaemonChannelBridge(deps: {
         assertNotEnding();
         const status = sink.getSession(lockedTargetSessionId)?.status;
         if (status === undefined || status === 'closed') return false;
+        noteUserWrites(lockedTargetSessionId);
         live.activePaymentsHandle?.wroteForBank(lockedTargetSessionId, text);
       }
       const content = chatLine({ ...chat, channelId: onlyForBank?.shownAs ?? chat.channelId }, text);

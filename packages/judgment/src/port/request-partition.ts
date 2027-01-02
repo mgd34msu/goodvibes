@@ -11,8 +11,7 @@ import type { EntryType, Questions } from './types.ts';
  * Evidence is NEVER silently dropped or evicted from `state`: if even a single
  * question cannot fit beside the complete `state`, `partitionJudgmentInput`
  * returns `undefined` so the transport can engage long-context mode, fail over
- * to a target with sufficient capacity, or fail closed without committing a
- * misleading `stateHash`.
+ * to a target with sufficient capacity, or fail closed.
  */
 
 /** One request of a split: the complete state and a subset of questions asked about it. */
@@ -27,28 +26,6 @@ export interface RequestLimit {
   fits(state: EntryType, questions: Questions): boolean;
   /** About how many characters of state fit beside these questions. */
   stateChars(questions: Questions): number;
-}
-
-export const LEFT_OUT_KEY = 'requestLimit';
-export const LEFT_OUT_NOTE = 'Parts marked "left out of this request" did not fit in one request to the decision model and were the parts least related to this question. They exist; the host keeps the complete evidence. Do not read a left-out part as missing work.';
-
-const STOP = new Set(['the', 'and', 'that', 'this', 'with', 'from', 'for', 'are', 'was', 'were', 'not', 'but', 'its', 'has', 'have', 'been',
-  'any', 'all', 'each', 'which', 'what', 'when', 'where', 'does', 'did', 'into', 'than', 'then', 'them', 'they', 'their', 'there', 'these',
-  'those', 'such', 'only', 'also', 'more', 'most', 'other', 'some', 'can', 'may', 'must', 'should', 'would', 'could', 'will', 'yes', 'true',
-  'false', 'null', 'about', 'over', 'under', 'between', 'after', 'before', 'because', 'while', 'your', 'you', 'our', 'how', 'who', 'why',
-  'both', 'either', 'same', 'very', 'just', 'like', 'one', 'two', 'answer', 'question', 'state']);
-
-const WORD = /[a-z0-9_$][a-z0-9_$./-]*[a-z0-9_$]/g;
-
-/** The distinct words of `text` worth matching: three characters or more, path parts too. */
-export function wordsOf(text: string): Set<string> {
-  const words = new Set<string>();
-  for (const match of text.toLowerCase().matchAll(WORD)) {
-    const word = match[0];
-    if (word.length >= 3 && !STOP.has(word)) words.add(word);
-    if (/[./-]/.test(word)) for (const part of word.split(/[./-]+/)) if (part.length >= 3 && !STOP.has(part)) words.add(part);
-  }
-  return words;
 }
 
 /**

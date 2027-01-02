@@ -95,10 +95,6 @@ export function checkInputBytes(input: SerializedInput): void {
   }
 }
 
-export function validateContextBudget(state: EntryType, questions: Questions): void {
-  checkInputBytes(serializeInput(state, questions));
-}
-
 /** Rejects a request that breaks a documented limit, before anything is sent. */
 export function validateQuestions(questions: Questions): void {
   const names = Object.keys(questions);

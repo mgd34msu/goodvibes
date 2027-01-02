@@ -1,10 +1,7 @@
-import { retainNativeModelObservation, recordImmutableJudgmentResult } from '../port/model-observation.ts';
+import { freezeData } from '../port/frozen-data.ts';
 import { isJudgmentModelName } from '../port/model-profiles.ts';
-import { drainOwned } from '../drain-owned.ts';
-import { assertSynchronousJudgmentGuard } from '../port/attempt-guard.ts';
 import { captureJudgmentInput } from '../port/input-snapshot.ts';
 import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, rateLimitedNotice } from '../port/availability-notice.ts';
-import { types as nodeTypes } from 'node:util';
 import { answersCheckedFor, checkAnswers, projectAnswers } from '../port/answers.ts';
 import {
   ENTER_NEW_ADDRESS, isJudgmentFailureReason, JUDGMENT_FAILURE_REASONS, JudgmentContextLimitError, JudgmentError, sendsElsewhere,
@@ -14,63 +11,7 @@ import {
   toJson, type JudgmentAttempt, type JudgmentLineage, type JudgmentPort, type JudgmentRequest,
   type JudgmentResult, type Questions,
 } from '../port/types.ts';
-import { hashState, isoTime, type DecisionLog, type DecisionNote, type NewDecisionEntry } from './types.ts';
-
-interface RecordedInput {
-  readonly state: JudgmentRequest<Questions>['state'];
-  readonly questions: Questions;
-  readonly sharedContext: string | undefined;
-  readonly withoutSharedContext: readonly string[] | undefined;
-  readonly context: NonNullable<JudgmentRequest<Questions>['context']>;
-  readonly stateHash: string;
-  readonly decisionId: string;
-}
-// Only explicitly committed answers retain their immutable input here. Ordinary
-// audit results retain no private state. Original result GC releases the binding.
-const recordedInputResults = new WeakMap<object, RecordedInput>();
-const applyRecordedInput = Reflect.apply, getRecordedInput = WeakMap.prototype.get, setRecordedInput = WeakMap.prototype.set;
-
-/** Descriptor-only JSON comparison. Never execute a getter/toJSON/thenable in
- * a borrowed requested image merely to recover its recorded commitment. */
-function sameRecordedData(left: unknown, right: unknown): boolean {
-  const pending: [unknown, unknown][] = [[left, right]];
-  while (pending.length) {
-    const pair = pending.pop(); if (!pair) break;
-    const [a, b] = pair;
-    if (a === b) continue;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || nodeTypes.isProxy(b) || Array.isArray(a) !== Array.isArray(b)) return false;
-    const prototype: unknown = Object.getPrototypeOf(b);
-    if (Array.isArray(b) ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return false;
-    const keys = Reflect.ownKeys(a), other = Reflect.ownKeys(b);
-    if (keys.length !== other.length || other.some(key => typeof key !== 'string')) return false;
-    for (const key of keys) {
-      const original = Object.getOwnPropertyDescriptor(a, key), supplied = Object.getOwnPropertyDescriptor(b, key);
-      if (!original || !supplied || !('value' in original) || !('value' in supplied) || original.enumerable !== supplied.enumerable) return false;
-      pending.push([original.value, supplied.value]);
-    }
-  }
-  return true;
-}
-/** Existing private-state commitment for THIS original recorded result/input.
- * Copies and forgeable decision IDs cannot acquire this observation. The hash
- * was computed once by withDecisionLog; this read performs no serialization or
- * hashing and conveys no authority beyond the actual saved call identity. */
-export function recordedJudgmentInputHash(value: unknown, request: unknown): string | undefined {
-  if (!value || typeof value !== 'object' || !request || typeof request !== 'object' || nodeTypes.isProxy(request)) return undefined;
-  const recorded = applyRecordedInput(getRecordedInput, recordedInputResults, [value]) as RecordedInput | undefined; if (!recorded || typeof recorded.decisionId !== 'string' || !recorded.decisionId) return undefined;
-  try {
-    const id = Object.getOwnPropertyDescriptor(value, 'decisionId'), state = Object.getOwnPropertyDescriptor(request, 'state'), questions = Object.getOwnPropertyDescriptor(request, 'questions'), context = Object.getOwnPropertyDescriptor(request, 'context');
-    const shared = Object.getOwnPropertyDescriptor(request, 'sharedContext'), without = Object.getOwnPropertyDescriptor(request, 'withoutSharedContext');
-    if (!id || !('value' in id) || id.value !== recorded.decisionId || !state || !questions || !('value' in state) || !('value' in questions)
-      || (context !== undefined && !('value' in context))
-      || (shared !== undefined && !('value' in shared)) || (shared?.value || undefined) !== recorded.sharedContext
-      || (without !== undefined && !('value' in without))
-      || !sameRecordedData(recorded.withoutSharedContext ?? [], recorded.sharedContext === undefined ? [] : without?.value ?? [])
-      || !sameRecordedData(recorded.state, state.value) || !sameRecordedData(recorded.questions, questions.value)
-      || !sameRecordedData(recorded.context, context?.value ?? {})) return undefined;
-    return recorded.stateHash;
-  } catch { return undefined; }
-}
+import { isoTime, type DecisionLog, type DecisionNote, type NewDecisionEntry } from './types.ts';
 
 const FAILURE_MESSAGES: Readonly<Record<JudgmentErrorKind, string>> = {
   'invalid-request': 'the judgment request was invalid',
@@ -239,58 +180,6 @@ export interface DecisionLogOptions {
   readonly onUnrecordedNote?: (count: number) => void;
 }
 
-/** A retention refusal never copies private assertion text or creates a log entry. */
-function assertLogCurrent(check: (() => void) | undefined): void {
-  try { assertSynchronousJudgmentGuard(check, 'retention'); }
-  catch { throw new JudgmentError('rejected', FAILURE_MESSAGES.rejected); }
-}
-
-const CAPTURED_OVERWRITTEN_KEYS = new Set<PropertyKey>([
-  'state',
-  'questions',
-  'sharedContext',
-  'withoutSharedContext',
-  'context',
-  'model',
-]);
-
-/** Object-spread semantics, reading each admitted request accessor at most once. */
-function captureRequest<Q extends Questions>(
-  request: JudgmentRequest<Q>,
-  captured: {
-    readonly assertLogCurrent: (() => void) | undefined;
-    readonly inputBinding: JudgmentRequest<Q>['inputBinding'];
-    readonly captureResult: JudgmentRequest<Q>['captureResult'];
-    readonly conclude: JudgmentRequest<Q>['conclude'];
-    readonly signal: AbortSignal | undefined;
-  },
-): Partial<JudgmentRequest<Q>> {
-  const entries: [PropertyKey, unknown][] = [];
-  let hasSignal = false;
-  for (const key of Reflect.ownKeys(request)) {
-    if (!Object.prototype.propertyIsEnumerable.call(request, key)) continue;
-    if (CAPTURED_OVERWRITTEN_KEYS.has(key)) continue;
-    if (key === 'assertLogCurrent') {
-      entries.push([key, captured.assertLogCurrent]);
-    } else if (key === 'inputBinding') {
-      entries.push([key, captured.inputBinding]);
-    } else if (key === 'captureResult') {
-      entries.push([key, captured.captureResult]);
-    } else if (key === 'conclude') {
-      entries.push([key, captured.conclude]);
-    } else if (key === 'signal') {
-      hasSignal = true;
-      entries.push([key, captured.signal]);
-    } else {
-      entries.push([key, Reflect.get(request, key)]);
-    }
-  }
-  if (!hasSignal && captured.signal !== undefined) {
-    entries.push(['signal', captured.signal]);
-  }
-  return Object.fromEntries(entries) as Partial<JudgmentRequest<Q>>;
-}
-
 /** A borrowed port is as untrusted as a wire response; normalize before writing or returning it. */
 function projectResult<Q extends Questions>(questions: Q, expectedModel: string, result: JudgmentResult<Q>): JudgmentResult<Q> {
   let requestId: string | undefined;
@@ -327,13 +216,12 @@ function projectResult<Q extends Questions>(questions: Q, expectedModel: string,
 }
 
 /**
- * Wraps a port so every admitted call is recorded, answered or failed. An
- * optional current-retention assertion can refuse capture or a later write.
- * When the log cannot record a call, the call fails with `unrecorded`: no
- * decision acts on a reading the log does not hold. A note written after the
- * answer (later readings, the action code took) never fails its caller: the
- * work it describes is done, so a failed note is counted and reported through
- * `onUnrecordedNote` instead.
+ * Wraps a port so every admitted call is recorded, answered or failed. When the
+ * log cannot record a call, the call fails with `unrecorded`: no decision acts
+ * on a reading the log does not hold. A note written after the answer (the
+ * readings, the action code took) never fails its caller: the work it describes
+ * is done, so a failed note is counted and reported through `onUnrecordedNote`
+ * instead.
  */
 export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: DecisionLogOptions | (() => Date) = {}): JudgmentPort {
   const { now = () => new Date(), onUnrecordedNote } = typeof options === 'function' ? { now: options } : options;
@@ -344,15 +232,9 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
   };
   // Readings and actions describe work already done: they are batched into
   // one unsynced write per turn where the log can, so a reading costs its
-  // entry and a share of one statement. Ground truth (owner corrections and
-  // outcomes) always writes synchronously via FULL-synced `attach` so it is
-  // durable before returning and cannot race retention pruning.
+  // entry and a share of one statement.
   const note = (id: string, value: DecisionNote): void => {
     if (log.attachLater) { log.attachLater(id, value, unrecorded); return; }
-    try { log.attach(id, value); }
-    catch { unrecorded(); }
-  };
-  const syncNote = (id: string, value: DecisionNote): void => {
     try { log.attach(id, value); }
     catch { unrecorded(); }
   };
@@ -366,98 +248,43 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
     recorder: {
       recordReadings: (id, readings) => note(id, { kind: 'readings', readings }),
       recordAction: (id, action) => note(id, { kind: 'action', action }),
-      recordTruth: (id, truth) => syncNote(id, { kind: 'truth', truth }),
     },
     async ask<const Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
       const started = performance.now();
       let requestedModel: string | undefined;
-      let logAssertion: (() => void) | undefined;
-      let resultCapture: JudgmentRequest<Q>['captureResult'];
-      let inputBinding: JudgmentRequest<Q>['inputBinding'];
-      let conclude: JudgmentRequest<Q>['conclude'];
-      try { logAssertion = request.assertLogCurrent; resultCapture = request.captureResult; inputBinding = request.inputBinding; conclude = request.conclude; }
-      catch (error) { drainOwned(error); throw new JudgmentError('rejected', FAILURE_MESSAGES.rejected); }
-      // Observe malformed owned work immediately, even if a later retention
-      // guard refuses before enum validation. Never assimilate borrowed thenables.
-      if (inputBinding !== undefined && inputBinding !== 'state') drainOwned(inputBinding);
-      assertLogCurrent(logAssertion);
       // Admit one immutable payload before settings/key acquisition can await.
       // The captured input is deeply frozen, so the port it is lent to cannot
       // alter the questions answers are validated against.
-      const { signal, input, questions, at, context } = (() => {
-        try {
-          const signal = request.signal;
-          const input = captureJudgmentInput(request, { immutable: true });
-          return { signal, input, questions: input.questions, at: isoTime(now()), context: Object.freeze({ ...request.context }) };
-        } finally {
-          // Borrowed accessors can revoke retention even when they throw. The
-          // detached state has no borrowed getters left when it is hashed.
-          assertLogCurrent(logAssertion);
-        }
-      })();
+      const { signal } = request;
+      const input = captureJudgmentInput(request, { immutable: true });
+      const { questions } = input;
       const call = {
-        at,
-        context,
+        at: isoTime(now()),
+        context: Object.freeze({ ...request.context }),
         // Plain JSON already: the capture above is a JSON round trip.
         questions: toJson(questions),
         // Stated once for the request; its questions do not repeat it.
         ...(input.sharedContext === undefined ? {} : { sharedContext: input.sharedContext }),
         ...(input.withoutSharedContext === undefined ? {} : { withoutSharedContext: input.withoutSharedContext }),
       };
-      let originalResult: JudgmentResult<Q> | undefined;
       let result: JudgmentResult<Q>;
-      let resultToReturn: JudgmentResult<Q>;
-      let notes: DecisionNote[] = [];
       try {
-        if (inputBinding !== undefined && inputBinding !== 'state') throw new JudgmentError('invalid-request', FAILURE_MESSAGES['invalid-request']);
         requestedModel = modelName(request.model ?? inner.model);
         if (requestedModel === undefined) throw new JudgmentError('invalid-request', FAILURE_MESSAGES['invalid-request']);
         checkCancellation(signal);
         const original = await inner.ask(Object.freeze({
-          ...captureRequest(request, {
-            assertLogCurrent: logAssertion,
-            inputBinding,
-            captureResult: resultCapture,
-            conclude,
-            signal,
-          }),
           ...input,
+          ...(signal === undefined ? {} : { signal }),
           context: call.context,
           model: requestedModel,
         }));
-        originalResult = original;
         checkCancellation(signal);
-        // An owned strict scope must see every original field before the
-        // ordinary known-field projection can discard it or record success.
-        const response = (() => {
-          if (!resultCapture) return original;
-          assertLogCurrent(logAssertion);
-          const admitted = (() => {
-            try { return resultCapture(original); }
-            catch (error) { drainOwned(error); throw error; }
-          })();
-          if (nodeTypes.isPromise(admitted)) {
-            drainOwned(admitted);
-            throw invalidResponse();
-          }
-          checkCancellation(signal);
-          assertLogCurrent(logAssertion);
-          return admitted;
-        })();
-        result = projectResult(questions, requestedModel, response);
-        resultToReturn = resultCapture ? response : result;
+        result = projectResult(questions, requestedModel, original);
         // The returned object must freeze cleanly. Learn that now, not after an
         // answered entry is written for a result nobody can receive.
-        try { recordImmutableJudgmentResult({ ...resultToReturn }); }
+        try { freezeData({ ...result }); }
         catch { throw invalidResponse(); }
         checkCancellation(signal);
-        if (conclude) {
-          const concluded = conclude(result);
-          notes = [
-            ...(concluded.readings === undefined ? [] : [{ kind: 'readings' as const, readings: concluded.readings }]),
-            ...(concluded.action === undefined ? [] : [{ kind: 'action' as const, action: concluded.action }]),
-          ];
-        }
       } catch (error) {
         const failure = asFailure(error, cancellationInfo(signal));
         const entry: NewDecisionEntry = {
@@ -470,16 +297,11 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
           lineage: failure.lineage ?? { logicalRequestId: crypto.randomUUID(), attempts: [] },
           error: { kind: failure.kind, message: failure.message, ...(failure.reason === undefined ? {} : { reason: failure.reason }) },
         };
-        // Failure projection can itself call borrowed getters. A refused
-        // retention assertion escapes this catch without a replacement entry.
-        assertLogCurrent(logAssertion);
         recorded(() => log.record(entry));
         throw failure;
       }
-      assertLogCurrent(logAssertion);
-      const entry: NewDecisionEntry = recorded(() => ({
+      const decisionId = recorded(() => log.record({
         ...call,
-        ...(inputBinding === 'state' ? { stateHash: hashState(input.state) } : {}),
         status: 'answered',
         requestedModel: result.requestedModel,
         model: result.model,
@@ -489,18 +311,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
         requestId: result.requestId,
         lineage: result.lineage ?? { logicalRequestId: crypto.randomUUID(), attempts: [] },
       }));
-      assertLogCurrent(logAssertion);
-      // The answer and what code concluded from it go in one write when the log can.
-      const decisionId = recorded(() => {
-        if (notes.length === 0) return log.record(entry);
-        if (log.recordWithNotes) return log.recordWithNotes(entry, notes);
-        const id = log.record(entry);
-        for (const note of notes) log.attach(id, note);
-        return id;
-      });
-      const returned = recordImmutableJudgmentResult(retainNativeModelObservation(originalResult, { ...resultToReturn, decisionId }));
-      if (entry.stateHash !== undefined) applyRecordedInput(setRecordedInput, recordedInputResults, [returned, { state: input.state, questions: input.questions, sharedContext: input.sharedContext, withoutSharedContext: input.withoutSharedContext, context: call.context, stateHash: entry.stateHash, decisionId }]);
-      return returned;
+      return freezeData({ ...result, decisionId });
     },
   };
 }

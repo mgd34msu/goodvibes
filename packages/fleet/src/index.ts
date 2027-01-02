@@ -2170,64 +2170,9 @@ export class FleetCoordinator {
     return this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, outcome);
   }
 
-  /** Queue an operator steering message for a live conversational node. */
-  steerNode(nodeId: string, message: string): FleetProcessNode | undefined {
-    const clean = message.trim();
-    if (!clean) throw new Error('Steer message cannot be empty');
-    const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
-    if (!existing) return undefined;
-    const meta = this.ensureMeta(existing);
-    const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
-    if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
-      throw hasEnded(existing);
-    }
-    const projected = this.project(existing);
-    const remote = isRemoteFleetNode(projected);
-    if (!projected.capabilities.steerable || (!remote && !this.handlers.onSteerNode) || (remote && !this.handlers.onRemoteControl)) {
-      throw takesNoMessages(existing);
-    }
-    const opControlGen = meta.controlGen;
-    meta.steerSeq += 1;
-    const opSteerSeq = meta.steerSeq;
-    let steerResult: Promise<boolean | void> | boolean | void;
-    try {
-      steerResult = remote
-        ? dispatchRemoteControl(this.handlers.onRemoteControl, projected, 'steer', { text: clean })
-        : this.handlers.onSteerNode!(projected, clean);
-    } catch (err) {
-      this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
-      throw err;
-    }
-    if (isPromiseLike<boolean | void>(steerResult)) {
-      // Defer `Steered:` / `controlFailure` until async hook & delivery settle.
-      void Promise.resolve(steerResult).then(
-        (resolved) => {
-          this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, resolved);
-        },
-        (err) => {
-          this.recordSteerFailure(nodeId, meta, opControlGen, opSteerSeq, err);
-        },
-      );
-      const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
-      if (!latestRecord) {
-        this.metaById.delete(nodeId);
-        return undefined;
-      }
-      return this.project(latestRecord);
-    }
-    return this.applySteerSettlement(nodeId, meta, opControlGen, opSteerSeq, clean, steerResult);
-  }
-
-  /** Async counterpart to `stopNode`, awaiting remote cluster control when `hostNodeId` is set. */
+  /** Operator-initiated stop, awaiting remote cluster control when `hostNodeId` is set. Never marks the node done when stopping fails. */
   async stopNodeAsync(nodeId: string): Promise<FleetNodeRecord | undefined> {
     const interrupted = await this.interruptNodeAsync(nodeId);
-    if (!interrupted) return undefined;
-    return this.sink.listFleetNodes().find((n) => n.id === nodeId);
-  }
-
-  /** Operator-initiated stop: delegates to `interruptNode` (never marks done if callback throws). */
-  stopNode(nodeId: string): FleetNodeRecord | undefined {
-    const interrupted = this.interruptNode(nodeId);
     if (!interrupted) return undefined;
     return this.sink.listFleetNodes().find((n) => n.id === nodeId);
   }

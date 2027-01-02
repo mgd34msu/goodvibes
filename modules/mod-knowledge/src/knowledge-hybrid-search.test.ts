@@ -1807,7 +1807,6 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
           recordAction: (decisionId, action) => {
             recordedActions.push({ decisionId, action });
           },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -2557,7 +2556,7 @@ describe('mod-knowledge hybrid search, aliases, saved tasks, browser history, an
 
       const gatedPort: JudgmentPort = {
         model: 'stub-r17-know',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;

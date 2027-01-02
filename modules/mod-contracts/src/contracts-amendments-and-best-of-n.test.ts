@@ -407,7 +407,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           recordAction: (decisionId, action) => {
             recordedActions.push({ decisionId, action });
           },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1134,7 +1133,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           recordAction: (decisionId, action) => {
             recordedActions.push({ decisionId, action });
           },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1378,7 +1376,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           recordAction: (decisionId, action) => {
             recordedActions.push({ decisionId, action });
           },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1814,7 +1811,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
 
       const gatedPort: JudgmentPort = {
         model: 'stub-r17-ctr',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;
@@ -1995,7 +1992,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         recorder: {
           recordReadings: () => {},
           recordAction: (_id, action) => { recordedActions.push(action); },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -2120,7 +2116,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         recorder: {
           recordReadings: () => {},
           recordAction: (_id, action) => { recordedActions.push(action); },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -3638,7 +3633,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         recorder: {
           recordReadings: () => {},
           recordAction: (_id, action) => { recordedActions.push(action); },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;

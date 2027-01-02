@@ -4,7 +4,6 @@ export {
   computeExpectedCalibrationError,
   computeStatisticalDrift,
   countForStatisticalDrift,
-  formatStatisticalDriftReport,
   noStatisticalDriftCounts,
   statisticalDriftOf,
   type BatteryStatisticalDrift,

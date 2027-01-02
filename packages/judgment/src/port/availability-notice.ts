@@ -3,9 +3,8 @@ export const DECISION_MODELS_UNAVAILABLE_NOTICE = 'No decision models are curren
 
 const seconds = (ms: number): number => Math.max(1, Math.ceil(ms / 1000));
 
-/** A call that ran past its total deadline. */
-export const missedDeadlineNotice = (deadlineMs: number | undefined): string =>
-  deadlineMs === undefined ? 'The decision model did not answer within the deadline.' : `The decision model did not answer within ${deadlineMs} ms.`;
+/** A call that ran past its caller's deadline. */
+export const MISSED_DEADLINE_NOTICE = 'The decision model did not answer within the deadline.';
 
 /** Nothing was asked, because the models did not answer before and no test was answered since. */
 export const SILENT_MODELS_NOTICE = 'The decision model does not answer. GoodVibes keeps testing whether it does again.';

@@ -1,4 +1,3 @@
-import { assertSynchronousJudgmentGuard } from './attempt-guard.ts';
 import { APIError, APITimeoutError, type Questions } from './wire-types.ts';
 import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
@@ -12,52 +11,12 @@ import { mapLimit } from '../patterns/common.ts';
 import { placeSharedContext, type SharedContextForm } from './shared-context.ts';
 import { withRequestId } from './request-id.ts';
 import { connectionRefused, delay, interruptible, retryable, retryDelay, retryPolicy } from './retry.ts';
-import { recordNativeModelObservation } from './model-observation.ts';
+import { freezeData } from './frozen-data.ts';
 import { isJudgmentModelName } from './model-profiles.ts';
 import { captureJudgmentInput } from './input-snapshot.ts';
-import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, missedDeadlineNotice, SILENT_MODELS_NOTICE } from './availability-notice.ts';
+import { cooldownNotice, DECISION_MODELS_UNAVAILABLE_NOTICE, MISSED_DEADLINE_NOTICE, SILENT_MODELS_NOTICE } from './availability-notice.ts';
 import { TEST_QUESTION } from './target-check.ts';
 import { type EntryType, type JudgmentAttempt, type JudgmentEndpointHealth, type JudgmentPort, type JudgmentRequest, type JudgmentResult } from './types.ts';
-
-/** Optional ambient provider supplying W3C trace headers (`traceparent`, `tracestate`) for outbound judgment requests. */
-export type JudgmentTraceHeaderProvider = () => Readonly<Record<string, string>> | undefined;
-
-let judgmentTraceHeaderProvider: JudgmentTraceHeaderProvider | null = null;
-
-/**
- * Register an optional ambient provider that supplies W3C trace propagation
- * headers (`traceparent`, `tracestate`) for outbound judgment requests without
- * coupling `@goodvibes/judgment` to host telemetry implementations.
- */
-export function registerJudgmentTraceHeaderProvider(
-  provider: JudgmentTraceHeaderProvider | null,
-): void {
-  judgmentTraceHeaderProvider = provider;
-}
-
-function readAmbientTraceHeaders(): Record<string, string> | undefined {
-  if (!judgmentTraceHeaderProvider) return undefined;
-  let supplied: Readonly<Record<string, string>> | undefined;
-  try {
-    supplied = judgmentTraceHeaderProvider();
-  } catch {
-    return undefined;
-  }
-  if (!supplied) return undefined;
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(supplied)) {
-    const lower = key.toLowerCase();
-    if (
-      (lower === 'traceparent' || lower === 'tracestate')
-      && typeof value === 'string'
-      && value.length > 0
-      && !/[\r\n\0]/.test(value)
-    ) {
-      out[lower] = value;
-    }
-  }
-  return out['traceparent'] ? out : undefined;
-}
 
 /** The reason AbortSignal.timeout (or an enclosing deadline abort) gives; the owner's deadline passed. */
 function isTimeoutReason(reason: unknown): boolean {
@@ -116,7 +75,7 @@ interface PartAnswer {
   readonly requestId: string | undefined;
 }
 
-/** The first thing that went wrong in one pass over a target: a failed attempt, or the host refusing one. */
+/** The first attempt that failed in one pass over a target. */
 interface PassOutcome {
   failure?: {
     readonly cause: unknown;
@@ -124,7 +83,6 @@ interface PassOutcome {
     readonly attemptTimedOut: boolean;
     readonly attempt: JudgmentAttempt;
   };
-  refusal?: { readonly error: unknown };
 }
 
 /** Each configured target gets one finite attempt; a valid answer ends the chain. */
@@ -217,16 +175,14 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         attempts.push(attempt);
         if (attempts.length > 128) attempts.shift();
       };
-      const { signal, beforeAttempt, beforeAsyncAttempt, onRetry, deadlineMs } = request;
+      const { signal } = request;
       const owners = [...new Set([signal, ownerSignal].filter((owner): owner is AbortSignal => owner !== undefined))];
       const requestedModel = request.model ?? defaultModel;
       const controller = new AbortController();
-      const missedDeadline = new JudgmentError('unavailable', missedDeadlineNotice(deadlineMs), { reason: 'deadline-missed' });
+      const missedDeadline = new JudgmentError('unavailable', MISSED_DEADLINE_NOTICE, { reason: 'deadline-missed' });
       // An owner aborted by AbortSignal.timeout is a deadline, not a cancellation.
       const cancelled = () => controller.abort(owners.some(owner => owner.aborted && isTimeoutReason(owner.reason))
         ? missedDeadline : new JudgmentError('aborted', 'the judgment call was cancelled'));
-      let deadlineAt: number | undefined;
-      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       for (const owner of owners) {
         if (owner.aborted) cancelled();
         owner.addEventListener('abort', cancelled, { once: true });
@@ -239,14 +195,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
         if (owners.length === 0) throw new JudgmentError('invalid-request', 'judgment calls require an owning AbortSignal on the request or port', { reason: 'no-owner-signal' });
         if (!isJudgmentModelName(requestedModel)) {
           throw new JudgmentError('invalid-request', 'the name of a judgment model must be one line of text with 1 to 256 characters', { reason: 'invalid-model' });
-        }
-        if ('totalTimeoutMs' in request) throw new JudgmentError('invalid-request', 'judgment total-time limits are set with deadlineMs', { reason: 'invalid-deadline' });
-        if (deadlineMs !== undefined && (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 2_147_483_647)) {
-          throw new JudgmentError('invalid-request', 'a judgment deadline must be whole positive milliseconds', { reason: 'invalid-deadline' });
-        }
-        if (deadlineMs !== undefined) {
-          deadlineAt = performance.now() + deadlineMs;
-          deadlineTimer = setTimeout(() => controller.abort(missedDeadline), deadlineMs);
         }
         checkCancellation();
         let input: Pick<JudgmentRequest<Q>, 'state' | 'questions' | 'sharedContext' | 'withoutSharedContext'>;
@@ -300,30 +248,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
             const part = parts[index]!;
             for (;;) {
               checkCancellation();
-              try {
-                if (beforeAsyncAttempt) {
-                  let checked: unknown;
-                  try {
-                    checked = await interruptible(Promise.resolve().then(() => {
-                      checkCancellation();
-                      return beforeAsyncAttempt();
-                    }), controller.signal);
-                  } catch {
-                    checkCancellation();
-                    throw new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
-                  }
-                  checkCancellation();
-                  if (checked !== undefined) throw new JudgmentError('invalid-request', 'the asynchronous judgment attempt guard must complete without a return value', { reason: 'invalid-attempt-guard' });
-                }
-                assertSynchronousJudgmentGuard(beforeAttempt);
-              } catch (error) {
-                checkCancellation();
-                const refused = error instanceof JudgmentError ? error : new JudgmentError('rejected', 'the judgment attempt is no longer authorized', { reason: 'attempt-refused' });
-                pass.refusal = { error: refused };
-                stop.abort(refused);
-                throw refused;
-              }
-              checkCancellation();
               if (stop.signal.aborted) throw stop.signal.reason;
               attemptCount += 1;
               const attemptNumber = attemptCount;
@@ -362,10 +286,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 if (target.endpoint.authentication !== 'none' && !target.endpoint.apiKey.trim()) {
                   throw new JudgmentError('unavailable', 'this judgment target has no resolved credential', { reason: 'no-credential' });
                 }
-                const traceHeaders = readAmbientTraceHeaders();
-                const attemptHeaders = traceHeaders || headers
-                  ? { ...traceHeaders, ...headers }
-                  : undefined;
                 const { result } = await interruptible(withRequestId(
                   () => askBackend<Questions>(
                     {
@@ -377,7 +297,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                     },
                     body,
                     attemptController.signal,
-                    attemptHeaders,
+                    headers,
                     () => { dispatched = true; },
                   ),
                   (id) => { requestId = safeId(id); },
@@ -426,7 +346,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 }
                 // Exact server tokenization can exceed the character estimate.
                 // Retry the complete input on the same endpoint in long-context
-                // mode, retaining this refusal and rechecking owner authority.
+                // mode, retaining this refusal.
                 if (last.kind !== 'internal' && !longContext.has(index) && judgmentAdapter(target.endpoint) === 'system-one' && needsContextUpgrade(failure)) {
                   remember(attempt);
                   noteFailedAttempt(endpointIndex, last.kind);
@@ -464,20 +384,18 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 done.find((part) => Object.hasOwn(part.answers, name))!.answers[name],
               ]))) as JudgmentResult<Q>['answers'];
               health[endpointIndex] = { ...health[endpointIndex]!, attempts: health[endpointIndex]!.attempts + 1, consecutiveFailures: 0, lastOutcome: 'answered' };
-              const answered = recordNativeModelObservation({
+              const answered = freezeData({
                 answers, requestedModel, model: first.model,
                 usage: {
                   inputTokens: done.reduce((sum, part) => sum + part.inputTokens, 0),
                   outputTokens: done.reduce((sum, part) => sum + part.outputTokens, 0),
                 },
                 latencyMs: performance.now() - started, requestId: first.requestId, lineage: lineage(),
-              }, { requestedModel, model: first.model, targetModel, endpointIndex });
+              });
               // Checked once, here; the decision log and the readers trust this mark.
               markCheckedAnswers(questions, answered.answers);
               return answered;
             } catch (error) {
-              // A refusal by the host ends the call: it is not the target's failure.
-              if (pass.refusal) throw pass.refusal.error;
               // Nothing was attempted (a cancellation or a missed deadline before dispatch).
               if (!pass.failure) throw error;
               const { cause, error: last, attemptTimedOut, attempt } = pass.failure;
@@ -490,10 +408,9 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               else transientTargets.delete(endpointIndex);
               remember(attempt);
               noteFailedAttempt(endpointIndex, last.kind);
-              // Host admission failures leave above. A valid semantic refusal or
-              // abstention is final; HTTP/config/response failures (including
-              // HTTP 3xx redirects on this target) belong to this target and may
-              // advance to another configured model.
+              // A valid semantic refusal or abstention is final; HTTP/config/response
+              // failures (including HTTP 3xx redirects on this target) belong to
+              // this target and may advance to another configured model.
               const isTargetHttpRedirect =
                 cause instanceof JudgmentError
                 && last.kind === 'rejected'
@@ -505,11 +422,11 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               ) throw last;
               // One further attempt on the same target for a transient failure,
               // when no other target is ready to take the call and the wait fits
-              // inside both the backoff ceiling and the remaining deadline.
+              // inside the backoff ceiling.
               const laterTargetReady = eligible.slice(eligibleIndex + 1).some(next => !isSkipped(next.endpointIndex));
               if (!retried && !laterTargetReady && !watch.isSilent && !controller.signal.aborted && retryable(cause) && !connectionRefused(cause)) {
                 const wait = retryDelay(cause, 0, policy);
-                if (wait <= policy.backoffMaxMs && (deadlineAt === undefined || wait < deadlineAt - performance.now())) retryWaitMs = wait;
+                if (wait <= policy.backoffMaxMs) retryWaitMs = wait;
               }
               if (
                 retryWaitMs === undefined
@@ -524,38 +441,10 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
             checkCancellation();
             if (retryWaitMs !== undefined) {
               retried = true;
-              if (onRetry) {
-                try {
-                  const progress = Object.freeze({ logicalRequestId,
-                    attempt: Object.freeze({ ...attempts[attempts.length - 1]! }),
-                    elapsedMs: performance.now() - started, nextDelayMs: retryWaitMs });
-                  await interruptible(Promise.resolve().then(() => { checkCancellation(); return onRetry(progress); }), controller.signal);
-                } catch { checkCancellation(); }
-              }
               await delay(retryWaitMs, controller.signal);
               continue;
             }
-            if (eligibleIndex + 1 < eligible.length && onRetry) {
-              // A Retry-After applies to the failed target, never to an independent backup.
-              try {
-                const progress = Object.freeze({ logicalRequestId,
-                  attempt: Object.freeze({ ...attempts[attempts.length - 1]! }),
-                  elapsedMs: performance.now() - started, nextDelayMs: 0 });
-                // The observer remains owned until it settles or the call is
-                // cancelled. In particular, a next endpoint cannot race an
-                // asynchronous observer changing the original host authority.
-                await interruptible(Promise.resolve().then(() => {
-                  checkCancellation();
-                  return onRetry(progress);
-                }), controller.signal);
-              } catch {
-                // Progress failures stay isolated from provider outcomes;
-                // cancellation still halts, and the next attempt rechecks its
-                // actual asynchronous and synchronous host admission guards.
-                checkCancellation();
-              }
-              checkCancellation();
-            }
+            // A Retry-After applies to the failed target, never to an independent backup.
             break;
           }
         }
@@ -622,7 +511,6 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
           lineage: lineage(),
         });
       } finally {
-        clearTimeout(deadlineTimer);
         for (const owner of owners) owner.removeEventListener('abort', cancelled);
       }
   };

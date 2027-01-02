@@ -1016,7 +1016,6 @@ export class CiWatchService {
     return target;
   }
 
-  /** Watches a branch. One that is watched for the same project already stays the only one. */
   /** The branch that is meant when none is named. */
   async mainBranchOf(named: RepositoryPlace, forge: CiForgeKind = 'github'): Promise<string> {
     const at: PushedRepository = { forge, owner: validateRepoSlug(named.owner, 'owner', forge === 'gitlab'), repo: validateRepoSlug(named.repo, 'repo') };
@@ -1025,6 +1024,7 @@ export class CiWatchService {
     throw new CiWatchValidationError(`No main branch is known for ${at.owner}/${at.repo}. Name the branch to watch.`);
   }
 
+  /** Watches a branch. One that is watched for the same project already stays the only one. */
   add(owner: string, repo: string, ref: string, opts?: AddCiWatchOptions): CiWatchTarget {
     if (this.disposed) {
       throw new Error(SWITCHED_OFF);

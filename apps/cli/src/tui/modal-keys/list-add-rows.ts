@@ -93,13 +93,12 @@ const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {
     row: 'Open a page…',
     title: 'Open a page',
     about: 'It opens in the browser of the agent, which can then read it and click in it.',
-    parts: [{ id: 'url', label: 'Address', help: 'Such as https://example.com' }],
+    parts: [{ id: 'url', label: 'Address', help: 'Such as example.com' }],
     make: 'Open it',
     making: 'Opening…',
     async run(tui, { url = '' }) {
-      const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `https://${url}`;
       const page = await callAutoEnableRpc<{ pageId: string; title: string; url: string }>(
-        tui, 'mod-browser', 'browser.open', { url: address, sessionId: tui.activeSessionId },
+        tui, 'mod-browser', 'browser.open', { url, sessionId: tui.activeSessionId },
       );
       return { id: page.pageId, said: `Opened "${page.title || page.url}"` };
     },

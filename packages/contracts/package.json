@@ -180,6 +180,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./provider-cache": {
+      "types": "./src/provider-cache.ts",
+      "default": "./src/provider-cache.ts"
+    },
     "./provider-settings": {
       "types": "./src/provider-settings.ts",
       "default": "./src/provider-settings.ts"

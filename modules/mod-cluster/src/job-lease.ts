@@ -35,7 +35,6 @@ export const MESH_EXECUTION_FRAME_KINDS = [
   'job.received',
   'job.control',
   'session.delta',
-  'memory.delta',
   'group.copy',
   'group.call',
   'mesh.frame.part',
@@ -176,15 +175,6 @@ export interface SessionDeltaFrame {
   readonly sentAt: number;
 }
 
-export interface MemoryDeltaFrame {
-  readonly kind: 'memory.delta';
-  readonly originNodeId: string;
-  readonly lamportRev: number;
-  readonly entries: readonly Readonly<Record<string, unknown>>[];
-  readonly tombstones: readonly Readonly<Record<string, unknown>>[];
-  readonly sentAt: number;
-}
-
 export type MeshExecutionFrame =
   | JobClaimFrame
   | JobHeartbeatFrame
@@ -193,7 +183,6 @@ export type MeshExecutionFrame =
   | JobReceivedFrame
   | JobControlFrame
   | SessionDeltaFrame
-  | MemoryDeltaFrame
   | GroupCopyFrame
   | GroupCallFrame
   | FramePartFrame
@@ -401,14 +390,13 @@ export function sendMeshExecutionFrame(
   frame: MeshExecutionFrame,
   targetPeer: string | '*' = '*',
   options?: {
-    readonly forceChunk?: boolean | undefined;
     readonly chunkBytes?: number | undefined;
     readonly onPiece?: (() => void) | undefined;
   },
 ): { readonly chunked: boolean; readonly envelopesSent: number } {
   const rawBytes = Buffer.byteLength(JSON.stringify(frame), 'utf8');
   const pieces = piecesTo(group, targetPeer);
-  if (!options?.forceChunk && rawBytes <= MESH_EXECUTION_DIRECT_MAX_BYTES) {
+  if (rawBytes <= MESH_EXECUTION_DIRECT_MAX_BYTES) {
     if (!pieces.isWaiting || GETS_PAST.has(frame.kind)) group.sendEnvelope(frame.kind, frame, targetPeer);
     else pieces.send([{ kind: frame.kind, payload: frame, onSent: undefined }]);
     return { chunked: false, envelopesSent: 1 };
@@ -1517,18 +1505,10 @@ export class ClusterJobLeaseManager {
     }
   }
 
-  /** Sends something that has time, one after the other of its kind. Replies, Stop and signs of life get past it. */
-  sendBeside(group: FrameSender, frame: MeshExecutionFrame, nodeId: string): void {
-    try {
-      this.longFrames.send(group, frame, nodeId, { jobId: frame.kind, hasTime: true });
-    } catch (err) {
-      throw new Error(this.refusal(nodeId, err));
-    }
-  }
-
   /**
-   * The same for something that is only good for as long as the link is there: whoever sends it goes on by itself with the
-   * next one. What goes in one lane waits for what is long before it, and gets past what is long in another.
+   * Sends something that has time and is only good for as long as the link is there: whoever sends it goes on by itself with
+   * the next one. What goes in one lane waits for what is long before it, and gets past what is long in another. Replies,
+   * Stop and signs of life get past all of it.
    */
   sendWhileLinked(group: FrameSender, frame: GroupCopyFrame | GroupCallFrame, nodeId: string, lane = ''): void {
     if (group.waitingBytes && group.waitingBytes(nodeId) === undefined) throw new Error('The link to that machine was lost.');
@@ -1644,7 +1624,7 @@ export class ClusterJobLeaseManager {
       }
     }
     this.longFrames.receive(group, senderId, part, (frame) => {
-      if (frame.kind === 'job.claim' || frame.kind === 'session.delta' || frame.kind === 'memory.delta') this.onLongFrame?.(senderId, frame);
+      if (frame.kind === 'job.claim' || frame.kind === 'session.delta') this.onLongFrame?.(senderId, frame);
       else this.dispatchInboundFrame(group, senderId, frame);
     });
   }
@@ -1953,7 +1933,6 @@ export class ClusterJobLeaseManager {
         break;
       case 'job.claim':
       case 'session.delta':
-      case 'memory.delta':
         break;
     }
   }

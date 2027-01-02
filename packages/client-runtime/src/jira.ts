@@ -1,6 +1,7 @@
 /** Issues on Jira, as the apps look for them, show them, change their status and make new ones. */
 import type { ListPage } from '@goodvibes/contracts/paged-list';
 import type { ProgramRpcCall } from './program-models.ts';
+import { isRefused } from './rpc-error.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
 
 export interface JiraIssue {
@@ -32,7 +33,7 @@ export interface JiraIssueField {
   readonly name: string;
   /** `words` are several with spaces between them, `names` several with commas. */
   readonly kind: 'text' | 'long' | 'number' | 'date' | 'time' | 'choice' | 'choices' | 'words' | 'names' | 'person' | 'people';
-  /** Jira makes no issue without it. */
+  /** Jira makes no issue without it, or changes no status. */
   readonly isRequired: boolean;
   /** What can be chosen, for a `choice` or `choices`. */
   readonly options?: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined;
@@ -49,7 +50,7 @@ export interface IssueStatusChoice {
   readonly label: string;
   /** The status it has then. */
   readonly status: string;
-  /** What has to be filled in for it. */
+  /** What has to be filled in for it. After Jira refused the change, also what else can be. */
   readonly fields: readonly JiraIssueField[];
 }
 
@@ -212,13 +213,23 @@ function sentFields(fields: readonly JiraIssueField[], values: JiraFieldValues):
 }
 
 /** Where Jira lets an issue go from its status. Several ways can lead to the same one. */
-export async function readJiraStatuses(call: ProgramRpcCall, { key: issueKey }: JiraIssue): Promise<readonly IssueStatusChoice[]> {
-  const { steps } = await call('jira.issues.get', { issueKey }) as {
+export async function readJiraStatuses(call: ProgramRpcCall, { key: issueKey }: JiraIssue, withAllFields = false): Promise<readonly IssueStatusChoice[]> {
+  const { steps } = await call('jira.issues.get', { issueKey, ...(withAllFields ? { withAllFields } : {}) }) as {
     readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string; readonly status: string; readonly fields: readonly JiraIssueField[] }>;
   };
   return steps.map(({ id, name, status, fields }) => (
     { id, label: name.toLowerCase() === status.toLowerCase() ? status : `${status} (${name})`, status, fields }
   ));
+}
+
+/**
+ * The choice with all that can be filled in for it, once Jira refused the change. What a workflow needs by a rule of its
+ * own, Jira says only then. Nothing when that can't be the reason, or when all of it was there already.
+ */
+export async function jiraStatusWithAllFields(call: ProgramRpcCall, issue: JiraIssue, { id, fields }: IssueStatusChoice, refusal: unknown): Promise<IssueStatusChoice | undefined> {
+  if (!isRefused(refusal, 'SERVICE_REFUSED')) return undefined;
+  const choices = await readJiraStatuses(call, issue, true).catch((): readonly IssueStatusChoice[] => []);
+  return choices.find((choice) => choice.id === id && choice.fields.length > fields.length);
 }
 
 export const changeJiraStatus = (

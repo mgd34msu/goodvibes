@@ -4,7 +4,7 @@
  */
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
 import { projectFolderFor } from './folder-project-lookup.ts';
 
@@ -21,9 +21,17 @@ function foldersTo(folder: string): readonly string[] {
   return folders;
 }
 
-/** A folder that nothing was decided about can be the worktree of a chat, and that is trusted like its project. */
-function isTrusted(sink: EventSink, folder: string): boolean {
-  return sink.isWorkspaceTrusted(sink.getWorkspaceTrust(folder) === 'unknown' ? projectFolderFor(sink, folder) : folder);
+/**
+ * Those of them that are trusted. One that nothing was decided about can be in the worktree of a chat: the folder the chat
+ * works in is trusted like its project, and each one above it like the same folder of the repository the project is in.
+ */
+function trustedTo(sink: EventSink, folder: string): readonly string[] {
+  const folders = foldersTo(folder);
+  const countsAs = (one: string): string => {
+    const project = projectFolderFor(sink, folders.at(-1)!);
+    return one === folders.at(-1) ? project : join(foldersTo(project)[0]!, relative(folders[0]!, one));
+  };
+  return folders.filter((one) => sink.isWorkspaceTrusted(sink.getWorkspaceTrust(one) === 'unknown' ? countsAs(one) : one));
 }
 
 /** What the file says, and nothing when it isn't there or only points to the other one. */
@@ -38,8 +46,7 @@ async function textOf(path: string): Promise<string> {
  * @param window how much the model reads at once, in tokens. Files that would fill a good part of that are only named.
  */
 export async function projectInstructions(sink: EventSink, folders: readonly string[], window?: number): Promise<string> {
-  const paths = [...new Set(folders.flatMap(foldersTo))]
-    .filter((folder) => isTrusted(sink, folder))
+  const paths = [...new Set(folders.flatMap((folder) => trustedTo(sink, folder)))]
     .flatMap((folder) => FILE_NAMES.map((name) => join(folder, name)));
   const texts = await Promise.all(paths.map(textOf));
   const files = paths.flatMap((path, at) => (texts[at] && texts.indexOf(texts[at]) === at ? [{ path, text: texts[at] }] : []));

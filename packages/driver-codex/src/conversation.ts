@@ -84,6 +84,7 @@ const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 /** How long a message waits for the list of models. Without it what the user chose goes to Codex unchecked. */
 const MODEL_LIST_WAIT_MS = 5_000;
+const NO_DEFAULT_NOTE = 'Codex does not say which model is its default, so it goes on with the one it used last in this chat.';
 const IS_WRITTEN_IN = /active writer|thread writer/i;
 const STEER_SPEED_TIMEOUT_MS = 5_000;
 
@@ -115,6 +116,9 @@ export class CodexConversation implements DriverSession {
   /** The model the thread runs on, as Codex reported it. */
   private threadModel: string | undefined;
   private model: string | undefined;
+  /** GoodVibes has set a model in the thread. Codex goes on with it until it gets another one, also in a thread that is opened again. */
+  private hadModel = false;
+  private isDefaultMissed = false;
   private chosen: DriverChoice;
   /** What Codex has for each model; undefined when it did not say. Read while the thread opens. */
   private offer: CodexOffer | undefined;
@@ -229,6 +233,7 @@ export class CodexConversation implements DriverSession {
     const thread = record(opened?.['thread']);
     this.threadId = String(thread?.['id'] ?? opened?.['threadId'] ?? (isReopened ? resumeSessionId : sessionOpts.sessionId));
     this.threadModel = modelIn(opened) ?? (sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined);
+    this.hadModel = this.model !== undefined || (isReopened && sessionOpts.resumeHasModel === true);
     // A reopened thread has the history already.
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
     this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
@@ -358,6 +363,7 @@ export class CodexConversation implements DriverSession {
     return {
       sessionId: this.threadId,
       turns: this.turnPoints,
+      hasModel: this.hadModel,
       known: this.knownTurns.position,
       openCalls: [...this.lostCalls, ...this.work.openCalls()],
     };
@@ -502,8 +508,13 @@ export class CodexConversation implements DriverSession {
         await request('thread/compact/start', { threadId: this.threadId });
         return;
       }
-      await doneOrAborted(Promise.race([this.offerRead, pause(MODEL_LIST_WAIT_MS)]), turn.over.signal);
+      const isBackToDefault = !this.model && this.hadModel;
+      await doneOrAborted(isBackToDefault ? this.offerRead : Promise.race([this.offerRead, pause(MODEL_LIST_WAIT_MS)]), turn.over.signal);
       if (this.endedByStop(turn)) return;
+      const isDefaultUnknown = isBackToDefault && !this.offer?.defaultModel;
+      if (isDefaultUnknown && !this.isDefaultMissed) turn.tell(() => { callbacks.onNote?.(NO_DEFAULT_NOTE); });
+      this.isDefaultMissed = isDefaultUnknown;
+      if (this.model) this.hadModel = true;
       const { params, extras, refused } = this.turnParams(prompt, callbacks.attachments, this.offer);
       let left = refused;
       try {
@@ -535,7 +546,8 @@ export class CodexConversation implements DriverSession {
     readonly refused: readonly OptionValue[];
   } {
     const { level, permissions } = this.input;
-    const chosenModel = this.model ? normalizeCodexModelId(this.model) : undefined;
+    const wantedModel = this.model ?? (this.hadModel ? offer?.defaultModel : undefined);
+    const chosenModel = wantedModel ? normalizeCodexModelId(wantedModel) : undefined;
     const model = chosenModel ?? this.threadModel;
     const options = offer?.models.find(({ id }) => normalizeCodexModelId(id) === model)?.options;
     const chosen = usableChoice(this.chosen, options);

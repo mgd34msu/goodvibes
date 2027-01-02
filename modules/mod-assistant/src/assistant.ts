@@ -37,7 +37,7 @@ import {
 } from './check-prompts.ts';
 import { notAmong, OutsideNotes, type OutsideSource, type OutsideText } from './external-text.ts';
 import type { AssistantStore, Kept } from './store.ts';
-import { briefingPrompt, chatInstructions, happenedText, lookInstructions, lookPrompt, shortened, toldAgainText } from './prompts.ts';
+import { briefingPrompt, chatInstructions, happenedText, hasMoment, lookInstructions, lookPrompt, shortened, toldAgainText } from './prompts.ts';
 import { isLookedAt, outsideOf, sortThing, type NewThing, type Thing } from './inbox-items.ts';
 import { ToldOnce, type Occasion, type Told as ToldOf } from './notification-dedup.ts';
 
@@ -47,6 +47,7 @@ const TOGETHER_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * TOGETHER_MS;
 /** The chats of its looks are kept this long. */
 const LOOKS_KEPT_MS = 7 * DAY_MS;
+const FORGETS_EVERY_MS = 60 * MINUTE_MS;
 /** So much of what it last wrote goes along with a look. */
 const LAST_WRITTEN = 5;
 /** So many new things a look can still tell apart. The others have one right after it. */
@@ -129,6 +130,8 @@ export interface AssistantHost {
   stateOf(lookId: string): LookState;
   /** Stops a look that another machine makes now. */
   stop(lookId: string): void;
+  /** The looks whose chats stand on this machine, and in which nothing has happened since then. */
+  leftSince(chat: AssistantChat, at: number): readonly string[];
   /** Takes a look away, unless the user has written in it or an agent of it is still there. */
   forget(lookId: string): void;
   /** Shows the user in the chat why the briefing did not come. */
@@ -189,6 +192,8 @@ interface Without {
 }
 
 interface Briefing {
+  /** None came, as its time had passed when it was chosen. */
+  readonly isLeftOut?: boolean | undefined;
   /** When it is tried again, after it failed. */
   readonly againAt?: number | undefined;
   readonly without?: Without | undefined;
@@ -285,6 +290,7 @@ export class Assistant {
   private minute: ReturnType<typeof setTimeout> | undefined;
   private hasBegun = false;
   private isWorking = false;
+  private forgotAt = 0;
   private isAsked = false;
   /** What the decision model is asked about just now. */
   private readonly asking = new Map<string, Promise<void>>();
@@ -428,10 +434,13 @@ export class Assistant {
     const wanted = this.forAll(chosen);
     const before = this.settings;
     const settings = this.changed(wanted);
+    /** That of today is being written, or as soon as there is nothing in its way. */
+    const isBriefingDue = (this.nextBriefing(before)?.at ?? NEVER) <= this.now();
     this.store.together(() => {
       this.store.put(SETTINGS, ONE, settings);
       if (settings.look.kind === 'figure') this.store.drop(PICTURE, ONE);
       if (before.briefingTime === null) this.beginBriefings(settings);
+      else if (settings.briefingTime !== before.briefingTime && !isBriefingDue) this.beginWithNewTime(settings);
     });
     const { chat } = this;
     if (chat && settings.name !== before.name) this.host.rename(chat, settings.name);
@@ -852,6 +861,7 @@ export class Assistant {
     if (!machines.isUpToDate()) return;
     this.leaveOneOfEach();
     const isLooking = this.settleLooks(chat);
+    this.forgetChats(chat);
     if (!machines.isHere()) return;
     this.told.goByClock((id, was, now) => {
       const item = this.store.get<AssistantItem>(ITEM, id);
@@ -1241,8 +1251,11 @@ export class Assistant {
     if (thing) this.store.put(THING, key, { ...thing, state } satisfies Thing);
   }
 
+  /** Without a briefing, what was kept for one is looked at with what the decision model hasn't sorted. */
   private things(): Kept<Thing>[] {
-    return this.store.list<Thing>(THING);
+    const all = this.store.list<Thing>(THING);
+    if (!all.some(({ value }) => value.state === 'briefing') || this.settings.briefingTime !== null) return all;
+    return all.map(({ id, value }) => ({ id, value: value.state === 'briefing' ? { ...value, state: 'unsorted' } : value }));
   }
 
   private looks(): Kept<Look>[] {
@@ -1352,14 +1365,25 @@ export class Assistant {
     this.host.changed();
   }
 
-  /** What a look has written to the user stands in the chat, and its own chat isn't needed for long. */
+  /**
+   * What a look has written to the user stands in the chat, and its own chat isn't needed for long. Each machine takes away
+   * those it has made, also while the assistant works on another one and when that one has dropped them already.
+   */
+  private forgetChats(chat: AssistantChat): void {
+    const now = this.now();
+    // Also when the clock was put back.
+    if (Math.abs(now - this.forgotAt) < FORGETS_EVERY_MS) return;
+    this.forgotAt = now;
+    const before = now - LOOKS_KEPT_MS;
+    for (const id of this.host.leftSince(chat, before)) {
+      const look = this.store.get<Look>(LOOK, id);
+      if (!look || (look.endedAt !== undefined && look.endedAt < before)) this.host.forget(id);
+    }
+  }
+
   private forgetLooks(): void {
     const before = this.now() - LOOKS_KEPT_MS;
-    for (const { id, value } of this.looks()) {
-      if (value.endedAt === undefined || value.endedAt >= before) continue;
-      if (value.on === this.store.origin) this.host.forget(id);
-      this.store.drop(LOOK, id);
-    }
+    for (const { id, value } of this.looks()) if (value.endedAt !== undefined && value.endedAt < before) this.store.drop(LOOK, id);
     // What it was about may be gone without a look.
     for (const { id, value } of this.store.list<Again>(AGAIN)) if (value.at < before) this.store.drop(AGAIN, id);
   }
@@ -1375,25 +1399,38 @@ export class Assistant {
   /** The next briefing, in the past when it is due, and the day it is for. */
   private nextBriefing({ briefingTime } = this.settings): { readonly at: number; readonly day: string; readonly without?: Without | undefined } | undefined {
     if (briefingTime === null) return undefined;
+    const today = this.briefingOn(0, briefingTime);
+    const given = this.store.get<Briefing>(BRIEFING, today.day);
+    if (!given) return today;
+    const tomorrow = this.briefingOn(1, briefingTime);
+    return given.againAt !== undefined && given.againAt < tomorrow.at ? { at: given.againAt, day: today.day, without: given.without } : tomorrow;
+  }
+
+  /** That of today, or so many days later, by the time chosen for it. */
+  private briefingOn(daysLater: number, briefingTime: string): { readonly at: number; readonly day: string } {
     const zone = this.host.timeZone();
     const [hour = 0, minute = 0] = briefingTime.split(':').map(Number);
     const { year, month, day } = calendarDayIn(zone, new Date(this.now()));
-    const today = dayText(year, month, day);
-    const given = this.store.get<Briefing>(BRIEFING, today);
-    if (!given) return { at: momentIn(zone, Date.UTC(year, month - 1, day, hour, minute)), day: today };
-    const tomorrow = momentIn(zone, Date.UTC(year, month - 1, day + 1, hour, minute));
-    return given.againAt !== undefined && given.againAt < tomorrow
-      ? { at: given.againAt, day: today, without: given.without }
-      : { at: tomorrow, day: dayText(year, month, day + 1) };
+    return { at: momentIn(zone, Date.UTC(year, month - 1, day + daysLater, hour, minute)), day: dayText(year, month, day + daysLater) };
   }
 
-  /** Lets the briefing of today go when its time has passed. The first one tells what has been since the day before now, whenever it comes. */
+  /** The first one tells what has been since the day before now, whenever it comes. */
   private beginBriefings(settings: AssistantSettings): void {
-    const next = this.nextBriefing(settings);
-    if (!next) return;
+    if (settings.briefingTime === null) return;
+    this.beginWithNewTime(settings);
+    this.store.put(LAST, 'briefed', { at: Math.max(this.lastAt(LAST, 'briefed'), this.now() - DAY_MS) } satisfies Moment);
+  }
+
+  /** The briefing of today is left out when its new time has passed already, until one is chosen that is still to come. */
+  private beginWithNewTime({ briefingTime }: AssistantSettings): void {
+    if (briefingTime === null) return;
     const now = this.now();
-    if (next.at <= now) this.store.put(BRIEFING, next.day, {} satisfies Briefing);
-    this.store.put(LAST, 'briefed', { at: Math.max(this.lastAt(LAST, 'briefed'), now - DAY_MS) } satisfies Moment);
+    const { at, day } = this.briefingOn(0, briefingTime);
+    const given = this.store.get<Briefing>(BRIEFING, day);
+    // It has come, or is tried again later.
+    if (given && !given.isLeftOut && (given.againAt ?? NEVER) > now) return;
+    if (at > now) this.store.drop(BRIEFING, day);
+    else this.store.put(BRIEFING, day, { isLeftOut: true } satisfies Briefing);
   }
 
   private nextLookAt(open: readonly AssistantItem[]): number | undefined {
@@ -1419,8 +1456,6 @@ const asThing = (id: string): Piece => ({ kind: 'thing', id });
 const asItem = (id: string): Piece => ({ kind: 'item', id });
 const piecesOf = ({ things, items }: Look): Piece[] => [...things.map(asThing), ...items.map(asItem)];
 const aboutThing = ({ source, id, title }: Thing): AssistantAbout => ({ source, ...(id ? { id } : {}), title });
-/** Not only a day. */
-const hasMoment = (due: string): boolean => due.length > 10;
 const keyOf = (source: string, key: string): string => `${source}:${key}`;
 const shortHash = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
 

@@ -23,7 +23,7 @@ import { filesIn, filesLike, fitsPattern, patternOfFiles, walkFiles, type FilesT
 import { Ignored, ignoresPlacesEverywhere, repositoryAbove } from './ignored-files.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from './index.ts';
 import { paceProgress } from './mcp/progress.ts';
-import { resolveWorkspaceRoots, type ResolvedWorkspaceRoots } from './multi-workspace.ts';
+import { folderNotThere, resolveWorkspaceRoots, type ResolvedWorkspaceRoots } from './multi-workspace.ts';
 import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath, SENSITIVE_RIPGREP_EXCLUDE_GLOBS } from './sensitive-files.ts';
 import { searchFile, searchPace, wantedPattern, wantedText, type SearchPace, type Wanted } from './search-in-file.ts';
 import { Found, MOST_FOUND_BYTES, OLD_BYTES, RipgrepReader, type SearchedFile, type SearchResult } from './text-search.ts';
@@ -198,18 +198,23 @@ export function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined
       isClosed: inWorkspace.some((place) => isPathAtOrInside(asked, place)),
     };
   };
+  const isThere = (root: string): boolean => {
+    try {
+      return lstatSync(root, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      return true; // It is in a folder that may not be opened, which is noted when it is opened itself.
+    }
+  };
   if (dir === undefined) {
-    return roots.allRoots.flatMap((one) => {
-      const root = assertWithinWorkspace(one, '.');
-      if (root === first || lstatSync(root, { throwIfNoEntry: false })) return [inRoot(root, root)];
-      missing.push(root);
-      return [];
-    });
+    const all = roots.allRoots.map((one) => assertWithinWorkspace(one, '.'));
+    missing.push(...all.filter((root) => !isThere(root)));
+    if (missing.length === all.length) throw new Error(folderNotThere(roots.primaryRoot));
+    return all.filter((root) => !missing.includes(root)).map((root) => inRoot(root, root));
   }
   try {
     const { root, resolvedPath } = assertWithinAnyWorkspace(roots.allRoots, dir);
     const at = lstatSync(resolvedPath, { throwIfNoEntry: false });
-    if (!at) throw new Error(`There is no folder "${dir}" in the workspace.`);
+    if (!at) throw new Error(isThere(root) ? `There is no folder "${dir}" in the workspace.` : folderNotThere(root));
     return [inRoot(root, resolvedPath, at.isDirectory() ? undefined : basename(resolvedPath))];
   } catch (err) {
     // It is in a folder that may not be opened.

@@ -120,7 +120,7 @@ import { NO_MODEL_YET } from '@goodvibes/contracts';
 import { bringNear, farReply, FarReply, hasProblem, placeReplies, SCREENS_AROUND, type FarLook } from './offscreen-replies.ts';
 import type { FoundInMessages } from './session-list.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
-import { ALT_KEY, KeybindingsManager } from './keybindings.ts';
+import { KeybindingsManager } from './keybindings.ts';
 import { forgetKept, keptOfChats, openKeptChats, type KeptChats } from './chat-drafts.ts';
 import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { EditedMcpServer, McpForm } from './mcp-form.ts';
@@ -2341,7 +2341,7 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const hiding: HidingGroup[] = [];
   const failedReply = replyToMendNow(s);
   const offeredLook: OfferedLook = { theme: ctx.theme, isPlain: s.deps.noColor, cols: ctx.cols };
-  const focusKey = keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`);
+  const focusKey = keyOfAction(s.keybindings, 'work-tree.focus');
   const toBrowser = browserStepRows(s, offeredLook);
   const inBrowser = toBrowser.length > 0 ? lastInBrowser(s.transcriptBlocks) : undefined;
   const guide = guideOfChat(s, {
@@ -2657,7 +2657,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, word, error } }
       isOfProgram: programOf(getActiveSession(s)) !== undefined,
       canRetry: newestAsked(activeMessages(s)) !== undefined,
       isLimited: s.client.getState().rights !== undefined,
-      key: keyOfAction(s.keybindings, 'work-tree.focus', `${ALT_KEY}+Up`),
+      key: keyOfAction(s.keybindings, 'work-tree.focus'),
     }, theme, s.deps.noColor, s.getSize().cols);
   };
   const cost = usage && costText(usage);

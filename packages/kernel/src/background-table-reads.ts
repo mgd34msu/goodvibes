@@ -1,7 +1,8 @@
 /** Reading from a table that grows for as long as GoodVibes is used, without everything else waiting for it. */
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import { foldSearchText } from '@goodvibes/contracts';
 import { Pace } from '@goodvibes/sandbox';
-import { holderOf, matchOfWord, queriesForWord, wordsOf, type IndexedTexts } from './word-index.ts';
+import { matchOfWord, queriesForWord, wordCounter, wordsOf, type IndexedTexts } from './word-index.ts';
 
 /** What is read of a table. */
 export interface TableQuery {
@@ -12,8 +13,14 @@ export interface TableQuery {
    * are written there can mean to wait for the disk, so it is done where the rows are read.
    */
   readonly match?: { readonly index: string; readonly words: readonly string[]; readonly mayGoOn?: boolean } | undefined;
-  /** Only the rows whose `text` holds this word, which is folded. They come without the text. */
-  readonly holding?: string | undefined;
+  /** Only the rows whose `text` holds one of these words, which are folded. They come without the text, and say as `held` how many of them it holds. */
+  readonly holding?: readonly string[] | undefined;
+}
+
+/** A row by its rowid, and how many of the words its text holds. */
+export interface RowWithParts {
+  readonly r: number;
+  readonly held: number;
 }
 
 /** Reads rows of texts and numbers in a thread. */
@@ -50,16 +57,42 @@ export class TableReads {
       if (pace.isDue()) await pace.rest();
     }
     if (!holdingIt) return found;
-    const all = [...found];
-    const atOnce = this.apart() ? TEXTS_APART : TEXTS_HERE;
     const holding = new Set<number>();
-    for (let from = 0; from < all.length; from += atOnce) {
-      signal?.throwIfAborted();
-      const some = await this.read<{ readonly r: number }>(holdingIt(all.slice(from, from + atOnce)), signal);
-      for (const { r } of some) holding.add(r);
+    for await (const { r } of this.someAtOnce<{ readonly r: number }>([...found], holdingIt, pace, signal)) holding.add(r);
+    return holding;
+  }
+
+  /**
+   * The rows whose texts hold one of the words or more, also inside of a longer word, which the index can't tell. All the
+   * rows that `rows` gives as `r` are looked through, and come in its order.
+   */
+  async rowsWithParts({ table, text }: Pick<IndexedTexts, 'table' | 'text'>, rows: Pick<TableQuery, 'sql' | 'params'>, words: readonly string[], signal?: AbortSignal): Promise<RowWithParts[]> {
+    const holding = [...new Set(words.map(foldSearchText).filter(Boolean))];
+    if (holding.length === 0) return [];
+    const pace = new Pace();
+    const all: number[] = [];
+    for (const { r } of await this.read<{ readonly r: number }>(rows, signal)) {
+      all.push(r);
       if (pace.isDue()) await pace.rest();
     }
-    return holding;
+    const held = new Map<number, number>();
+    const textsOf = (rowids: readonly number[]): TableQuery => ({
+      sql: `SELECT rowid AS r, ${text} AS text FROM ${table} WHERE rowid IN (SELECT value FROM json_each(?))`,
+      params: [JSON.stringify(rowids)],
+      holding,
+    });
+    for await (const row of this.someAtOnce<RowWithParts>(all, textsOf, pace, signal)) held.set(row.r, row.held);
+    return all.flatMap((r) => (held.has(r) ? [{ r, held: held.get(r)! }] : []));
+  }
+
+  /** Asks about many rows, so many at once that nothing else waits long for it. */
+  private async *someAtOnce<Row>(rowids: readonly number[], about: (rowids: readonly number[]) => TableQuery, pace: Pace, signal: AbortSignal | undefined): AsyncGenerator<Row, void> {
+    const atOnce = this.apart() ? TEXTS_APART : TEXTS_HERE;
+    for (let from = 0; from < rowids.length; from += atOnce) {
+      signal?.throwIfAborted();
+      yield* await this.read<Row>(about(rowids.slice(from, from + atOnce)), signal);
+      if (pace.isDue()) await pace.rest();
+    }
   }
 
   private async read<Row>(query: TableQuery, signal: AbortSignal | undefined): Promise<Iterable<Row>> {
@@ -86,11 +119,14 @@ export function paramsOf(db: Database, { params, match }: TableQuery): readonly 
   return [match.words.map((word) => matchOfWord(words, word, match.mayGoOn)).join(' OR '), ...params];
 }
 
-/** The rows whose `text` holds a word, without the text; all of them when there is no word. */
-export function rowsHolding<Row>(rows: readonly (Row & { readonly text?: string })[], word: string | undefined): readonly Row[] {
-  if (word === undefined) return rows;
-  const isIn = holderOf(word);
-  return rows.filter((row) => isIn(row.text ?? '')).map((row) => ({ ...row, text: undefined }));
+/** The rows whose `text` holds one of the words, without the text and with how many as `held`; all rows as they are when there are no words. */
+export function rowsHolding<Row>(rows: readonly (Row & { readonly text?: string })[], words: readonly string[] | undefined): readonly Row[] {
+  if (words === undefined) return rows;
+  const countIn = wordCounter(words);
+  return rows.flatMap((row) => {
+    const held = countIn(row.text ?? '');
+    return held > 0 ? [{ ...row, text: undefined, held }] : [];
+  });
 }
 
 /** Rows as one text, which a thread hands over without a copy, in lines that can be read back one at a time. */

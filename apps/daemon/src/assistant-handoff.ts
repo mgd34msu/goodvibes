@@ -5,7 +5,7 @@
  * with the assistant.
  */
 import { randomUUID } from 'node:crypto';
-import { clockText, findProject, projectCalled, type AssistantItem, type HandedOff, type KnownProject } from '@goodvibes/contracts';
+import { clockText, findProject, isOpenItem, projectCalled, type AssistantItem, type HandedOff, type KnownProject } from '@goodvibes/contracts';
 import { orAborted } from '@goodvibes/driver-core';
 import type { Assistant, Kept } from '@goodvibes/mod-assistant';
 import type { DelegatedForLater, DelegateToolRequest } from '@goodvibes/tools-core';
@@ -201,8 +201,16 @@ export class AssistantHandoff {
     if (!place) return this.wait(req, replies, item, places, nodeId);
     const missing = await this.missingAt(place, project, signal);
     signal.throwIfAborted();
+    this.asItIsNow(item);
     const result = await this.beginAt(asked, place, places, (id) => this.noteBegun(item, id, project?.key));
     return { ...result, summary: [result.summary, this.whereText(place, project), ...missing.map((work) => this.missingText(work, place))].join(' ') };
+  }
+
+  /** The entry whose work is being handed off, with what the user has changed in it while a machine was looked for. */
+  private asItIsNow(before: AssistantItem | undefined): AssistantItem | undefined {
+    const now = before && this.assistant.itemWith(before.id);
+    if (now && isOpenItem(before) && !isOpenItem(now)) throw new Error(`The state of "${now.title}" was set to \`${now.state}\` meanwhile, so nothing was handed off.`);
+    return now;
   }
 
   // ---------------------------------------------------------------------------
@@ -307,11 +315,12 @@ export class AssistantHandoff {
     return this.begin({ ...rest, projectId, targetNodeId: place.nodeId, projectIdThere: place.projectId, onSessionCreated });
   }
 
-  /** The entry shows who works on it. */
+  /** The entry shows who works on it. One that was settled in this moment stays so. */
   private noteBegun(item: AssistantItem | undefined, agentSessionId: string, project: string | undefined, also?: () => void): void {
     if (!item) return;
     const { machine: _machine, ...now } = this.assistant.itemWith(item.id);
-    this.assistant.keep({ ...now, state: 'working', agentSessionId, ...(project !== undefined ? { project } : {}) }, also);
+    const state = isOpenItem(item) && !isOpenItem(now) ? now.state : 'working';
+    this.assistant.keep({ ...now, state, agentSessionId, ...(project !== undefined ? { project } : {}) }, also);
   }
 
   // ---------------------------------------------------------------------------
@@ -319,7 +328,7 @@ export class AssistantHandoff {
   // ---------------------------------------------------------------------------
 
   private async wait(
-    req: DelegateToolRequest & { readonly signal: AbortSignal }, replies: readonly string[], before: AssistantItem | undefined, { project, machines }: Places,
+    req: DelegateToolRequest & { readonly signal: AbortSignal }, replies: readonly string[], asked: AssistantItem | undefined, { project, machines }: Places,
     nodeId: string | undefined,
   ): Promise<DelegatedForLater> {
     const { assistant } = this;
@@ -336,6 +345,7 @@ export class AssistantHandoff {
       problems.push(why);
     }
     req.signal.throwIfAborted();
+    const before = this.asItIsNow(asked);
     const unlinked = inOrder.find(({ isOn }) => isOn);
     const awaited = called ?? unlinked ?? inOrder[0]!;
     const { agentSessionId: _agent, ...item } = before ?? { ...assistant.newItem(), title: req.title, about: { source: 'chat' as const } };
@@ -512,16 +522,23 @@ export class AssistantHandoff {
       if (this.isOff()) return;
       // Its agent is there, and its end is told as that of every agent.
       if (daemon.sink.getSession(waiting.sessionId)) return;
+      const now = assistant.openItems().find(({ id, state, agentSessionId }) => id === item.id && (state === 'waiting' || agentSessionId === waiting.sessionId));
+      // The user or the assistant has settled it or taken it up themselves meanwhile.
+      if (!now) {
+        assistant.store.drop(WAITS, item.id);
+        return;
+      }
+      const { agentSessionId: _agent, machine: _machine, ...left } = now;
       if (place.isThisOne || daemon.live.clusterService?.isPeerReachableOnMesh(place.nodeId) === true) {
-        this.giveUp(item, waiting, err instanceof Error ? err.message : String(err), place.name);
+        this.giveUp(left, waiting, err instanceof Error ? err.message : String(err), place.name);
         return;
       }
       // The machine has gone again, so it goes on waiting.
-      assistant.keep(item, () => assistant.store.put(WAITS, item.id, waiting));
+      assistant.keep({ ...left, state: 'waiting', ...(item.machine ? { machine: item.machine } : {}) }, () => assistant.store.put(WAITS, item.id, waiting));
     }
   }
 
-  private giveUp({ machine: _machine, ...item }: AssistantItem, waiting: Waiting, why: string, where: string): void {
+  private giveUp(item: AssistantItem, waiting: Waiting, why: string, where: string): void {
     const { assistant } = this;
     assistant.keep({ ...item, state: 'open' }, () => assistant.store.drop(WAITS, item.id));
     assistant.happened(`waited:${item.id}:${waiting.sessionId}`, [

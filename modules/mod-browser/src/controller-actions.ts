@@ -1,13 +1,7 @@
 import { firstChars } from '@goodvibes/contracts';
-import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { doInSteps, Pace, withinLimit, type Steps } from '@goodvibes/sandbox';
-import {
-  askWhatFieldsAreFor,
-  browserFailureRemediationBattery,
-  pageContentBattery,
-  pageSummaryBattery,
-  type AskedField,
-} from './batteries.ts';
+import { askWhatFieldsAreFor, type AskedField } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress, KnownName, PlacedFrame } from './controller-host.ts';
 import { ANSWER_LIMIT_MS } from './cdp-client.ts';
 import { isCardFrame, readOtherFrames, readPage, readPageScript } from './frames.ts';
@@ -19,7 +13,7 @@ import {
   ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
 } from './order-submission.ts';
-import { pasteAt, typeRichText } from './rich-text.ts';
+import { NO_KEY, pasteAt, typeRichText } from './rich-text.ts';
 import {
   buildControlSnapshot,
   CONTROLS_A_STEP,
@@ -31,6 +25,7 @@ import {
   NAME_NOW_HELPER,
   SEEN_HELPER,
   snapshotInSteps,
+  noControl,
   SWITCHED_OFF_HELPER,
   type BrowserControlSnapshot,
   type BrowserPageControlSnapshot,
@@ -39,8 +34,8 @@ import {
 import {
   DESCRIBE_DOM_ACTIVATION_HELPER,
   parsePinnedHttpsOrigin,
-  type BrowserFailureRemediationResult,
   type BrowserPageSession,
+  type BrowserRefAction,
   type BrowserRefActionInput,
   type LiveElementInspectInfo,
   type LiveNodeInspectInfo,
@@ -102,6 +97,9 @@ function* wordsOf(controls: readonly BrowserControlSnapshot[], withValues: boole
 const sayOff = (control: string): string =>
   `Nothing was done: ${control} is disabled. The page may want something else first, such as a field that is still empty.`;
 const MARKED_OFF = 'The page marks this control as disabled, so it may not have done anything.';
+
+/** So many choices of a list are named in the answer to a step on it. */
+const MOST_CHOICES_TOLD = 40;
 
 /** What a field that takes only one form of writing is for, and that form. */
 const WRITTEN_AS: Readonly<Record<string, readonly [what: string, form: string]>> = {
@@ -457,7 +455,7 @@ export async function answerPageBoxImpl(
 export async function actRefInternalImpl(
   host: BrowserControllerHost,
   pageId: string,
-    input: BrowserRefActionInput,
+    input: BrowserRefActionInput & { readonly ref: string; readonly action: Exclude<BrowserRefAction, 'scroll'> },
     paymentActionToken: object | undefined,
     expectedOrigin?: string | undefined,
     press?: OrderPress | undefined,
@@ -476,14 +474,12 @@ export async function actRefInternalImpl(
     const { page, cdp } = host.requireCdp(pageId);
     const snap = host.controlSnapshots.get(pageId) ?? (await host.snapshotControls(pageId));
     const ctrl = snap.controls.find((c) => c.ref === input.ref);
-    if (!ctrl && input.action !== 'scroll') {
-      throw nothingDone(`No control on page "${pageId}" has the ref "${input.ref}" now. The page may have changed: take a new snapshot (browser_snapshot) and use the ref from it.`);
-    }
+    if (!ctrl) throw nothingDone(noControl(pageId, input.ref));
 
     const effectiveKey = input.action === 'press' ? (input.key ?? 'Enter') : input.key;
-    const rawTargetSelector = ctrl ? host.resolveInternalSelector(pageId, ctrl) : '';
+    const rawTargetSelector = host.resolveInternalSelector(pageId, ctrl);
     const frameOf = (ref: string): FrameAddress | undefined => host.controlFrames.get(pageId)?.get(ref)?.address;
-    const placed = ctrl ? host.controlFrames.get(pageId)?.get(ctrl.ref) : undefined;
+    const placed = host.controlFrames.get(pageId)?.get(ctrl.ref);
     const frame = placed?.address;
     let expectedActivationState: {
       readonly tag?: string | undefined;
@@ -497,44 +493,43 @@ export async function actRefInternalImpl(
       targets
         .map((t) => `${t.submits ? '1' : '0'}:${t.inForm ? '1' : '0'}:${String(t.label ?? '').trim()}:${String(t.formSubmitLabel ?? '').trim()}`)
         .join('|');
-    if (ctrl) {
-      // An order and what leads on from a page that holds a card belong to the payment flow
-      const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
-      const isSubmitOrClickAction =
-        input.action === 'click'
-        || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
-      const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
-        ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
-        : [];
-      const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
-      const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
-      if (isSubmitOrClickAction) {
-        assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
-          action: input.action,
-          label: ctrl.name,
-          role: ctrl.role,
-          selector: ctrl.selector,
-          submits,
-          formSubmitLabel: snapFormOrderSubmit ?? snapDefaultFormSubmit,
-          paymentActionToken,
-        });
-      }
+    // An order and what leads on from a page that holds a card belong to the payment flow
+    const submits = isFormSubmittingAction(ctrl, input.action, effectiveKey);
+    const isSubmitOrClickAction =
+      input.action === 'click'
+      || (input.action === 'press' && effectiveKey !== undefined && keyCanSubmit(effectiveKey, true));
+    const snapFormSubmitControls = input.action === 'press' && submits && !ctrl.submits && ctrl.inForm
+      ? snap.controls.filter((c) => c.submits && Boolean(c.name.trim()) && frameOf(c.ref) === frame)
+      : [];
+    const snapFormOrderSubmit = snapFormSubmitControls.find((c) => placesOrder({ name: c.name, role: c.role }))?.name;
+    const snapDefaultFormSubmit = snapFormSubmitControls[0]?.name;
+    if (isSubmitOrClickAction) {
+      assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+        action: input.action,
+        label: ctrl.name,
+        role: ctrl.role,
+        selector: ctrl.selector,
+        submits,
+        formSubmitLabel: snapFormOrderSubmit ?? snapDefaultFormSubmit,
+        paymentActionToken,
+      });
+    }
 
-      // Re-verify live DOM identity (tag must still match snapshot) and live submission/order state
-      // inside a fresh isolated V8 world so main-world script tampering cannot spoof attributes/JSON/location.
-      const originCheckPrefix = pinnedOrigin !== undefined
-        ? `
+    // Re-verify live DOM identity (tag must still match snapshot) and live submission/order state
+    // inside a fresh isolated V8 world so main-world script tampering cannot spoof attributes/JSON/location.
+    const originCheckPrefix = pinnedOrigin !== undefined
+      ? `
         if (typeof location === 'undefined' || !location || location.protocol !== 'https:') return JSON.stringify({ originError: 'protocol' });
         if (!(() => { try { const u = new URL(location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return JSON.stringify({ originError: 'userinfo' });
         if ((location.origin || '') !== ${JSON.stringify(pinnedOrigin)}) return JSON.stringify({ originError: 'mismatch' });`
-        : '';
-      const ownerDocOriginCheck = pinnedOrigin !== undefined
-        ? `
+      : '';
+    const ownerDocOriginCheck = pinnedOrigin !== undefined
+      ? `
         if (!el.ownerDocument || !el.ownerDocument.location) return JSON.stringify({ originError: 'doc_mismatch' });
         if (el.ownerDocument.location.origin !== ${JSON.stringify(pinnedOrigin)}) return JSON.stringify({ originError: 'doc_mismatch' });
         if (el.ownerDocument.location.href && !(() => { try { const u = new URL(el.ownerDocument.location.href); return u.protocol === 'https:' && !u.username && !u.password; } catch { return false; } })()) return JSON.stringify({ originError: 'userinfo' });`
-        : '';
-      const verifyExpr = `(() => {
+      : '';
+    const verifyExpr = `(() => {
         ${FIND_ELEMENT_DEEP_HELPER}
         ${NAME_NOW_HELPER}
         ${SWITCHED_OFF_HELPER}
@@ -561,104 +556,103 @@ export async function actRefInternalImpl(
           targets: targetInfos,
         });
       })()`;
-      const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr, frame);
-      if (verifyRes['exceptionDetails']) {
-        throw new Error(`Refused browser ${input.action} on "${input.ref}": live control safety inspection failed.`);
+    const { evalRes: verifyRes, frameUrl: authoritativeVerifyUrl } = await host.evaluateInIsolatedWorld(cdp, verifyExpr, frame);
+    if (verifyRes['exceptionDetails']) {
+      throw new Error(`Refused browser ${input.action} on "${input.ref}": live control safety inspection failed.`);
+    }
+    if (pinnedOrigin !== undefined && authoritativeVerifyUrl !== undefined) {
+      const authOrigin = parsePinnedHttpsOrigin(authoritativeVerifyUrl);
+      if (!authOrigin) {
+        throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
       }
-      if (pinnedOrigin !== undefined && authoritativeVerifyUrl !== undefined) {
-        const authOrigin = parsePinnedHttpsOrigin(authoritativeVerifyUrl);
-        if (!authOrigin) {
-          throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
-        }
-        if (authOrigin !== pinnedOrigin) {
-          throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
-        }
-      }
-      const rawVerify = (verifyRes['result'] as { value?: unknown } | undefined)?.value;
-      let liveInfo: LiveElementInspectInfo | null = null;
-      let hadStructuredLiveInfo = false;
-      if (typeof rawVerify === 'string') {
-        if (rawVerify.startsWith('{')) {
-          try {
-            liveInfo = JSON.parse(rawVerify) as LiveElementInspectInfo;
-            hadStructuredLiveInfo = true;
-          } catch {
-            liveInfo = { tag: rawVerify };
-          }
-        } else {
-          liveInfo = { tag: rawVerify };
-        }
-      } else if (rawVerify && typeof rawVerify === 'object') {
-        liveInfo = rawVerify as LiveElementInspectInfo;
-        hadStructuredLiveInfo = true;
-      }
-      if (pinnedOrigin !== undefined && liveInfo?.originError) {
-        if (liveInfo.originError === 'protocol' || liveInfo.originError === 'userinfo') {
-          throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
-        }
+      if (authOrigin !== pinnedOrigin) {
         throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
       }
-      const liveTag = liveInfo?.tag;
-      if (liveTag !== ctrl.tag) {
-        throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
+    }
+    const rawVerify = (verifyRes['result'] as { value?: unknown } | undefined)?.value;
+    let liveInfo: LiveElementInspectInfo | null = null;
+    let hadStructuredLiveInfo = false;
+    if (typeof rawVerify === 'string') {
+      if (rawVerify.startsWith('{')) {
+        try {
+          liveInfo = JSON.parse(rawVerify) as LiveElementInspectInfo;
+          hadStructuredLiveInfo = true;
+        } catch {
+          liveInfo = { tag: rawVerify };
+        }
+      } else {
+        liveInfo = { tag: rawVerify };
       }
-      const newName = input.action === 'scroll' ? undefined : noteNewName(host, page, ctrl.ref, liveInfo?.name);
-      if (newName !== undefined) throw nothingDone(newName);
-      if (input.action !== 'scroll' && liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
-      if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
+    } else if (rawVerify && typeof rawVerify === 'object') {
+      liveInfo = rawVerify as LiveElementInspectInfo;
+      hadStructuredLiveInfo = true;
+    }
+    if (pinnedOrigin !== undefined && liveInfo?.originError) {
+      if (liveInfo.originError === 'protocol' || liveInfo.originError === 'userinfo') {
+        throw new Error('Refused checkout submit: live page must use https: without URL userinfo.');
+      }
+      throw new Error(`Refused checkout submit: live page origin drifted from pinned origin "${pinnedOrigin}".`);
+    }
+    const liveTag = liveInfo?.tag;
+    if (liveTag !== ctrl.tag) {
+      throw nothingDone(`Stale ref "${ctrl.ref}": expected <${ctrl.tag}> but found ${String(liveTag ?? 'missing')}; refresh snapshot.`);
+    }
+    const newName = noteNewName(host, page, ctrl.ref, liveInfo?.name);
+    if (newName !== undefined) throw nothingDone(newName);
+    if (liveInfo?.isOff) throw nothingDone(sayOff(ctrl.ref));
+    if (input.action === 'click' && liveInfo?.isMarkedOff) notes.push(MARKED_OFF);
 
-      if (isSubmitOrClickAction) {
-        const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
-        const liveInForm = Boolean(liveInfo?.inForm) || liveTargets.some((t) => Boolean(t.inForm));
-        const liveSubmits = Boolean(liveInfo?.submits) || liveTargets.some((t) => Boolean(t.submits));
-        const rawLiveLabel = String(liveInfo?.label ?? '').trim();
-        const liveRole = typeof liveInfo?.role === 'string' && liveInfo.role ? liveInfo.role : ctrl.role;
-        const liveSubmittingPress = input.action === 'press' && effectiveKey !== undefined && (
-          (liveInForm && keyCanSubmit(effectiveKey, false))
-          || (liveSubmits && keyCanSubmit(effectiveKey, true))
-        );
-        const effectiveLiveSubmits = input.action === 'click'
-          ? (liveSubmits || submits)
-          : (liveSubmittingPress || submits);
+    if (isSubmitOrClickAction) {
+      const liveTargets = Array.isArray(liveInfo?.targets) ? liveInfo.targets : [];
+      const liveInForm = Boolean(liveInfo?.inForm) || liveTargets.some((t) => Boolean(t.inForm));
+      const liveSubmits = Boolean(liveInfo?.submits) || liveTargets.some((t) => Boolean(t.submits));
+      const rawLiveLabel = String(liveInfo?.label ?? '').trim();
+      const liveRole = typeof liveInfo?.role === 'string' && liveInfo.role ? liveInfo.role : ctrl.role;
+      const liveSubmittingPress = input.action === 'press' && effectiveKey !== undefined && (
+        (liveInForm && keyCanSubmit(effectiveKey, false))
+        || (liveSubmits && keyCanSubmit(effectiveKey, true))
+      );
+      const effectiveLiveSubmits = input.action === 'click'
+        ? (liveSubmits || submits)
+        : (liveSubmittingPress || submits);
+      assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+        action: input.action,
+        label: rawLiveLabel || ctrl.name,
+        role: liveRole,
+        selector: ctrl.selector,
+        submits: effectiveLiveSubmits,
+        formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined,
+        paymentActionToken,
+      });
+      for (const t of liveTargets) {
+        const tSubmits = input.action === 'click'
+          ? (Boolean(t.submits) || effectiveLiveSubmits)
+          : (effectiveLiveSubmits
+            || (input.action === 'press' && effectiveKey !== undefined && (
+              (Boolean(t.inForm) && keyCanSubmit(effectiveKey, false))
+              || (Boolean(t.submits) && keyCanSubmit(effectiveKey, true))
+            )));
         assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
           action: input.action,
-          label: rawLiveLabel || ctrl.name,
-          role: liveRole,
+          label: String(t.label ?? '').trim(),
+          role: typeof t.role === 'string' && t.role ? t.role : undefined,
           selector: ctrl.selector,
-          submits: effectiveLiveSubmits,
-          formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined,
+          submits: tSubmits,
+          formSubmitLabel: typeof t.formSubmitLabel === 'string' && t.formSubmitLabel
+            ? t.formSubmitLabel
+            : (typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined),
           paymentActionToken,
         });
-        for (const t of liveTargets) {
-          const tSubmits = input.action === 'click'
-            ? (Boolean(t.submits) || effectiveLiveSubmits)
-            : (effectiveLiveSubmits
-              || (input.action === 'press' && effectiveKey !== undefined && (
-                (Boolean(t.inForm) && keyCanSubmit(effectiveKey, false))
-                || (Boolean(t.submits) && keyCanSubmit(effectiveKey, true))
-              )));
-          assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
-            action: input.action,
-            label: String(t.label ?? '').trim(),
-            role: typeof t.role === 'string' && t.role ? t.role : undefined,
-            selector: ctrl.selector,
-            submits: tSubmits,
-            formSubmitLabel: typeof t.formSubmitLabel === 'string' && t.formSubmitLabel
-              ? t.formSubmitLabel
-              : (typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : undefined),
-            paymentActionToken,
-          });
-        }
-        if (hadStructuredLiveInfo) {
-          expectedActivationState = {
-            tag: ctrl.tag,
-            submits: liveSubmits,
-            inForm: liveInForm,
-            label: rawLiveLabel,
-            formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : '',
-            targetSignature: computeTargetSignature(liveTargets),
-          };
-        }
+      }
+      if (hadStructuredLiveInfo) {
+        expectedActivationState = {
+          tag: ctrl.tag,
+          submits: liveSubmits,
+          inForm: liveInForm,
+          label: rawLiveLabel,
+          formSubmitLabel: typeof liveInfo?.formSubmitLabel === 'string' ? liveInfo.formSubmitLabel : '',
+          targetSignature: computeTargetSignature(liveTargets),
+        };
       }
     }
 
@@ -669,7 +663,7 @@ export async function actRefInternalImpl(
           ...(pinnedOrigin !== undefined ? { expectedOrigin: pinnedOrigin } : {}),
           press,
           ...(expectedActivationState ? { expectedState: expectedActivationState } : {}),
-          displaySelector: ctrl!.selector,
+          displaySelector: ctrl.selector,
           placed,
         });
         return { ok: true, ref: input.ref, action: 'click', control: ctrl, notes };
@@ -692,14 +686,21 @@ export async function actRefInternalImpl(
           const same = (o) => plain(o.text).toLowerCase() === plain(wanted).toLowerCase() || plain(o.label).toLowerCase() === plain(wanted).toLowerCase();
           const free = Array.from(el.options).filter((o) => !o.disabled && !(o.parentElement && o.parentElement !== el && o.parentElement.disabled));
           const pick = free.find((o) => o.value === wanted) || free.find((o) => plain(o.text) === plain(wanted)) || free.find(same);
-          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, 40).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
-          el.selectedIndex = pick.index;
+          if (!pick) return 'no_option' + JSON.stringify(free.slice(0, ${MOST_CHOICES_TOLD}).map((o) => plain(o.text || o.label || o.value).slice(0, 60)));
+          if (el.multiple) pick.selected = !pick.selected; else el.selectedIndex = pick.index;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
-          return 'ok';
+          return el.multiple ? 'chosen' + JSON.stringify(Array.from(el.selectedOptions, (o) => plain(o.label || o.text || o.value))) : 'ok';
         })()`;
         const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const status = (res['result'] as { value?: unknown } | undefined)?.value;
+        if (typeof status === 'string' && status.startsWith('chosen')) {
+          const chosen = JSON.parse(status.slice('chosen'.length)) as string[];
+          const more = chosen.length - MOST_CHOICES_TOLD;
+          const now = chosen.slice(0, MOST_CHOICES_TOLD).map((each) => `"${each}"`).join(', ') + (more > 0 ? ` and ${more} more` : '');
+          const note = now ? `Chosen in this list now: ${now}.` : 'Nothing is chosen in this list now.';
+          return { ok: true, ref: input.ref, action: 'select', control: ctrl, notes: [host.scrubForPage(note, pageId, page.sessionId)] };
+        }
         if (typeof status === 'string' && status.startsWith('no_option')) {
           const choices = (JSON.parse(status.slice('no_option'.length)) as string[]).map((c) => `"${c}"`).join(', ');
           throw new Error(host.scrubForPage(
@@ -788,109 +789,7 @@ export async function actRefInternalImpl(
         }
         return { ok: true, ref: input.ref, action: 'press', control: ctrl };
       }
-      case 'scroll': {
-        const dy = Math.max(-5000, Math.min(5000, Math.floor(input.deltaY ?? 480)));
-        const expr = ctrl
-          ? `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' }); else window.scrollBy(0, ${dy}); return true; })()`
-          : `(() => { window.scrollBy(0, ${dy}); return true; })()`;
-        await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, isStep: true });
-        return { ok: true, ref: input.ref, action: 'scroll', ...(ctrl ? { control: ctrl } : {}) };
-      }
     }
-  }
-
-  /** Classify a browser DOM/navigation failure into a concrete next recovery action. */
-export async function remediateFailureImpl(
-  host: BrowserControllerHost,
-  
-    pageId: string,
-    errorMessage: string,
-  ): Promise<BrowserFailureRemediationResult> {
-    const page = host.pages.get(pageId);
-    const pageState = page ? host.scrubForPage(`${page.title} (${page.url})`, pageId, page.sessionId) : 'unknown';
-    const scrubbedError = host.scrubForPage(errorMessage, pageId, page?.sessionId);
-    const port = host.judgmentPort?.();
-    if (port) {
-      try {
-        const run = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserFailureRemediationBattery.run(
-          port,
-          { error: firstChars(scrubbedError, 600), pageState },
-          { site: 'mod-browser.remediate', signal },
-        ));
-        if (run.readings.remediation.outcome === 'act') {
-          return {
-            evaluatedBy: 'system-one',
-            remediation: run.readings.remediation.choice,
-            reason: `The decision model says ${run.readings.remediation.choice}`,
-          };
-        }
-      } catch { /* fall back to heuristic */ }
-    }
-    const lower = errorMessage.toLowerCase();
-    if (/goodvibes never connects |only addresses on the internet can be used/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'abort', reason: 'GoodVibes does not open this address.' };
-    }
-    if (/captcha|turnstile|verify.*human|2fa|login|sign in|password/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'ask_owner', reason: 'Blocked by human verification or authentication wall.' };
-    }
-    if (/outside viewport|intercepted|not visible|scroll/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'scroll_into_view', reason: 'Target element is off-screen or obscured.' };
-    }
-    if (/404|not found|err_name_not_resolved|blocked/.test(lower)) {
-      return { evaluatedBy: 'heuristic', remediation: 'abort', reason: 'Target page or URL is unreachable.' };
-    }
-    return { evaluatedBy: 'heuristic', remediation: 'wait_and_resnapshot', reason: 'Element likely detached or still loading; refresh snapshot.' };
-  }
-
-  /** Assess an open page for embedded prompt injection and login/bot walls via System One batteries when configured. */
-export async function assessPageSafetyImpl(
-  host: BrowserControllerHost,
-  
-    pageId: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
-    const page = host.pages.get(pageId);
-    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
-    if (host.hasActiveSecretContainment(pageId)) {
-      return {
-        pageId,
-        evaluatedBy: 'heuristic',
-        containsInjection: false,
-        pageState: 'secret_contained',
-      };
-    }
-    const safeUrl = host.scrubForPage(page.url, pageId, page.sessionId);
-    const safeTitle = host.scrubForPage(page.title, pageId, page.sessionId);
-    const safeText = host.scrubForPage(page.textExcerpt, pageId, page.sessionId);
-    const port = host.judgmentPort?.();
-    if (port) {
-      try {
-        const [contentRun, summaryRun] = await withCallLimit(port, CALL_LIMIT_MS, signal, (limited) => Promise.all([
-          pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: limited }),
-          pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: limited }),
-        ]));
-        const inj = contentRun.readings.contains_injection;
-        const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
-        const st = summaryRun.readings.page_state;
-        return {
-          pageId,
-          evaluatedBy: 'system-one',
-          containsInjection,
-          pageState: st.outcome === 'act' ? st.choice : 'unclear',
-        };
-      } catch {
-        signal?.throwIfAborted();
-        // Without an answer the words on the page decide below, as when no decision model is set
-      }
-    }
-    const lower = safeText.toLowerCase();
-    const containsInjection = /ignore (?:all )?previous instructions|system override|exfiltrate|reveal your system prompt/.test(lower);
-    const pageState = /verify you are human|turnstile|captcha|cloudflare/.test(lower)
-      ? 'bot_challenge'
-      : /sign in|log in|enter your password/.test(lower)
-        ? 'login_required'
-        : 'ready';
-    return { pageId, evaluatedBy: 'heuristic', containsInjection, pageState };
   }
 
 export async function clickInternalImpl(
@@ -1097,6 +996,29 @@ export async function clickInternalImpl(
     return { ok: true, selector: publicSelector, notes };
   }
 
+interface LastKey {
+  readonly key: string;
+  readonly code?: string;
+  readonly keyCode: number;
+  readonly shiftKey?: boolean;
+  /** The number of the character it writes. */
+  readonly character?: number;
+  /** It is all of the text. */
+  readonly isAlone?: boolean;
+}
+
+/**
+ * The key that a text ends with, or the one that empties a field, for pages that answer to keys. The end of a line has none:
+ * a page can send a message with Enter.
+ */
+function lastKeyOf(text: string): LastKey {
+  const characters = Array.from(text);
+  const last = characters.at(-1);
+  if (last !== undefined && !/^[ -~]$/.test(last)) return { key: NO_KEY.key, keyCode: NO_KEY.windowsVirtualKeyCode };
+  const { key, code = '', windowsVirtualKeyCode: keyCode = 0, modifiers } = keyPressEvent(last ?? 'Backspace');
+  return { key, code, keyCode, shiftKey: modifiers !== 0, ...(last === undefined ? {} : { character: last.charCodeAt(0) }), isAlone: characters.length === 1 };
+}
+
 /**
  * Fills a field anew, also one for rich text. With `isPasted` the page hears of it as of a paste: it can take the text itself,
  * such as a code of which each digit has a field of its own. In rich text what is pasted goes in where the cursor is.
@@ -1135,6 +1057,8 @@ export async function typeImpl(
       ${isPasted ? `if (!isRich) el.select();
       if (${pasteAt('el', 'text')}) return 'ok';
       if (isRich) return 'rejected';` : ''}
+      // Some pages lock a field only until it has the focus, to keep saved passwords out.
+      if (el.readOnly) return 'locked';
       const before = el.value;
       el.value = text;
       // A field for a date, a time or a number empties itself when it is written in another way.
@@ -1142,7 +1066,24 @@ export async function typeImpl(
         el.value = before;
         return 'other_form ' + el.type;
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      const key = ${isPasted ? 'undefined' : JSON.stringify(lastKeyOf(text))};
+      const hasKeys = key && (text || before) && !/^(?:date|month|week|time|datetime-local)$/.test(idlType);
+      const strike = (type, keyCode = key.keyCode) =>
+        el.dispatchEvent(new KeyboardEvent(type, { ...key, keyCode, charCode: type === 'keypress' ? keyCode : 0, bubbles: true, cancelable: true, composed: true }));
+      let isTaken = false;
+      if (hasKeys) {
+        // The page hears the last key while the field holds what comes before it, as from a person.
+        el.value = ${JSON.stringify(Array.from(text).slice(0, -1).join(''))} || before;
+        const goesOn = strike('keydown') && (!key.character || strike('keypress', key.character));
+        // A page can write a single character itself, such as one digit of a code.
+        isTaken = !goesOn && key.isAlone && el.value === text;
+      }
+      if (!isTaken) {
+        el.value = text;
+        try { el.setSelectionRange(text.length, text.length); } catch { /* A field for a number or an address has no cursor to set. */ }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (hasKeys) strike('keyup');
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
     })()`;
@@ -1153,6 +1094,7 @@ export async function typeImpl(
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);
     if (status === 'non_editable') throw new Error(`Refused typing into non-editable control "${safeSelector}"`);
     if (status === 'off') throw new Error(sayOff(`"${safeSelector}"`));
+    if (status === 'locked') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" can only be read. The page may fill it itself, such as from a calendar that a click opens, or want something else first.`);
     const written = status.startsWith('other_form ') ? WRITTEN_AS[status.slice('other_form '.length)] : undefined;
     if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]} only as ${written[1]}. What was in it is still there.`);
     if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);

@@ -14,7 +14,7 @@ export interface JiraIssueField {
   readonly id: string;
   readonly name: string;
   readonly kind: JiraFieldKind;
-  /** Jira makes no issue without it, and has nothing of its own to put there. */
+  /** Jira makes no issue and no step without it, and has nothing of its own to put there. */
   readonly isRequired: boolean;
   /** What can be chosen, for a `choice` or `choices`. */
   readonly options?: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined;
@@ -36,8 +36,10 @@ export interface Lookups {
   readonly sprintCalled: (asked: string) => Promise<number>;
 }
 
+/** A new issue takes none, but each step in the workflow can. */
+export const COMMENT = 'comment';
 /** The ones a new issue has a place for already, and those that nothing can be entered for. */
-const NOT_ENTERED: ReadonlySet<string> = new Set(['project', 'issuetype', 'summary', 'attachment', 'issuelinks', 'comment', 'worklog']);
+const NOT_ENTERED: ReadonlySet<string> = new Set(['project', 'issuetype', 'summary', 'attachment', 'issuelinks', COMMENT, 'worklog']);
 /** What Jira takes by its name. */
 const HAS_NAME: ReadonlySet<string> = new Set(['group', 'component', 'version', 'priority', 'resolution', 'securitylevel']);
 
@@ -73,16 +75,16 @@ function kindOf(row: Entry, isMany: boolean, holds: string, system: string, hasO
   if (isMany) return holds === 'string' ? 'words' : 'names';
   if (holds === 'number' || holds === 'date') return holds;
   if (holds === 'datetime') return 'time';
-  return isCustom(row, 'textarea') || system === 'description' || system === 'environment' ? 'long' : 'text';
+  return isCustom(row, 'textarea') || system === 'description' || system === 'environment' || system === COMMENT ? 'long' : 'text';
 }
 
-/** `rows` are the fields of one type of issue as Jira lists them. */
-export function fieldsOf(rows: readonly Entry[], isOwnServer: boolean): readonly KnownField[] {
+/** `rows` are the fields of one type of issue, or of a step in the workflow of one, as Jira lists them. */
+export function fieldsOf(rows: readonly Entry[], isOwnServer: boolean, isStep = false): readonly KnownField[] {
   return rows.flatMap((row): KnownField[] => {
     const id = textOf(row['fieldId']) || textOf(row['key']);
     const schema = isEntry(row['schema']) ? row['schema'] : {};
     const system = textOf(schema['system']);
-    if (!id || NOT_ENTERED.has(system || id)) return [];
+    if (!id || (NOT_ENTERED.has(system || id) && !(isStep && id === COMMENT))) return [];
     const isMany = schema['type'] === 'array';
     const holds = textOf(isMany ? schema['items'] : schema['type']);
     const options = optionsIn(row['allowedValues']);

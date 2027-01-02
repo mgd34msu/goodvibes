@@ -23,10 +23,16 @@ export function itemDraft({ title, note = '', due }: AssistantItem): ItemDraft {
   return { title, note, day: dayOf(at), time: due.includes('T') ? `${two(at.getHours())}:${two(at.getMinutes())}` : '' };
 }
 
+/** Whether the calendar has it. `Date` makes another day of one that it lacks, such as February 31. */
+function isDay(day: string): boolean {
+  const at = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(at.getTime()) && at.toISOString().startsWith(`${day}T`);
+}
+
 /** Why it can't be saved yet, as a sentence without its period. */
 export function itemProblem({ title, day, time }: ItemDraft): string | undefined {
   if (!title.trim()) return 'Say what it is about';
-  if (day && Number.isNaN(Date.parse(`${day}T00:00:00`))) return 'The day is written like 2027-01-31';
+  if (day && !isDay(day)) return 'The day is written like 2027-01-31';
   if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return 'The time is written like 09:30';
   if (time && !day) return 'Choose the day this time is on';
   return undefined;

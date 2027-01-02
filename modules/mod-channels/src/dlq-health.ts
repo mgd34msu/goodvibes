@@ -274,6 +274,8 @@ const recordOf = (row: HealthRow): ChannelHealthRecord => ({
 export interface FailedTry {
   readonly isForGood?: boolean | undefined;
   readonly countsWithinMs?: number | undefined;
+  /** It was a try to hear what is written there. */
+  readonly isOfListening?: boolean | undefined;
 }
 
 /** A fault of a channel that the user is to be told of. */
@@ -298,7 +300,8 @@ export class ChannelHealthWatcher {
         last_error TEXT,
         last_alerted_at INTEGER,
         updated_at INTEGER NOT NULL,
-        failing_since INTEGER
+        failing_since INTEGER,
+        is_deaf INTEGER NOT NULL DEFAULT 0
       );
     `);
   }
@@ -306,6 +309,11 @@ export class ChannelHealthWatcher {
   get(channelId: string): ChannelHealthRecord | null {
     const row = this.db.query<HealthRow, [string]>('SELECT * FROM mod_channel_health WHERE channel_id = ?').get(channelId);
     return row && recordOf(row);
+  }
+
+  /** Whether listening to the channel has failed and not worked since. */
+  isDeaf(channelId: string): boolean {
+    return this.db.query<{ is_deaf: number }, [string]>('SELECT is_deaf FROM mod_channel_health WHERE channel_id = ?').get(channelId)?.is_deaf === 1;
   }
 
   listAll(): ChannelHealthRecord[] {
@@ -320,7 +328,7 @@ export class ChannelHealthWatcher {
   recordFailure(
     channelId: string,
     reason: string,
-    { isForGood = false, countsWithinMs = Infinity }: FailedTry = {},
+    { isForGood = false, countsWithinMs = Infinity, isOfListening = false }: FailedTry = {},
     now = Date.now(),
   ): LastingFault | undefined {
     const before = this.get(channelId);
@@ -329,15 +337,16 @@ export class ChannelHealthWatcher {
     const tries = isOngoing ? before.consecutiveFailures + 1 : 1;
     const lastError = firstChars(reason, 300);
     this.db.query(
-      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, last_error, failing_since, updated_at)
-       VALUES (?, 0, ?, ?, ?, ?)
+      `INSERT INTO mod_channel_health (channel_id, healthy, consecutive_failures, last_error, failing_since, is_deaf, updated_at)
+       VALUES (?, 0, ?, ?, ?, ?, ?)
        ON CONFLICT(channel_id) DO UPDATE SET
          healthy = 0,
          consecutive_failures = excluded.consecutive_failures,
          last_error = excluded.last_error,
          failing_since = excluded.failing_since,
+         is_deaf = MAX(is_deaf, excluded.is_deaf),
          updated_at = excluded.updated_at`,
-    ).run(channelId, tries, lastError, since, now);
+    ).run(channelId, tries, lastError, since, isOfListening ? 1 : 0, now);
     const isTold = before?.lastAlertedAt !== undefined && now - before.lastAlertedAt < TOLD_AGAIN_MS;
     return !isTold && (isForGood || now - since >= LASTING_MS) ? { tries, lastError } : undefined;
   }
@@ -359,6 +368,7 @@ export class ChannelHealthWatcher {
          last_error = NULL,
          last_alerted_at = NULL,
          failing_since = NULL,
+         is_deaf = 0,
          updated_at = excluded.updated_at`,
     ).run(channelId, now);
     return wasTold;

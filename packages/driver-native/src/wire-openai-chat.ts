@@ -6,7 +6,7 @@ import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey, type CacheStrategyConfig } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end-reason.ts';
 import { ChatCacheMarks } from './chat-cache-marks.ts';
-import { ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
+import { answerIn, ReasoningReader, SentReasoning } from './chat-reasoning-replay.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { isContextSizeExceededError, ProviderHttpError, withRetry } from './retry.ts';
 import type { AskedLevel } from './thinking-capabilities.ts';
@@ -14,6 +14,7 @@ import { LevelOfRequest } from './thinking-levels.ts';
 import { isAboutField, isWishRefused, SentSampling, shorter, wishFor, type WishedFields } from './sampling-options.ts';
 import { asOpenAiAnswer, ollamaBody, ollamaUrl } from './ollama-api.ts';
 import { ThinkingInText, type SplitText } from './thinking-in-text.ts';
+import { callIdFor, MISTRAL_IDS, OPENAI_CHAT_IDS } from './tool-call-ids.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -137,6 +138,9 @@ function chatPart(part: WirePart, providerId: string | undefined): Record<string
 /** The conversation as `/chat/completions` takes it. */
 function chatMessages(messages: readonly WireMessage[], providerId: string | undefined, reasoning: SentReasoning): Array<Record<string, unknown>> {
   const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, providerId));
+  // The others take any id, and some find what belongs to a call by it.
+  const taken = providerId === 'mistral' ? MISTRAL_IDS : providerId === 'openai' ? OPENAI_CHAT_IDS : undefined;
+  const idOf = (id: string): string => (taken ? callIdFor(taken, id) : id);
   const wireMessages: Array<Record<string, unknown>> = [];
   let pendingToolVisionParts: Array<Record<string, unknown>> = [];
   const flushToolVision = (): void => {
@@ -147,7 +151,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
   };
   for (const [at, m] of messages.entries()) {
     if (m.role === 'tool') {
-      wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
+      wireMessages.push({ role: 'tool', tool_call_id: idOf(m.toolCallId ?? 'call'), content: m.content });
       if (m.parts?.length) {
         pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
       }
@@ -155,10 +159,11 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
     }
     flushToolVision();
     if (m.role === 'assistant') {
-      const { fields, inText, calls } = reasoning.with(m, at);
+      const { fields, inText, part, calls } = reasoning.with(m, at);
       const text = `${inText}${m.content}`;
+      const inParts = part ? [{ type: 'thinking', thinking: [{ type: 'text', text: part }] }, ...(text ? [{ type: 'text', text }] : [])] : undefined;
       const made = m.toolCalls?.map((tc, i) => ({
-        id: tc.id,
+        id: idOf(tc.id),
         type: 'function',
         function: { name: tc.name, arguments: tc.arguments },
         ...calls[i],
@@ -166,7 +171,7 @@ function chatMessages(messages: readonly WireMessage[], providerId: string | und
       wireMessages.push({
         role: 'assistant',
         ...fields,
-        content: made.length > 0 ? text || null : text,
+        content: inParts ?? (made.length > 0 ? text || null : text),
         ...(made.length > 0 ? { tool_calls: made } : {}),
       });
       continue;
@@ -382,7 +387,7 @@ export async function callOpenAiCompatible(
         const thought = new ReasoningReader();
         emitThinkingDelta(thought.take(msgRec));
         // A model can also say no in words of its own, which come in another place.
-        const content = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
+        const content = answerIn(msgRec?.['content']).text || (nonEmptyString(msgRec?.['refusal']) ?? '');
         const inText = new ThinkingInText();
         const first = inText.take(content);
         const rawToolCalls = msgRec?.['tool_calls'];
@@ -439,7 +444,7 @@ export async function callOpenAiCompatible(
               inputTokens: promptTokens,
               outputTokens,
               cacheReadTokens,
-              ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+              ...(cacheWriteTokens ? { cacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(cacheReadTokens, cacheWriteTokens) } : {}),
               ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
             }
           : undefined;
@@ -519,7 +524,9 @@ export async function callOpenAiCompatible(
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
             cacheReadTokens: lastCacheReadTokens,
-            ...(lastCacheWriteTokens ? { cacheWriteTokens: lastCacheWriteTokens } : {}),
+            ...(lastCacheWriteTokens
+              ? { cacheWriteTokens: lastCacheWriteTokens, cacheWriteLongTokens: marks.writtenForAnHour(lastCacheReadTokens, lastCacheWriteTokens) }
+              : {}),
             ...(lastThinkingTokens !== undefined ? { thinkingTokens: lastThinkingTokens } : {}),
           };
         }
@@ -533,7 +540,7 @@ export async function callOpenAiCompatible(
           kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
-        const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
+        const deltaText = answerIn(deltaRec?.['content']).text || nonEmptyString(deltaRec?.['refusal']);
         if (deltaText) {
           kept.add(deltaText.length);
           give(inText.take(deltaText));

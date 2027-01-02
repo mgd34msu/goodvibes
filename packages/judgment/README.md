@@ -46,7 +46,7 @@ const { verdict, outcome } = run.readings.answers;
 run.recordAction(outcome === 'act' && verdict === 'yes' ? 'shown' : 'held back');
 ```
 
-A battery asks yes/no questions (`yesNo`), choices between fixed options (`oneOf`) and scores on ordered levels (`rated`), and needs at least one labelled example (`fixtures`). Rules that all its questions share go into `context`, which is sent once per request. `composeBatteries` asks several batteries in one request. `defineRerank`, `defineSelector` and `defineFidelityChecker` are ready-made decisions: which candidates fit best, which one it is, and whether a text says the same as its source.
+A battery asks yes/no questions (`yesNo`), choices between fixed options (`oneOf`) and scores on ordered levels (`rated`), and needs at least one labelled example (`fixtures`). Rules that all its questions share go into `context`, which is sent once per request. `composeBatteries` asks several batteries in one request. `defineRerank` and `defineFidelityChecker` are ready-made decisions: which candidates fit best, and whether a text says the same as its source.
 
 A reading has an `outcome`: `act`, `confirm` or `escalate`. It says how strong the answer is, measured against the band of its question. `STAKES_BANDS` has bands for low, medium, high and critical stakes. What follows from an outcome, and what happens without an answer, is up to the code that asks.
 

@@ -563,7 +563,9 @@ export function handleVarAndOptionBuiltins(
         const trapState = cloneWalkState(state);
         const here = ctx.stretchOf(() => { walkText(actionWord.value, trapState, depth + 1); });
         if (isOnlyAtEnd || (signals.some(isAtEnd) && !didFolderChange(state, trapState))) {
-          ctx.noteEnding({ text: actionWord.value, depth: depth + 1, shell: state.shell, isOnlyThen: isOnlyAtEnd, here });
+          ctx.noteEnding({
+            text: actionWord.value, depth: depth + 1, shell: state.shell, isOnlyThen: isOnlyAtEnd, isFolderKnown: !state.cwdOpaque, here,
+          });
         }
         if (isOnlyAtEnd) return;
         if (trapState.exitedEarly) state.exitedEarly = true;
@@ -1388,7 +1390,7 @@ export function handleShellInterpreter(
       if (isAllGiven && givenCode) {
         // As with `-c`. A program in it that reads on gets the lines behind it, which are no commands then.
         subShellState.stdinText = undefined;
-        walkText(givenCode, subShellState, depth + 1, givenCode.trim().includes('\n'));
+        ctx.walkFromHere(givenCode, subShellState, depth + 1, givenCode.trim().includes('\n'));
       } else if (optionsWalk?.pipedStdin || state.stdinRedirected) {
         noteUnread(runsFromElsewhere(prog));
       }

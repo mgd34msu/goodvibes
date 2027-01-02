@@ -37,7 +37,7 @@ import {
   type WorkflowRemoteStepExecutor,
   type WorkflowStepPlacement,
 } from './step-placement.ts';
-import { isNamedIn, type WorkflowStarter } from './starters.ts';
+import { whatItDoesWith, type WorkflowStarter } from './starters.ts';
 import { doInSteps, Pace, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 
 export * from './step-placement.ts';
@@ -802,18 +802,21 @@ export class WorkflowEngine {
   useOf(id: string, others: readonly WorkflowStarter[] = []): WorkflowUse {
     this.loadFromDb();
     const name = this.defs.get(id)?.name ?? id;
-    const namesIt = (text: string): boolean => isNamedIn(text, id) || isNamedIn(text, name);
-    const workflows = [...this.defs.values()].filter((def) => def.id !== id && def.steps.some((step) =>
-      (step.toolName === 'workflows_run' && step.toolInput?.['workflowId'] === id) || namesIt(step.prompt)));
+    const workflows = [...this.defs.values()].filter((def) => def.id !== id).map((def) => {
+      const does = def.steps.map((step) => (
+        step.toolName === 'workflows_run' && step.toolInput?.['workflowId'] === id ? 'starts' : whatItDoesWith(step.prompt, [id, name])));
+      return { kind: 'workflow' as const, name: def.name, does: does.includes('starts') ? 'starts' : does.find((one) => one !== undefined) };
+    });
+    const all = [...workflows, ...others.map(({ text, ...other }) => ({ ...other, does: whatItDoesWith(text, [id, name]) }))];
+    const those = (what: 'starts' | 'mentions'): WorkflowUse['namedIn'] =>
+      all.filter(({ does }) => does === what).map(({ kind, name: called }) => ({ kind, name: called }));
     const unfinished = this.db
       ? this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM mod_workflow_runs WHERE workflow_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')").get(id)?.count
       : this.runs.filter((run) => run.workflowId === id && !isTerminalWorkflowRunStatus(run.status)).length;
     return {
       unfinishedRuns: unfinished ?? 0,
-      namedIn: [
-        ...workflows.map((def) => ({ kind: 'workflow' as const, name: def.name })),
-        ...others.filter(({ text }) => namesIt(text)).map(({ kind, name: called }) => ({ kind, name: called })),
-      ],
+      namedIn: those('starts'),
+      mentionedIn: those('mentions'),
     };
   }
 

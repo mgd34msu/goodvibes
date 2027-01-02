@@ -181,7 +181,7 @@ export function alsoLines({ also: { when, onDependencyFailure, retry, files, tim
     });
   }
   if (onDependencyFailure === 'run') lines.push({ part: 'onDependencyFailure', text: 'Runs also when a step before it has failed' });
-  if (onDependencyFailure === 'fail') lines.push({ part: 'onDependencyFailure', text: 'Ends the run when a step before it has failed' });
+  if (onDependencyFailure === 'fail') lines.push({ part: 'onDependencyFailure', text: 'Counts as failed when a step before it has failed' });
   if (retry) lines.push({ part: 'retry', text: `Is tried up to ${retry.maxAttempts} times` });
   if (files?.length) lines.push({ part: 'files', text: `Waits for earlier steps that write ${listText(files)}` });
   if (timeoutMs !== undefined) lines.push({ part: 'timeoutMs', text: `Is ended after ${formatElapsed(timeoutMs)}` });

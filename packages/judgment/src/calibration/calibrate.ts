@@ -55,10 +55,10 @@ function recordFixtureTruth(
   const fixtures = [...new Set(checks.map((check) => check.fixture))];
   let recorded = 0;
   for (const fixture of fixtures) {
-    // A composed decision (beam walk, recheck, tournament) makes several calls
-    // per fixture, each asking a different question. Its checks are about the
-    // composed answer, so they are attached only when exactly one call can
-    // carry them; guessing among several would pair truth with a wrong question.
+    // A decision can make several calls per fixture, such as one for each
+    // candidate. Its checks are about the answer as a whole, so they are
+    // attached only when exactly one call can carry them; guessing among
+    // several would pair truth with a wrong question.
     const matching = calls.filter(entry => entry.context.fixture === fixture);
     const call = matching.length === 1 ? matching[0] : undefined;
     if (call === undefined) continue;

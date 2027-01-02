@@ -1339,11 +1339,12 @@ function checkWalkedProgram(
       return { reachesProduct: true, reason: worksFromElsewhere('xargs', prog.program) };
     }
     if (awkProgramsAt.has(argIdx)) continue;
-    // A text such as `{x=$1; print x}` is taken as it stands. Cut in the middle of its braces it is no path.
-    const isPlainText = argBuilt === false && !argWord?.hasUnquotedBrace && !argWord?.hasUnquotedGlob && hasWholeBraces(arg);
+    // A text in quotes is taken as it stands, such as `s/}$/};/`. One like `{x=$1; print x}` is no path when it is cut in the middle of its braces.
+    const isPlainText = argBuilt === false && !argWord?.hasUnquotedBrace && !argWord?.hasUnquotedGlob;
+    const isWhole = hasWholeBraces(arg);
     for (const clean of extractArgPathCandidates(arg)) {
-      if (!clean || (isPlainText && !hasWholeBraces(clean))) continue;
-      if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, argBuilt, assignedValues, isFileTakingCmd)) {
+      if (!clean || (isPlainText && isWhole && !hasWholeBraces(clean))) continue;
+      if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, argBuilt, assignedValues, isFileTakingCmd, isPlainText)) {
         return { reachesProduct: true, reason: leadsHome(clean) };
       }
     }

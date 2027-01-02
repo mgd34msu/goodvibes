@@ -90,6 +90,8 @@ export interface CommandWalkVisitor {
 
 export interface CommandWalkOptions {
   readonly cwd: string;
+  /** It starts in a folder that nobody can name: `cwd` is the last one that was known. */
+  readonly isFolderUnknown?: boolean | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly readScripts?: boolean | undefined;
   /** What the scripts find in TMPDIR, TEMP and TMP. In the command itself they are written out already. */
@@ -127,6 +129,11 @@ export interface CommandWalkSummary {
 export interface CarriedOut {
   readonly programs: readonly WalkedProgram[];
   readonly codes: readonly WalkedCode[];
+  /**
+   * Those whose folder is unknown only because the text they stand in starts in an unknown one: what `trap … EXIT` sets in a known
+   * folder runs where the shell ends, and a shell reads a here-document where the command has gone before.
+   */
+  readonly startsUnknown: ReadonlySet<WalkedProgram>;
 }
 
 /** Code that the command itself shows. */
@@ -158,6 +165,8 @@ export interface ShellEnding {
   readonly shell: OwnShell | undefined;
   /** Whether it is set for no other signal, which could come before the end. */
   readonly isOnlyThen: boolean;
+  /** Whether the folder is known where it is set. */
+  readonly isFolderKnown: boolean;
   /** Where the text is walked as well, like that of every trap. */
   readonly here: Stretch;
 }
@@ -378,6 +387,8 @@ export interface WalkContext {
   stretchOf(walk: () => void): Stretch;
   noteEnding(ending: ShellEnding): void;
   walkText(text: string, state: WalkState, depth: number, pipedStdin?: boolean): void;
+  /** The same, and notes what is in `CarriedOut.startsUnknown`. */
+  walkFromHere(text: string, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkNode(node: ShellNode, state: WalkState, depth: number, pipedStdin?: boolean): void;
   walkProgramWords(
     words: readonly ShellWord[],

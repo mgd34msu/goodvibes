@@ -177,9 +177,10 @@ class Page {
   private sign = '';
   /**
    * The open cell of a table whose rows are lines of their own: how many cells began since something was written, and
-   * after how many line ends the next thing in this one comes.
+   * after how many line ends the next thing in this one comes. With an empty line in its text, a cell is a part of the
+   * page that stands beside others, such as the box of an offer. What follows is no column then, and comes `isBehindPart`.
    */
-  private cell: { before: number; ends: 0 | 1 | 2; hasText: boolean } | undefined;
+  private cell: { before: number; ends: 0 | 1 | 2; hasText: boolean; isPart: boolean; readonly isBehindPart: boolean } | undefined;
 
   get isInLine(): boolean {
     return this.ends === 0;
@@ -192,7 +193,10 @@ class Page {
 
   /** Go on in the next cell of the row. Lines at the end of the last one are left out. */
   nextCell(isFirst: boolean): void {
-    this.cell = { before: isFirst ? 0 : (this.cell?.before ?? 0) + 1, ends: 0, hasText: false };
+    const last = isFirst ? undefined : this.cell;
+    const isBehindPart = last !== undefined && (last.isPart || (last.isBehindPart && !last.hasText));
+    const before = isFirst || isBehindPart ? 0 : (last?.before ?? 0) + 1;
+    this.cell = { before, ends: isBehindPart ? 2 : 0, hasText: false, isPart: false, isBehindPart };
   }
 
   endRow(): void {
@@ -207,10 +211,13 @@ class Page {
       this.text += `${this.endsInSpace ? '' : ' '}${'| '.repeat(cell.before)}`;
       this.ends = 0;
       this.endsInSpace = true;
-    } else if (cell.hasText) {
+    } else if (cell.hasText || cell.isBehindPart) {
       while (this.ends < cell.ends) this.line();
+      cell.isPart ||= cell.hasText && cell.ends === 2;
     }
-    this.cell = { before: 0, ends: 0, hasText: true };
+    cell.before = 0;
+    cell.ends = 0;
+    cell.hasText = true;
   }
 
   words(raw: string): void {

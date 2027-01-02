@@ -20,7 +20,7 @@ import { parseCommandASTBounded, type CommandNode, type ShellNode } from './shel
 import { withTemporaryFolders, type KnownFolders, type TemporaryFolders } from './shell-ast/temporary-folder.ts';
 import { makesPlainForm, realPathOf } from './shell-ast/walk-paths.ts';
 import { functionsIn, ITSELF, NAMES_ITSELF_RE, onlyShows, takenNames, wordsIn } from './shell-ast/output-destination.ts';
-import { shellTextAt, startsAt } from './shell-ast/started-program.ts';
+import { shellTextAt, startedForEach, startsAt } from './shell-ast/started-program.ts';
 import { otherReadings, parseShellWord, type Comment, type ShellWord } from './shell-ast/word-parser.ts';
 
 interface Reading {
@@ -427,6 +427,7 @@ function readArguments(node: CommandNode, given: readonly ShellWord[], r: Readin
     setPatternAside(words, SEARCH_VALUES[program]!, r);
   } else if (program !== undefined && !r.functions.has(program)) {
     readOthersArguments(program, words, r);
+    if (/^(?:find|fd|xargs)$/.test(program)) searchForEach(words, r);
   }
   if (piped || !printsOnlyText(node, r)) return;
   const textAt = r.functions.has(program) ? undefined : shellTextAt(words.map((word) => now(word, r)));
@@ -435,7 +436,7 @@ function readArguments(node: CommandNode, given: readonly ShellWord[], r: Readin
     for (const word of words.slice(1)) put(word, parseShellWord(now(word, r)).built ? withoutText(now(word, r)) : 'x', r);
   } else if (Object.hasOwn(LOOKS_UP, program) && !r.functions.has(program)) {
     setNamesAside(words.slice(1), LOOKS_UP[program]!, r);
-  } else if (TAKES_NAMES_RE.test(program === 'git' ? `git ${raw(sub)}` : program) && !r.functions.has(program)) {
+  } else if (TAKES_NAMES_RE.test(HAS_COMMANDS_RE.test(program) ? `${program} ${raw(sub)}` : program) && !r.functions.has(program)) {
     for (const word of words.slice(1)) {
       if (/^(["']?)(?!-)[\w.+@/~-]*\bmkfs\b[\w.+@/-]*\1$/.test(now(word, r))) put(word, now(word, r).replaceAll('mkfs', 'x'), r);
     }
@@ -456,8 +457,10 @@ const LOOKS_UP: Readonly<Record<string, RegExp>> = {
   man: /^(?:-[akfwK]|--(?:all|apropos|whatis|where|path))$/, whatis: /^-[\w-]+$/, apropos: /^-[\w-]+$/,
 };
 
-/** What these are given are names of files and of what is to be built, which they don't run: `ls /sbin/mkfs.ext4`, `make mkfs`. */
-const TAKES_NAMES_RE = /^(?:cat|clang(?:\+\+)?|diff|file|[cg]\+\+|g?cc|head|less|ls|make|mkdir|more|nano|ninja|n?vim?|stat|tail|touch|wc|git (?:add|blame|checkout|diff|log|ls-files|mv|restore|rm|show|status))$/;
+/** What these are given are names of files, branches and of what is to be built, which they don't run: `ls /sbin/mkfs.ext4`, `make mkfs`. */
+const TAKES_NAMES_RE = /^(?:cat|cd|clang(?:\+\+)?|diff|file|[cg]\+\+|g?cc|head|less|ls|make|mkdir|more|nano|ninja|n?vim?|pushd|rm|rmdir|stat|tail|touch|wc|git (?:add|blame|branch|checkout|cherry-pick|diff|fetch|log|ls-files|merge|mv|pull|push|rebase|reset|restore|rm|show|status|switch|tag|worktree)|go (?:build|test|vet)|cargo (?:build|check|clippy|test)|(?:bun|npm|pnpm|yarn) (?:run|test)|(?:docker|podman) build)$/;
+/** With these the word behind them tells what they do. */
+const HAS_COMMANDS_RE = /^(?:git|go|cargo|bun|npm|pnpm|yarn|docker|podman)$/;
 
 /** Put `x` for each name of a program. One with a slash names a file, which `man` would show. */
 function setNamesAside(words: readonly ShellWord[], options: RegExp, r: Reading): void {
@@ -629,6 +632,15 @@ function setPatternAside(words: readonly ShellWord[], takesValue: string, r: Rea
   }
   if (texts[at] === '--') at += 1;
   if (words[at]) setAside(words[at]!, r);
+}
+
+/** `find . -exec grep … {} +` and `xargs grep …` look for it in each file. */
+function searchForEach(words: readonly ShellWord[], r: Reading): void {
+  for (const [from, to] of startedForEach(words.map((word) => now(word, r)))) {
+    const started = startedWords(words.slice(from, to), r);
+    const program = started[0] ? now(started[0], r) : '';
+    if (Object.hasOwn(SEARCH_VALUES, program)) setPatternAside(started, SEARCH_VALUES[program]!, r);
+  }
 }
 
 /** Whether what the command prints is shown, or written to a file nothing else in the command names. */

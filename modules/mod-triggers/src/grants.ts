@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
-import { isAbsolute } from 'node:path';
-import { assertSafeWorkspaceDir, ContainmentUnavailableError, runContained } from '@goodvibes/sandbox';
+import { stat } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import type { TriggerCommand } from '@goodvibes/contracts';
+import {
+  assertSafeWorkspaceDir, assertWithinWorkspace, ContainmentUnavailableError, isPathAtOrInside, OutsideWorkspaceError, runContained,
+} from '@goodvibes/sandbox';
 
 export interface TriggerApprovedAction {
   readonly version: 1;
@@ -14,6 +18,7 @@ export interface TriggerActionGrant {
   readonly description: string;
   readonly command: string;
   readonly args: readonly string[];
+  /** One that is no full path is a folder of the project that the trigger runs in. */
   readonly cwd?: string | undefined;
   readonly createdAt: number;
   readonly confirmedAt: number;
@@ -869,6 +874,30 @@ export function computeGrantDigest(id: string, action: TriggerApprovedAction): s
   return `grant-revision-v1:${hex}`;
 }
 
+/** The folder a command runs in, when it runs for a trigger in the project of `projectFolder`. */
+function folderToRunIn(cwd: string | undefined, projectFolder: string | undefined): string {
+  if (cwd === undefined) return assertSafeWorkspaceDir(projectFolder ?? process.cwd());
+  if (isAbsolute(cwd)) return assertSafeWorkspaceDir(cwd);
+  if (projectFolder === undefined) throw new Error(`The command is for the folder "${cwd}" of a project, and there is no project it could run in.`);
+  const typed = resolve(projectFolder, cwd);
+  if (!isPathAtOrInside(typed, resolve(projectFolder))) return assertSafeWorkspaceDir(typed);
+  try {
+    return assertSafeWorkspaceDir(assertWithinWorkspace(projectFolder, cwd));
+  } catch (err) {
+    // What is in a project can come from anywhere, so a link in it doesn't say where a command may run.
+    if (err instanceof OutsideWorkspaceError) throw new Error(`"${typed}" is a link to a folder outside the project. Give the command the full path of the folder it should run in.`);
+    throw err;
+  }
+}
+
+/** A command as the apps show it. Whether a folder of a project is there is only known once a trigger runs the command. */
+export async function shownCommand(grant: TriggerActionGrant): Promise<TriggerActionGrant & Pick<TriggerCommand, 'isFolderMissing'>> {
+  const { cwd } = grant;
+  if (cwd === undefined || !isAbsolute(cwd)) return grant;
+  const isThere = await stat(cwd).then((found) => found.isDirectory(), (err: NodeJS.ErrnoException) => err.code !== 'ENOENT' && err.code !== 'ENOTDIR');
+  return isThere ? grant : { ...grant, isFolderMissing: true };
+}
+
 export function createActionGrant(
   input: RegisterGrantInput,
   previous?: TriggerActionGrant,
@@ -886,9 +915,8 @@ export function createActionGrant(
   if (!description) {
     throw new Error('Say what the command does.');
   }
-  const safeCwd = input.cwd !== undefined && input.cwd.trim().length > 0
-    ? assertSafeWorkspaceDir(input.cwd.trim())
-    : undefined;
+  const typedCwd = input.cwd?.trim() || undefined;
+  const safeCwd = typedCwd !== undefined && isAbsolute(typedCwd) ? assertSafeWorkspaceDir(typedCwd) : typedCwd;
   const now = input.now ?? Date.now();
   const base = { command, args, ...(safeCwd !== undefined ? { cwd: safeCwd } : {}) };
 
@@ -979,9 +1007,9 @@ export async function executeActionGrant(
   }
   const g = verified.grant;
   const resolvedDefaultCwd = typeof options?.defaultCwd === 'function' ? options.defaultCwd() : options?.defaultCwd;
-  let cwd = g.cwd ?? resolvedDefaultCwd ?? process.cwd();
+  let cwd: string;
   try {
-    cwd = assertSafeWorkspaceDir(cwd);
+    cwd = folderToRunIn(g.cwd, resolvedDefaultCwd);
   } catch (err) {
     return { ok: false, refused: true, exitCode: -1, stdout: '', stderr: '', error: err instanceof Error ? err.message : String(err) };
   }

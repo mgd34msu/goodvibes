@@ -1,10 +1,9 @@
 /** The triggers as the agent reads them: what each one waits for and does, what runs for it now, and what it did before. */
 import { z } from 'zod';
 import {
-  chatsOf, clockText, triggerEventText, triggerFiringNote, triggerFiringText, triggerText, userTimeZone, withoutMiddle,
+  chatsOf, clockText, triggerEventText, triggerFiringNote, triggerFiringText, triggerText, triggerWhenText, userTimeZone, withoutMiddle,
   type ModuleToolRegistration,
 } from '@goodvibes/contracts';
-import type { ExtractorSpec } from './extract.ts';
 import type { TriggerEngine, TriggerFiringRecord, TriggerRule } from './index.ts';
 
 export interface TriggersForAgent {
@@ -19,29 +18,6 @@ const RUNS = 20;
 /** Of the output of a command, or of what a trigger looked at. */
 const MAX_NOTE_CHARS = 1_000;
 const WATCHED = 'watcher.changed';
-
-const COMPARED = { gt: 'more than', gte: 'at least', lt: 'less than', lte: 'at most' } as const;
-
-function placeText(extractor: ExtractorSpec | undefined): string {
-  switch (extractor?.kind) {
-    case 'jsonpath': return `${extractor.path} in the event`;
-    case 'jq': return `what jq gives for ${extractor.expr}`;
-    case 'regex': return `what /${extractor.pattern}/ finds in the event`;
-    case 'raw':
-    case undefined: return 'the event';
-  }
-}
-
-function conditionText({ operator, contains, targetValue = contains, fromValue, extractor }: TriggerRule): string | undefined {
-  const place = placeText(extractor);
-  switch (operator) {
-    case 'contains': return targetValue ? `only when "${targetValue}" occurs in ${place}` : undefined;
-    case 'equals': return `only when ${place} is "${targetValue ?? ''}"`;
-    case 'changed': return `only when ${place} is different from the last time`;
-    case 'transition': return `only when ${place} changes${fromValue ? ` from "${fromValue}"` : ''}${targetValue ? ` to "${targetValue}"` : ''}`;
-    default: return `only when ${place} is ${COMPARED[operator]} ${targetValue ?? ''}`;
-  }
-}
 
 function triggerCalled(triggers: readonly TriggerRule[], asked: string): TriggerRule {
   const wanted = asked.trim();
@@ -63,9 +39,9 @@ export function triggersTool(engineNow: () => TriggerEngine, options: TriggersFo
     const triggers = engine.listWithRuns();
     const commands = engine.listGrants();
     const lines = triggers.map((trigger) => {
-      const { id, name, projectId, enabled, eventType, running = [], waiting = 0, lastFiredAt } = trigger;
+      const { id, name, projectId, enabled, running = [], waiting = 0, lastFiredAt } = trigger;
       const facts = [
-        [triggerEventText(eventType), conditionText(trigger)].filter(Boolean).join(', '),
+        triggerWhenText(trigger),
         `in ${projectId === undefined ? 'the project of the event' : options.projectName?.(projectId) ?? 'a project that is gone'}`,
         ...(enabled ? [] : ['off']),
         ...(running.length > 0 ? [`${running.length} running`] : []),

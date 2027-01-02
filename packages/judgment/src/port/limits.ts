@@ -6,16 +6,6 @@ import { LIMITS } from './limits-table.ts';
 export { LIMITS };
 
 /**
- * A conservative token estimate for a JSON value: its serialized length over
- * three. Real tokenization averages closer to four characters per token for
- * English. The estimate selects long-context transport; the endpoint performs exact tokenization.
- */
-export function estimateTokens(value: unknown): number {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  return Math.ceil((text?.length ?? 0) / 3);
-}
-
-/**
  * One request's state and questions serialized once. The size checks, the
  * context-mode choice and the wire body are all taken from these texts, so a
  * large state is not serialized again for each of them.
@@ -32,10 +22,8 @@ export interface SerializedInput {
 }
 
 /**
- * UTF-8 length of `text`, counted without encoding it. This module is part of
- * the runtime-neutral `decisions` subpath that browsers load, so it cannot use
- * Node's `Buffer`. A lone surrogate counts as the three bytes of U+FFFD, as
- * every UTF-8 encoder writes it.
+ * UTF-8 length of `text`, counted without encoding it. A lone surrogate counts
+ * as the three bytes of U+FFFD, as every UTF-8 encoder writes it.
  */
 function utf8Bytes(text: string): number {
   const length = text.length;

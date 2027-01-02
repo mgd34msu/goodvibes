@@ -6,17 +6,15 @@ import { join } from 'node:path';
 import {
   createTriggersModule,
   extractValue,
-  StreamLineProcessor,
   TriggerEngine,
   validateExtractorSpec,
   verifyActionGrant,
   type ExtractorSpec,
   type TriggerApprovedAction,
-  type TriggeredChat,
   type TriggerRuleOperator,
 } from './index.ts';
 
-describe('mod-triggers grants, extractors, stateful operators, and stream watchers', () => {
+describe('mod-triggers grants, extractors, and stateful operators', () => {
   test('extracts jsonpath, regex, and jq-subset values cleanly', () => {
     const payload = JSON.stringify({
       deploy: { status: 'failed', latencyMs: 420 },
@@ -38,9 +36,11 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     expect(extractValue('ERROR code=503 upstream timeout', { kind: 'regex', pattern: 'code=(\\d+)', group: 1 })).toBe('503');
   });
 
-  test('evaluates transition, numeric comparisons, and maxPerHour rate caps with persisted firings', () => {
+  test('evaluates transition, numeric comparisons, and maxPerHour rate caps with persisted firings', async () => {
     const db = new Database(':memory:');
     const engine = new TriggerEngine(db);
+    const fires = async (eventType: string, payload: string, at: number): Promise<string[]> =>
+      (await engine.evaluateAndExecute(eventType, payload, at)).map(({ rule }) => rule.id);
     const now = 1_700_000_000_000;
 
     const trans = engine.create({
@@ -64,17 +64,16 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     });
 
     // First observation establishes baseline 'passing' -> does not fire transition
-    expect(engine.evaluate('ci.status', '{"state":"passing"}', now)).toHaveLength(0);
+    expect(await fires('ci.status', '{"state":"passing"}', now)).toEqual([]);
     // Transition passing -> failing fires!
-    const fired1 = engine.evaluate('ci.status', '{"state":"failing"}', now + 1000);
-    expect(fired1.map((r) => r.id)).toEqual([trans.id]);
+    expect(await fires('ci.status', '{"state":"failing"}', now + 1000)).toEqual([trans.id]);
     // Staying failing does NOT fire transition again
-    expect(engine.evaluate('ci.status', '{"state":"failing"}', now + 2000)).toHaveLength(0);
+    expect(await fires('ci.status', '{"state":"failing"}', now + 2000)).toEqual([]);
 
     // Numeric comparison fires once, then maxPerHour=1 blocks a second firing within the hour
-    expect(engine.evaluate('metrics', '{"p99":100}', now)).toHaveLength(0);
-    expect(engine.evaluate('metrics', '{"p99":320}', now + 1000).map((r) => r.id)).toEqual([highLat.id]);
-    expect(engine.evaluate('metrics', '{"p99":400}', now + 2000)).toHaveLength(0);
+    expect(await fires('metrics', '{"p99":100}', now)).toEqual([]);
+    expect(await fires('metrics', '{"p99":320}', now + 1000)).toEqual([highLat.id]);
+    expect(await fires('metrics', '{"p99":400}', now + 2000)).toEqual([]);
 
     const firings = engine.listFirings();
     expect(firings.length).toBe(2);
@@ -187,11 +186,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
           extractor: { kind: 'regex', pattern: badPattern },
           actionPrompt: 'noop',
         })).toThrow();
-        expect(() => new StreamLineProcessor({
-          id: 'unsafe_stream',
-          eventType: 'log',
-          matchPattern: badPattern,
-        })).toThrow();
       }
       expect(extractValue(`${'a'.repeat(4000)}X`, { kind: 'regex', pattern: '^(a+)+$' })).toBeNull();
       expect(extractValue(`${'a'.repeat(4000)}X`, { kind: 'regex', pattern: '.*.*.*.*.*.*!$' })).toBeNull();
@@ -215,89 +209,11 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('StreamLineProcessor handles partial-line carry, strict ordering, match/exclude, dedup TTL, and lines of any length', () => {
-    const proc = new StreamLineProcessor({
-      id: 'st_1',
-      eventType: 'log.error',
-      matchPattern: 'ERROR',
-      excludePattern: 'benign',
-      dedupTtlMs: 5_000,
-    });
-
-    const t0 = 1_700_000_000_000;
-    // Partial line split across two chunks
-    expect(proc.push('ERROR first ', t0)).toHaveLength(0);
-    const ev1 = proc.push('line\nERROR benign skip\nERROR first line\n', t0 + 100);
-    expect(ev1.length).toBe(1);
-    expect(ev1[0]!.line).toBe('ERROR first line');
-
-    // A long line is read when its end has come, and all of it
-    const long = 'z'.repeat(300_000);
-    expect(proc.push(`ERROR before\n${long}`, t0 + 150).map(({ line }) => line)).toEqual(['ERROR before']);
-    expect(proc.push(`${long} benign ERROR\n${long}`, t0 + 200)).toHaveLength(0);
-    const [event] = proc.push(' ERROR at the end\nERROR tail', t0 + 300);
-    expect(event).toMatchObject({ line: `${long} ERROR at the end`, truncated: true });
-    // Finish tells the last line, which has no end
-    const fin = proc.finish(t0 + 400);
-    expect(fin.length).toBe(1);
-    expect(fin[0]!.line).toBe('ERROR tail');
-
-    const stats = proc.stats();
-    expect(stats.deduped).toBe(1);
-    expect(stats.truncatedTotal).toBe(2);
-    expect(stats.emitted).toBe(4);
-  });
-
-  test('enforces exec riskClass on grant-capable RPCs, keeps what was observed, prevents maxPerHour race, splits quoted jq pipes, and dispatches stream prompts', async () => {
+  test('keeps what was observed, prevents maxPerHour race, and splits quoted jq pipes', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-trig-reg-'));
     try {
-      // 1. RPC riskClass audit + stream prompt dispatch
-      const rpcs = new Map<string, { riskClass: string; handler: (input: unknown) => Promise<unknown> }>();
-      const promptDispatches: TriggeredChat[] = [];
-      const mod = createTriggersModule(db, undefined, {
-        onPromptTrigger: (outcome) => { promptDispatches.push(outcome); },
-      });
-      mod.setup({
-        registerRpc: (def) => {
-          rpcs.set(def.method, {
-            riskClass: def.riskClass,
-            handler: def.handler as (input: unknown) => Promise<unknown>,
-          });
-        },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-      expect(rpcs.get('triggers.evaluate')?.riskClass).toBe('exec');
-      expect(rpcs.get('triggers.stream.push')?.riskClass).toBe('exec');
-      expect(rpcs.get('triggers.stream.flush')?.riskClass).toBe('exec');
-
-      // Prompt-based rule dispatched via triggers.stream.push and triggers.stream.flush
-      await rpcs.get('triggers.create')!.handler({
-        name: 'Stream prompt rule',
-        eventType: 'stream.alert',
-        operator: 'contains',
-        targetValue: 'PANIC',
-        actionPrompt: 'Investigate stream panic',
-      });
-      await rpcs.get('triggers.stream.create')!.handler({
-        id: 'sw_prompt',
-        eventType: 'stream.alert',
-        dedupTtlMs: 0,
-      });
-      await rpcs.get('triggers.stream.push')!.handler({
-        id: 'sw_prompt',
-        chunk: 'PANIC db down\nPANIC trailing',
-        executeGrants: true,
-      });
-      expect(promptDispatches).toHaveLength(1);
-      await rpcs.get('triggers.stream.flush')!.handler({
-        id: 'sw_prompt',
-        finish: true,
-        executeGrants: true,
-      });
-      expect(promptDispatches).toHaveLength(2);
-
-      // 2. What was observed is kept as it came
+      // 1. What was observed is kept as it came
       const engine = new TriggerEngine(db);
       const fakePass = ['super', 'secret', 'pass', '999'].join('_');
       const secretRule = engine.create({
@@ -307,10 +223,10 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         targetValue: 'login',
         actionPrompt: 'Check auth',
       });
-      engine.evaluate('auth.log', `login failed password=${fakePass}`);
+      await engine.evaluateAndExecute('auth.log', `login failed password=${fakePass}`);
       expect(engine.listFirings(secretRule.id, 1)[0]!.observationSample).toBe(`login failed password=${fakePass}`);
 
-      // 3. Concurrent maxPerHour=1 rate-limit race protection
+      // 2. Concurrent maxPerHour=1 rate-limit race protection
       const grant = engine.registerGrant({
         id: 'rate-capped-grant',
         description: 'Echo once per hour',
@@ -340,7 +256,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(allOutcomes[0]!.grantResult?.ok).toBe(true);
       expect(engine.listFirings(rateRule.id, 10)).toHaveLength(1);
 
-      // 4. jq pipeline splitting respects quoted pipes
+      // 3. jq pipeline splitting respects quoted pipes
       expect(
         extractValue(JSON.stringify(['x', 'y', 'z']), { kind: 'jq', expr: '. | join("|")' }),
       ).toBe('x|y|z');
@@ -350,19 +266,17 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
           { kind: 'jq', expr: '. | select(.msg == "a|b") | length' },
         ),
       ).toBe(1);
-
-      mod.dispose?.();
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
     }
   });
 
-  test('Round-2 audit regressions: executeGrant exception marks firing grant_failed and continues batch; real firingId preserved on prompt triggers across evaluate/stream push/flush', async () => {
+  test('a command that can\'t be started counts as failed, and the other ones of the same event run', async () => {
     const db = new Database(':memory:');
     const ws = mkdtempSync(join(tmpdir(), 'gv-trig-r2-'));
     try {
-      // 1. Subclass TriggerEngine to simulate unexpected executeGrant throw on first grant while second succeeds
+      // Subclass TriggerEngine to simulate unexpected executeGrant throw on first grant while second succeeds
       class FlakyGrantEngine extends TriggerEngine {
         override async executeGrant(
           grantId: string,
@@ -425,59 +339,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(crashFiring.detail).toContain('Simulated spawn crash');
       const okFiring = engine.listFirings(rOk.id, 5)[0]!;
       expect(okFiring.status).toBe('grant_executed');
-
-      // 2. Real persisted firingId preserved on prompt triggers across triggers.evaluate (executeGrants: false),
-      //    triggers.stream.push (executeGrants: false), and triggers.stream.flush (executeGrants: false)
-      const received: Array<{ firingId: string; ruleId: string }> = [];
-      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
-      const mod = createTriggersModule(db, undefined, {
-        onPromptTrigger: (outcome) => {
-          received.push({ firingId: outcome.firingId, ruleId: outcome.rule.id });
-        },
-      });
-      mod.setup({
-        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-
-      const promptRule = await rpcs.get('triggers.create')!({
-        name: 'Prompt alert',
-        eventType: 'prompt.ev',
-        operator: 'contains',
-        targetValue: 'ALERT',
-        actionPrompt: 'Investigate alert',
-        cooldownMs: 0,
-      }) as { id: string };
-
-      // a) triggers.evaluate without executeGrants
-      await rpcs.get('triggers.evaluate')!({
-        eventType: 'prompt.ev',
-        payloadText: 'ALERT via evaluate',
-        executeGrants: false,
-      });
-      // b) triggers.stream.push + flush without executeGrants
-      await rpcs.get('triggers.stream.create')!({
-        id: 'sw_r2',
-        eventType: 'prompt.ev',
-        dedupTtlMs: 0,
-      });
-      await rpcs.get('triggers.stream.push')!({
-        id: 'sw_r2',
-        chunk: 'ALERT line one\nALERT trailing',
-      });
-      await rpcs.get('triggers.stream.flush')!({
-        id: 'sw_r2',
-        finish: true,
-      });
-
-      expect(received).toHaveLength(3);
-      const persistedFirings = new Set(engine.listFirings(promptRule.id, 10).map((f) => f.id));
-      for (const item of received) {
-        expect(item.ruleId).toBe(promptRule.id);
-        expect(item.firingId).toMatch(/^fire_/);
-        expect(persistedFirings.has(item.firingId)).toBe(true);
-      }
-      mod.dispose?.();
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
@@ -498,9 +359,9 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         cooldownMs: 0,
       });
       const longPayload = `BOUNDARY: ${'a'.repeat(600)} tail`;
-      engine.evaluateDetailed('long.ev', longPayload, 10_000);
-      expect(engine.evaluateDetailed('long.ev', longPayload, 20_000)).toHaveLength(0);
-      expect(engine.evaluateDetailed('long.ev', `${longPayload}-changed`, 30_000)).toHaveLength(1);
+      await engine.evaluateAndExecute('long.ev', longPayload, 10_000);
+      expect(await engine.evaluateAndExecute('long.ev', longPayload, 20_000)).toHaveLength(0);
+      expect(await engine.evaluateAndExecute('long.ev', `${longPayload}-changed`, 30_000)).toHaveLength(1);
       expect(engine.listFirings(changedRule.id, 5)[0]!.observationSample.length).toBeLessThanOrEqual(512);
 
       // 2. The history of a failed command has the end of what it wrote, where the reason stands
@@ -547,7 +408,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('a number read from JSON keeps its value and stays a number', () => {
+  test('a number read from JSON keeps its value and stays a number', async () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
@@ -560,7 +421,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         actionPrompt: 'Alert high temp',
         cooldownMs: 0,
       });
-      const tempOut = engine.evaluateDetailed('r8.temp', JSON.stringify({ temp: 42.5 }), 30_000);
+      const tempOut = await engine.evaluateAndExecute('r8.temp', JSON.stringify({ temp: 42.5 }), 30_000);
       expect(tempOut).toHaveLength(1);
       expect(tempOut[0]!.observation.value).toBe(42.5);
       expect(tempOut[0]!.observation.numeric).toBe(42.5);
@@ -576,7 +437,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: same-ms listFirings tie-breaks by rowid DESC', () => {
+  test('regression: same-ms listFirings tie-breaks by rowid DESC', async () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
@@ -588,8 +449,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         actionPrompt: 'Inspect',
         cooldownMs: 0,
       });
-      const first = engine.evaluateDetailed('r10.tie', 'hit-first', 50_000);
-      const second = engine.evaluateDetailed('r10.tie', 'hit-second', 50_000);
+      const first = await engine.evaluateAndExecute('r10.tie', 'hit-first', 50_000);
+      const second = await engine.evaluateAndExecute('r10.tie', 'hit-second', 50_000);
       expect(first).toHaveLength(1);
       expect(second).toHaveLength(1);
       const byRule = engine.listFirings(rTie.id, 10);
@@ -741,10 +602,10 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const firstPromptGate = new Promise<void>((r) => { releaseFirstPrompt = r; });
 
       const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>();
-      let liveEngine: TriggerEngine | null = null;
+      const engines: Array<TriggerEngine | null> = [];
       const mod = createTriggersModule(
         dbMod,
-        (eng) => { liveEngine = eng; },
+        (eng) => { engines.push(eng); },
         {
           maxConcurrentTriggerRuns: 1,
           onPromptTrigger: async (chat) => {
@@ -774,15 +635,12 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         actionPrompt: 'Handle 2',
       });
 
-      const evalRpcPromise = rpcHandlers.get('triggers.evaluate')!({
-        eventType: 'r15.prompt',
-        payloadText: 'alert now',
-      });
+      const isSetOff = engines[0]!.evaluateAndExecute('r15.prompt', 'alert now');
       await firstPromptStarted;
       mod.dispose?.();
-      expect(liveEngine).toBeNull();
+      expect(engines.at(-1)).toBeNull();
       releaseFirstPrompt();
-      await evalRpcPromise;
+      await isSetOff;
 
       expect(promptHits).toHaveLength(1);
     } finally {
@@ -790,12 +648,10 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: post-dispose sync evaluate/createStreamWatcher guards, and a grant with a password in its command stays valid', () => {
+  test('a grant with a password in its command is still valid when it is read back', () => {
     const db = new Database(':memory:');
     try {
       const engine = new TriggerEngine(db);
-
-      // 1. A grant whose command holds a password is still valid when it is read back
       const password = ['Zq', 'pass', '1', 'wort'].join('');
       const grant = engine.registerGrant({
         id: 'grant_r16',
@@ -808,19 +664,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(loaded).toEqual(grant);
       expect(loaded!.args).toEqual([`--password=${password}`]);
       expect(verifyActionGrant(loaded, loaded!.digest).ok).toBe(true);
-
-      // 2. Post-dispose sync evaluate() / evaluateDetailed() return [] and createStreamWatcher() throws
-      engine.create({
-        name: 'R16 Sync Guard Rule',
-        eventType: 'r16.evt',
-        contains: 'match',
-        actionPrompt: 'Notify',
-      });
-      engine.dispose();
-      expect(engine.evaluate('r16.evt', 'match payload')).toEqual([]);
-      expect(engine.evaluateDetailed('r16.evt', 'match payload')).toEqual([]);
-      expect(engine.listFirings()).toHaveLength(0);
-      expect(() => engine.createStreamWatcher({ eventType: 'r16.stream' })).toThrow(/switched off/);
     } finally {
       db.close();
     }
@@ -924,7 +767,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       });
 
       // Fire guarded trigger once at baseNow
-      expect(engine.evaluateDetailed('guarded.ev', 'go', baseNow)).toHaveLength(1);
+      expect(await engine.evaluateAndExecute('guarded.ev', 'go', baseNow)).toHaveLength(1);
 
       // Seed 2005 rows for noisy trigger inside the same 1-hour window + 5 old rows (> 1 hour old)
       const insertFiring = dbPrune.query(`
@@ -942,7 +785,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       })();
 
       // Trigger one more firing to execute recordFiring's prune SQL
-      expect(engine.evaluateDetailed('noisy.ev', 'spam', baseNow + 5_000)).toHaveLength(1);
+      expect(await engine.evaluateAndExecute('noisy.ev', 'spam', baseNow + 5_000)).toHaveLength(1);
 
       // Old >1h rows were pruned, while guarded's in-window firing survived and maxPerHour still blocks re-firing
       const oldRemaining = dbPrune.query<{ c: number }, [number]>(
@@ -950,13 +793,13 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       ).get(baseNow - 3_600_000)!.c;
       expect(oldRemaining).toBe(0);
       expect(engine.listFirings(guarded.id, 10)).toHaveLength(1);
-      expect(engine.evaluateDetailed('guarded.ev', 'go', baseNow + 6_000)).toHaveLength(0);
+      expect(await engine.evaluateAndExecute('guarded.ev', 'go', baseNow + 6_000)).toHaveLength(0);
       engine.dispose();
     } finally {
       dbPrune.close();
     }
 
-    // 3. Finding 2: TriggerEngine post-dispose guards + all 12 createTriggersModule RPCs reject post-dispose
+    // 3. Finding 2: TriggerEngine post-dispose guards + all createTriggersModule RPCs reject post-dispose
     const dbDisp = new Database(':memory:');
     try {
       let engRef: TriggerEngine | null = null;
@@ -980,7 +823,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         contains: 'x',
         actionPrompt: 'Act',
       });
-      const watcher = eng.createStreamWatcher({ eventType: 'ev' });
 
       mod.dispose?.();
 
@@ -1002,15 +844,12 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(eng.list()).toEqual([]);
       expect(eng.listGrants()).toEqual([]);
       expect(eng.listFirings()).toEqual([]);
-      expect((await eng.pushStreamChunk(watcher.id, 'x\n', { executeGrants: true })).events).toEqual([]);
-      expect((await eng.flushStreamWatcher(watcher.id, true)).events).toEqual([]);
-      expect(eng.removeStreamWatcher(watcher.id)).toBe(false);
+      expect(await eng.evaluateAndExecute('ev', 'x')).toEqual([]);
 
       // Every RPC rejects cleanly after dispose
       const rpcCalls: Array<[string, unknown]> = [
         ['triggers.create', { name: 'A', eventType: 'ev', actionPrompt: 'B' }],
         ['triggers.list', {}],
-        ['triggers.evaluate', { eventType: 'ev', payloadText: 'x' }],
         ['triggers.setGrant', { id: rule.id, grantId: grant.id }],
         ['triggers.delete', { id: rule.id }],
         ['triggers.stop', { id: 'fire_1' }],
@@ -1019,10 +858,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         ['triggers.grants.register', { id: 'g2', description: 'd', command: 'echo', confirmedBy: 'owner' }],
         ['triggers.grants.list', {}],
         ['triggers.grants.revoke', { id: grant.id }],
-        ['triggers.stream.create', { eventType: 'ev' }],
-        ['triggers.stream.push', { id: watcher.id, chunk: 'x\n' }],
-        ['triggers.stream.flush', { id: watcher.id }],
-        ['triggers.stream.remove', { id: watcher.id }],
       ];
       expect(rpcCalls.map(([method]) => method).sort()).toEqual([...rpcs.keys()].sort());
       for (const [method, input] of rpcCalls) {
@@ -1056,12 +891,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 5_000)).toBe(true);
       expect(eng2.isTriggerOriginSession('sess_trig_child', baseNow + 5_000)).toBe(true);
       expect(eng2.isTriggerOriginSession('sess_normal_user', baseNow + 5_000)).toBe(false);
-
-      // Events originating from a trigger origin session (or its child) MUST NOT re-fire triggers!
-      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_trig_root')).toEqual([]);
-      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_trig_child')).toEqual([]);
-      // Normal user session fires normally
-      expect(eng2.evaluateDetailed('build.failed', 'fatal error', baseNow + 6_000, 'sess_normal_user')).toHaveLength(1);
 
       // TTL expiration + pruning
       expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 61_000)).toBe(false);

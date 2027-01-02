@@ -5,14 +5,18 @@
 import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, firstChars, listedProjects, splitCommandLine } from '@goodvibes/contracts';
 import {
+  commandFolderText,
   commandOfTrigger,
   isFailedFiring,
+  placeOfWords,
+  savedCommandText,
   TRIGGER_EVENTS,
   triggerCommandLine,
   triggerEventText,
   triggerFiringNote,
   triggerFiringText,
   triggerText,
+  triggerWhenText,
   type ListedTrigger,
   type TriggerCommand,
   type TriggerFiring,
@@ -234,7 +238,7 @@ class TriggerScreen extends PagesScreen<Page> {
     }
     const back = this.backFromHere(isSure ? 2 : 1);
     this.work('Saving', async () => {
-      await this.call('triggers.grants.register', {
+      const saved = await this.client.call<TriggerCommand>('triggers.grants.register', {
         id,
         description,
         command,
@@ -246,7 +250,7 @@ class TriggerScreen extends PagesScreen<Page> {
       if (this.typedCommand === typedCommand) this.typedCommand = NEW_COMMAND;
       back();
       await this.load();
-      return same ? 'Replaced the command' : 'Added the command';
+      return { said: savedCommandText(saved, same !== undefined), isPartly: saved.isFolderMissing === true };
     });
   }
 
@@ -326,12 +330,12 @@ class TriggerScreen extends PagesScreen<Page> {
           : problem === undefined ? [{ text: 'Loading…' }] : []),
       ],
       rows: [
-        { id: 'new', label: 'New trigger', run: () => this.openNew() },
+        ...(this.mayDoEverything ? [{ id: 'new', label: 'New trigger', run: () => this.openNew() }] : []),
         ...headed(triggers?.length === 1 ? '1 trigger' : `${triggers?.length ?? 0} triggers`, (triggers ?? []).map((trigger): Row => ({
           id: trigger.id,
           label: trigger.name,
           right: nowText(trigger),
-          detail: `${triggerEventText(trigger.eventType)}: ${firstChars(triggerText(trigger, this.commands), ROW_CHARS)}`,
+          detail: firstChars(`${triggerWhenText(trigger)}: ${triggerText(trigger, this.commands)}`, ROW_CHARS),
           run: () => this.openTrigger(trigger.id),
         }))),
         ...(this.commands ? headed('What they can run', [{
@@ -362,7 +366,10 @@ class TriggerScreen extends PagesScreen<Page> {
           run: () => this.open({ at: 'event' }, Object.keys(TRIGGER_EVENTS).indexOf(typed.eventType)),
         },
         this.field(
-          { id: 'contains', label: 'Only if these words occur', value: typed.contains, help: 'Leave it empty for every time.', whenEmpty: 'every time' },
+          {
+            id: 'contains', label: `Only if these words occur in ${placeOfWords(typed.eventType)}`, value: typed.contains,
+            help: 'Leave it empty for every time.', whenEmpty: 'every time',
+          },
           (contains) => this.fill({ contains }),
         ),
         {
@@ -449,11 +456,12 @@ class TriggerScreen extends PagesScreen<Page> {
       title: 'Commands for triggers',
       lines: [{ text: 'A trigger can run a command instead of asking the agent.' }],
       rows: [
-        { id: 'new command', label: 'New command', run: () => this.openNewCommand() },
+        ...(this.mayDoEverything ? [{ id: 'new command', label: 'New command', run: () => this.openNewCommand() }] : []),
         ...headed(commands.length === 1 ? '1 command' : `${commands.length} commands`, commands.map((command): Row => ({
           id: `command ${command.id}`,
           label: command.id,
-          detail: triggerCommandLine(command),
+          detail: `${firstChars(triggerCommandLine(command), ROW_CHARS)}. ${commandFolderText(command)}`,
+          ...(command.isFolderMissing ? { right: 'its folder isn\'t there', isDanger: true } : {}),
           run: () => this.open({ at: 'command', commandId: command.id }),
         }))),
       ],
@@ -479,10 +487,10 @@ class TriggerScreen extends PagesScreen<Page> {
       lines: [
         { text: command.description },
         { text: `It runs ${line}` },
-        { text: command.cwd ? `In the folder ${command.cwd}` : 'In the folder of the project' },
+        { text: commandFolderText(command), ...(command.isFolderMissing ? { isWarning: true } : {}) },
         { text: users.length > 0 ? `Triggers that run it: ${users.join(', ')}` : 'No trigger runs it.' },
       ],
-      rows: [{ id: 'take back', label: 'Take it back…', isDanger: true, run: () => this.open({ at: 'take back', commandId }) }],
+      rows: this.mayDoEverything ? [{ id: 'take back', label: 'Take it back…', isDanger: true, run: () => this.open({ at: 'take back', commandId }) }] : [],
     };
   }
 
@@ -497,7 +505,7 @@ class TriggerScreen extends PagesScreen<Page> {
         this.field({ id: 'id', label: 'Short name', value: typed.id, help: 'Such as lint-check.' }, (id) => put({ id })),
         this.field({ id: 'description', label: 'What it does', value: typed.description }, (description) => put({ description })),
         this.field({ id: 'line', label: 'Command', value: typed.line, help: 'The program and what it is given, such as: bun run lint' }, (line) => put({ line })),
-        this.field({ id: 'folder', label: 'Folder', value: typed.folder, help: 'If it is not that of the project.', whenEmpty: 'that of the project' }, (folder) => put({ folder })),
+        this.field({ id: 'folder', label: 'Folder', value: typed.folder, help: 'If it is not that of the project, such as tools for a folder in it, or ~/scripts.', whenEmpty: 'that of the project' }, (folder) => put({ folder })),
         ...(isWhole ? [{ id: 'save', label: 'Add it', decides: true, run: () => this.saveCommand() }] : []),
       ],
     };
@@ -508,30 +516,39 @@ class TriggerScreen extends PagesScreen<Page> {
     const trigger = this.triggers?.find((one) => one.id === id);
     if (!trigger) return [];
     const { running = [], waiting = 0 } = trigger;
+    const { mayDoEverything } = this;
     return [
-      ...headed('Runs now', running.map((command) => ({
-        id: `stop ${command.id}`, label: 'Stop its command', right: `since ${timeText(command.startedAt)}`, isDanger: true, decides: true, run: () => this.stop(command.id),
+      ...headed('Runs now', running.map(({ id: commandId, startedAt }) => ({
+        id: `stop ${commandId}`,
+        right: `since ${timeText(startedAt)}`,
+        ...(mayDoEverything ? { label: 'Stop its command', isDanger: true, decides: true, run: () => this.stop(commandId) } : { label: 'Its command' }),
       }))),
       ...(waiting > 0
-        ? headed('Waits for a free place', [{ id: 'waiting', label: 'Do not run what waits', right: String(waiting), isDanger: true, decides: true, run: () => this.takeOutWaiting(id) }])
+        ? headed('Waits for a free place', [{
+          id: 'waiting',
+          right: String(waiting),
+          ...(mayDoEverything ? { label: 'Do not run what waits', isDanger: true, decides: true, run: () => this.takeOutWaiting(id) } : { label: waiting === 1 ? 'A run' : 'Runs' }),
+        }])
         : []),
       ...headed('This trigger', [
         { id: 'does', label: 'What it does', detail: firstChars(triggerText(trigger, this.commands), ROW_CHARS), run: () => this.open({ at: 'does', id }) },
-        { id: 'action', label: 'Let it do something else…', run: () => this.open({ at: 'action', id }) },
-        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', id }) },
+        ...(mayDoEverything ? [
+          { id: 'action', label: 'Let it do something else…', run: () => this.open({ at: 'action', id }) },
+          { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete', id }) },
+        ] : []),
       ]),
     ];
   }
 
   private triggerView(trigger: ListedTrigger): View {
-    const { id, name, eventType, projectId, grantId } = trigger;
+    const { id, name, projectId, grantId } = trigger;
     const { rows, total = 0, problem } = this.history ?? {};
     const project = this.client.getState().projects.find((one) => one.id === projectId)?.name;
     const runsNothing = grantId !== undefined && this.commands !== undefined && !commandOfTrigger(trigger, this.commands);
     return {
       title: name,
       lines: [
-        { text: `${triggerEventText(eventType)}. It runs in ${project ?? (projectId === undefined ? 'the project of the event' : 'a project that is gone')}.` },
+        { text: `${triggerWhenText(trigger)}. It runs in ${project ?? (projectId === undefined ? 'the project of the event' : 'a project that is gone')}.` },
         ...(runsNothing ? [{ text: triggerText(trigger, this.commands), isWarning: true }] : []),
         ...(problem === undefined ? [] : [{ text: whyNotDone('What it did could not be loaded', problem), isWarning: true }]),
         ...(rows ? (total === 0 ? [{ text: 'It has not run yet.' }] : []) : problem === undefined ? [{ text: 'What it did is loading…' }] : []),

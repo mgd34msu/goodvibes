@@ -5,7 +5,7 @@ import type { PatternHeader } from './decision.ts';
 export type { PatternHeader } from './decision.ts';
 
 /** What issues calls, as the decision log names it. */
-export type PatternName = 'battery' | 'rerank' | 'fidelity' | 'select' | 'composite';
+export type PatternName = 'battery' | 'rerank' | 'fidelity' | 'composite';
 
 export interface CallOptions {
   readonly signal?: AbortSignal;

@@ -26,8 +26,8 @@ describe('a deletion names the actual path', () => {
       `python3 - <<'EOF'\nimport glob, os\nfor p in glob.glob('*.log'): os.remove(p)\nEOF`, "echo 'import os; os.remove(x)' | python3",
       `python3 -c "from pathlib import Path; (Path('a') / b).unlink()"`, `python3 -c "import os; os.system('rm -rf ' + d)"`,
       `node -e "require('fs').rmSync(process.env.D, { recursive: true })"`, `bun -e 'await Bun.file("a" + b).delete()'`,
-      // Nobody can tell which function that is, and a trap for the end runs in the folder of the end.
-      'clean() { rm *.log; }; "$DO"', 'trap "rm a.log" EXIT; cd "$X"; ls',
+      // Nobody can tell which function that is.
+      'clean() { rm *.log; }; "$DO"', 'trap \'cd "$Y"; rm a.log\' EXIT; cd "$X"; ls',
       "perl -e 'unlink glob(\"*.log\")'", "ruby -e 'Dir[\"*.log\"].each { |f| File.delete(f) }'", "bash <<'EOF'\nrm *.log\nEOF",
       // A shell carries out the lines before a quote that is never closed, and all of a long command.
       'rm -rf *\necho "it is', `${'echo a\n'.repeat(5_000)}rm -rf *`, `python3 -c "import os\n${'os.remove(\'a\')\n'.repeat(1_200)}os.remove(x)"`,
@@ -65,7 +65,8 @@ describe('a deletion names the actual path', () => {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision, command).toMatchObject({ action: 'allow', deletes: paths });
     }
-    for (const command of ['ls *', 'clean() { rm *.log; }; echo done', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
+    // A clean-up runs in the folder of the end. Where nobody can name that, no path is shown, not one in another folder.
+    for (const command of ['trap "rm a.log" EXIT; cd "$X"; ls', "cd \"$X\"; bash <<'EOF'\nrm a.log\nEOF", 'ls *', 'clean() { rm *.log; }; echo done', 'cp dist/* out/', 'bun run clean', 'git rm --cached *.txt', 'git clean -ndx', 'git worktree remove --force "$WT"', 'git worktree remove -f wt-1', 'git commit -m "drop rm -rf $X"']) {
       const decision = await judge(gate, command, 'just-vibes');
       expect(decision.action, command).toBe('allow');
       expect(decision).not.toHaveProperty('deletes');

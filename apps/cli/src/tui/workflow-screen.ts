@@ -1,6 +1,6 @@
 /** A workflow as pages of the terminal app, opened from their list: starting it, its steps, its runs with what they wait for, and the question before it is deleted. */
-import { stateWords } from '@goodvibes/client-runtime';
-import { aboutDeletingWorkflow, DATE_LANGUAGE, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
+import { stateWords, STEP_ANSWERED_ELSEWHERE } from '@goodvibes/client-runtime';
+import { aboutDeletingWorkflow, DATE_LANGUAGE, firstChars, mayCall, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
@@ -50,8 +50,6 @@ type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeMod
 const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['running', 'waiting_approval', 'interrupted']);
 const ROW_CHARS = 200;
 const KINDS: Readonly<Record<string, string>> = { tool: 'a tool runs', approval: 'you decide' };
-/** Rows of the first page above its runs. */
-const ABOVE_RUNS = 3;
 
 const timeOf = (at: number): string => new Date(at).toLocaleString(DATE_LANGUAGE);
 const wordsOf = ({ status, waitsOn, pendingApprovals = [] }: WorkflowRun): string => (
@@ -99,7 +97,17 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   private showRuns(): boolean {
     const { path, selectedIndex } = this.screen;
     const at = path.length === 1 ? selectedIndex : path[0]!.selectedIndex;
-    return this.follow((page) => page.at === 'workflow', at < ABOVE_RUNS ? at : ABOVE_RUNS + this.runs.selectedIndex);
+    const above = this.rowsAbove.length;
+    return this.follow((page) => page.at === 'workflow', at < above ? at : above + this.runs.selectedIndex);
+  }
+
+  /** The rows of the first page above its runs. */
+  private get rowsAbove(): readonly Row[] {
+    return [
+      ...(mayCall(this.client.getState().rights, 'workflows.start') ? [{ id: 'start', label: 'Run it now', decides: true, run: () => this.start() }] : []),
+      { id: 'steps', label: 'Steps', right: String(this.workflow?.steps.length ?? 0), run: () => this.open({ at: 'steps' }) },
+      ...(this.mayDoEverything ? [{ id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.askToDelete() }] : []),
+    ];
   }
 
   begin(): void {
@@ -179,7 +187,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   }
 
   protected override selected(page: WorkflowPage, index: number): void {
-    if (page.at === 'workflow') this.runs.select(index - ABOVE_RUNS);
+    if (page.at === 'workflow') this.runs.select(index - this.rowsAbove.length);
   }
 
   protected view(page: WorkflowPage): View {
@@ -215,7 +223,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
     }
   }
 
-  private workflowView({ name, steps }: ListedWorkflow): View {
+  private workflowView({ name }: ListedWorkflow): View {
     const { rows, total, problem } = this.runs;
     const { right } = this.list.items.find(({ id }) => id === this.id) ?? {};
     return {
@@ -228,9 +236,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
       ],
       rowsToCome: total - (rows?.length ?? 0),
       rows: [
-        { id: 'start', label: 'Run it now', decides: true, run: () => this.start() },
-        { id: 'steps', label: 'Steps', right: String(steps.length), run: () => this.open({ at: 'steps' }) },
-        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.askToDelete() },
+        ...this.rowsAbove,
         ...headed(`${total === 1 ? '1 run' : `${total.toLocaleString()} runs`}, the newest ${RUNS_KEPT} are kept`, (rows ?? []).map((run): Row => {
           const failed = run.results?.find(({ status, error }) => status === 'failed' && error);
           return {
@@ -292,9 +298,9 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
     const { choices = [] } = asked;
     return {
       title: asked.stepName,
-      lines: [],
+      lines: this.mayDoEverything ? [] : [{ text: STEP_ANSWERED_ELSEWHERE }],
       written: { text: asked.prompt },
-      rows: [
+      rows: !this.mayDoEverything ? [] : [
         ...(choices.length > 0
           ? headed('Approve the step with', choices.map((choice, at) => ({ id: `choice ${at}`, label: choice, decides: true, run: () => this.answer(runId, asked, 'approve', choice) })))
           : [{ id: 'approve', label: 'Approve the step', decides: true, run: () => this.answer(runId, asked, 'approve') }]),

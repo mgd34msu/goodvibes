@@ -38,6 +38,8 @@ export interface DeletionRequest {
   readonly inlineCode: readonly Code[];
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly cwd: string;
+  /** Nobody can name the folder it starts in: `cwd` is the last one that was known, and paths that count from there are left out. */
+  readonly isFolderUnknown?: boolean | undefined;
 }
 
 const DELETERS: ReadonlySet<string> = new Set(['rm', 'rmdir', 'unlink', 'shred']);
@@ -115,6 +117,8 @@ const pathOf = (operand: Operand): string =>
 interface Folder {
   readonly cwd: string;
   readonly isKnown: boolean;
+  /** Where a text starts that runs later or in another program, such as what `trap … EXIT` sets. That isn't sent back: no path is shown for it. */
+  readonly isStart?: boolean | undefined;
 }
 
 interface Machine {
@@ -133,6 +137,7 @@ export function fullPath(cwd: string, value: string, homeDir: string): string {
 /** Which paths an action deletes, and why it is sent back when it doesn't say. */
 export function findDeletions(req: DeletionRequest): Deletions {
   const homeDir = process.env['HOME']?.trim() || homedir();
+  const startsIn: Folder = { cwd: req.cwd, isKnown: !req.isFolderUnknown };
   const paths = new Set<string>();
   let refused: string | undefined;
   let rootOrHome = false;
@@ -142,18 +147,20 @@ export function findDeletions(req: DeletionRequest): Deletions {
     refused ??= ROOT_OR_HOME;
   };
 
-  const named = (operands: readonly Operand[], { cwd, isKnown }: Folder, machine?: Machine): void => {
+  const named = (operands: readonly Operand[], { cwd, isKnown, isStart }: Folder, machine?: Machine): void => {
     for (const operand of operands) {
       const path = pathOf(operand);
       if (!machine && isCatastrophicRmTargetPath(operand.word?.built ? operand.value : path, cwd, homeDir)) rootOrHome = true;
       const isFull = /^(?:\/|~(?:\/|$))/.test(path);
-      const problem = unnamed(operand) ?? (isKnown || isFull ? undefined : isInUnknownFolder(operand.value));
+      const problem = unnamed(operand) ?? (isKnown || isFull || isStart ? undefined : isInUnknownFolder(operand.value));
       if (problem) refused ??= problem;
+      else if (!isKnown && !isFull) continue;
       else if (!machine) paths.add(fullPath(cwd, path, homeDir));
       else paths.add(`${machine.name}:${cwd === machine.cwd || isFull ? operand.value : join(cwd, path)}`);
     }
   };
-  const folderOf = (prog: WalkedProgram): Folder => ({ cwd: prog.cwd, isKnown: !prog.cwdOpaque });
+  const startsUnknown = new Set<WalkedProgram>();
+  const folderOf = (prog: WalkedProgram): Folder => ({ cwd: prog.cwd, isKnown: !prog.cwdOpaque, isStart: startsUnknown.has(prog) });
 
   const readGit = (prog: WalkedProgram, machine?: Machine): void => {
     const shellIn = folderOf(prog);
@@ -163,17 +170,19 @@ export function findDeletions(req: DeletionRequest): Deletions {
       const { value, word } = operand;
       const known = word?.built ? /^\$(?:\{(?:HOME|PWD)\}|(?:HOME|PWD))(?=\/[^$`*?[{]*$|$)/.exec(value)?.[0] : undefined;
       if (known) {
-        const at = known.includes('HOME') ? { cwd: home, isKnown: true } : shellIn;
-        return { cwd: join(at.cwd, value.slice(known.length)), isKnown: at.isKnown };
+        const at: Folder = known.includes('HOME') ? { cwd: home, isKnown: true } : shellIn;
+        return { ...at, cwd: join(at.cwd, value.slice(known.length)) };
       }
       if (unnamed(operand) !== undefined || (!word && /[$`]/.test(value))) return { cwd: from.cwd, isKnown: false };
       if (startsAtHome(operand)) return { cwd: join(home, value.slice(1)), isKnown: true };
-      return isAbsolute(value) ? { cwd: value, isKnown: true } : { cwd: join(from.cwd, value), isKnown: from.isKnown };
+      return isAbsolute(value) ? { cwd: value, isKnown: true } : { ...from, cwd: join(from.cwd, value) };
     };
     /** Git counts paths from where it works, or from the top of a work tree that is somewhere else. */
     const countsFrom = (works: Folder, workTree: Operand): Folder => {
       const top = goTo(works, workTree);
-      if (!top.isKnown || !works.isKnown) return { cwd: top.cwd, isKnown: false };
+      if (!top.isKnown || !works.isKnown) {
+        return { cwd: top.cwd, isKnown: false, isStart: [top, works].every((folder) => folder.isKnown || folder.isStart) };
+      }
       const real = ({ cwd }: Folder): string => (machine ? cwd : resolvePathFollowSymlinks('/', cwd));
       return isPathAtOrInside(real(works), real(top)) ? works : top;
     };
@@ -222,7 +231,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
 
   /** A command handed to another machine or a container as text. */
   const readElsewhere = (command: string, name: string): void => {
-    if (mayDelete(command)) readCommand(command, '/', { name, cwd: '/' });
+    if (mayDelete(command)) readCommand(command, { cwd: '/', isKnown: true }, { name, cwd: '/' });
   };
 
   const readRemote = (prog: WalkedProgram): void => {
@@ -247,8 +256,8 @@ export function findDeletions(req: DeletionRequest): Deletions {
     if (at < 0) return;
     readElsewhere(hereText(prog.redirects) ?? '', prog.program);
     // A container that is started can have this folder in it, one that runs already has its own.
-    const isKnown = prog.args[started] === 'exec' || !prog.cwdOpaque;
-    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), { cwd: '/', isKnown }, { name: prog.program, cwd: '/' });
+    const from: Folder = prog.args[started] === 'exec' ? { cwd: '/', isKnown: true } : { ...folderOf(prog), cwd: '/' };
+    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), from, { name: prog.program, cwd: '/' });
     else readElsewhere(prog.args.slice(at + 1).find((a) => !a.startsWith('-')) ?? '', prog.program);
   };
 
@@ -271,7 +280,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
       if (at < 0) return;
       const given = hereText(prog.redirects);
       const command = prog.words.slice(at + 1).map((word) => word.raw).join(' ');
-      readCommand(given === undefined ? command : `${command} <<'GIVEN_CODE'\n${given}\nGIVEN_CODE`, prog.cwd, machine);
+      readCommand(given === undefined ? command : `${command} <<'GIVEN_CODE'\n${given}\nGIVEN_CODE`, folderOf(prog), machine);
     }
   };
 
@@ -284,48 +293,49 @@ export function findDeletions(req: DeletionRequest): Deletions {
         (/^~\/*$/.test(word?.raw ?? '') || (value.startsWith('/') && !unnamed({ value, word }))) && places.has(fullPath('/', value, homeDir))));
   };
 
-  const readCode = ({ language, code }: Code, startsIn: string, isFolderKnown: boolean): void => {
+  const readCode = ({ language, code }: Code, startsIn: Folder): void => {
     if (!mayDelete(code)) return;
     if (/\brm\b/.test(code) && commandsStartedBy(code, language, homeDir).some((command) => /\brm\b/.test(command) && deletesEverything(command))) refuseEverything();
     const { found, folder } = deletionsInCode(code, language);
-    const cwd = resolve(startsIn, folder ?? '');
-    const isKnown = folder !== null && (isFolderKnown || isAbsolute(folder ?? ''));
+    const cwd = resolve(startsIn.cwd, folder ?? '');
+    const isKnown = folder !== null && (startsIn.isKnown || isAbsolute(folder ?? ''));
     for (const deletion of found) {
       if ('isTooMuch' in deletion) {
         refused ??= TOO_MUCH;
       } else if ('unnamed' in deletion) {
         refused ??= deletion.unnamed ? isUnknown(deletion.unnamed) : HIDDEN;
       } else if ('command' in deletion) {
-        const inside = findDeletions({ commands: [deletion.command], inlineCode: [], cwd });
+        const inside = findDeletions({ commands: [deletion.command], inlineCode: [], cwd, isFolderUnknown: !isKnown });
         if (inside.refused !== undefined) refused ??= deletion.asWritten ? isUnknown(deletion.asWritten) : inside.refused;
         if (inside.refused === undefined ? inside.rootOrHome : inside.isNeverRun && !deletion.asWritten) refuseEverything();
         for (const path of inside.paths) paths.add(path);
       } else if (isCatastrophicRmTargetPath(deletion.path, cwd, homeDir)) {
         refuseEverything();
       } else if (!isKnown && !/^[/~]/.test(deletion.path)) {
-        refused ??= isInUnknownFolder(deletion.path);
+        if (folder === null || !startsIn.isStart) refused ??= isInUnknownFolder(deletion.path);
       } else {
         paths.add(fullPath(cwd, deletion.path, homeDir));
       }
     }
     for (const command of inspectInlineCode(code).commands) {
-      if (mayDelete(command)) readCommand(command, cwd);
+      if (mayDelete(command)) readCommand(command, { cwd, isKnown });
     }
   };
 
   // What a script or a build command deletes is not looked at: only what this command itself says.
-  const readCommand = (command: string, cwd: string, machine?: Machine): void => {
-    const how = { cwd, readScripts: false };
+  const readCommand = (command: string, from: Folder, machine?: Machine): void => {
+    const how = { cwd: from.cwd, isFolderUnknown: !from.isKnown, readScripts: false };
     const short = walkShellCommand(command, how);
     const { tooDeep, carriedOut } = short.isCutShort ? walkShellCommand(command, { ...how, isToItsEnd: true }) : short;
+    for (const prog of carriedOut.startsUnknown) startsUnknown.add(prog);
     for (const prog of carriedOut.programs) readProgram(prog, machine);
     if (tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
     for (const code of carriedOut.codes) {
-      const folder = code.by?.cwd ?? cwd;
+      const folder = code.by ? folderOf(code.by) : from;
       if (code.language === 'shell') {
         if (mayDelete(code.code)) readCommand(code.code, folder, machine);
       } else if (!machine) {
-        readCode(code, folder, !code.by?.cwdOpaque);
+        readCode(code, folder);
       }
     }
   };
@@ -349,9 +359,9 @@ export function findDeletions(req: DeletionRequest): Deletions {
   };
 
   for (const command of req.commands) {
-    if (mayDelete(command)) readCommand(command, req.cwd);
+    if (mayDelete(command)) readCommand(command, startsIn);
   }
-  for (const code of req.inlineCode) readCode(code, req.cwd, true);
+  for (const code of req.inlineCode) readCode(code, startsIn);
   if (req.rawInput) readFileOps(req.rawInput, 0);
   return { refused, rootOrHome, isNeverRun, paths: [...paths] };
 }

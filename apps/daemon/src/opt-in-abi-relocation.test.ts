@@ -12,7 +12,7 @@ import {
 import { EventSink, ModuleRegistry } from '@goodvibes/kernel';
 import { createChannelsModule } from '@goodvibes/mod-channels';
 import { CiWatchService, createCiWatchModule } from '@goodvibes/mod-ci-watch';
-import { createSchedulesModule } from '@goodvibes/mod-schedules';
+import { createSchedulesModule, type ScheduleTicker } from '@goodvibes/mod-schedules';
 import { createSkillsModule } from '@goodvibes/mod-skills';
 import { createTriggersModule } from '@goodvibes/mod-triggers';
 import { createWorkflowsModule } from '@goodvibes/mod-workflows';
@@ -346,14 +346,20 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
     };
 
     try {
-      const schedMod = createSchedulesModule(db);
+      const tickers: ScheduleTicker[] = [];
+      const began = Promise.withResolvers<void>();
+      const schedMod = createSchedulesModule(db, {
+        onDue: () => began.resolve(),
+        onTickerReady: (ticker) => { if (ticker) tickers.push(ticker); },
+      });
       await schedMod.setup(makeCtx('mod-schedules'));
       const sched = await rpcs.get('schedules.create')!({
-        name: 'Daily backup',
-        cron: '0 2 * * *',
+        name: 'Backup',
+        cron: '* * * * *',
         prompt: 'Run backup',
       }) as { readonly id: string };
-      await rpcs.get('schedules.markRun')!({ id: sched.id });
+      tickers[0]!.tickOnce();
+      await began.promise;
       expect(published.some((e) => e.type === 'fleet.upserted' && e.node.id === `svc_schedule_${sched.id}`)).toBe(true);
       await schedMod.dispose?.();
 

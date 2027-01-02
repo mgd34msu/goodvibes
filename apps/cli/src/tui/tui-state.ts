@@ -1323,12 +1323,22 @@ export const cardsElsewhere = (s: TuiSessionState): readonly ApprovalRecord[] =>
   cardsOfOtherChats(s.client.getState().approvals, s.activeSessionId, s.leftCardId)
     .filter(({ id }) => id !== s.openedCardId && !s.resolvingApprovalIds.has(id));
 
+/** Whether a secret is typed in the message box, as the answer to this card. */
+const asksForSecret = (s: TuiSessionState, card: ApprovalRecord | undefined): boolean =>
+  card?.questions?.[s.questionProgress.get(card.id)?.length ?? 0]?.secret === true;
+
+/** Empties the message box at the press of a key. Undo brings the text back, unless it was typed for a secret. */
+export function emptyComposer(s: TuiSessionState): void {
+  if (asksForSecret(s, shownCard(s))) s.composer.clear();
+  else s.composer.setValue('');
+}
+
 /** Puts the card of another chat back into its row; false when none is opened. */
 export function putCardAway(s: TuiSessionState): boolean {
   const card = s.openedCardId === undefined ? undefined : shownCard(s);
   if (!card || card.id !== s.openedCardId) return false;
   // What is typed for a secret is hidden only as long as the question is there.
-  if (card.questions?.[s.questionProgress.get(card.id)?.length ?? 0]?.secret) s.composer.clear();
+  if (asksForSecret(s, card)) s.composer.clear();
   s.openedCardId = undefined;
   s.leftCardId = card.id;
   return true;
@@ -1610,7 +1620,7 @@ function serviceOf(s: TuiSessionState, sessionId: string, text: string): string 
 
 /** What is being written in a session now. */
 const writtenIn = (s: TuiSessionState, sessionId: string): ComposerDraft =>
-  (sessionId === s.activeSessionId ? s.composer.getDraft() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
+  (sessionId === s.activeSessionId ? s.composer.getWritten() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
 
 /** `/steer` at the beginning would take in the messages after it as well. */
 function asOneDraft(drafts: readonly ComposerDraft[]): ComposerDraft {
@@ -1690,7 +1700,7 @@ export function keepDraft(
 export function keepSessionView(s: TuiSessionState): void {
   const top = s.compositor.topPlace();
   // A note of the app isn't there the next time.
-  keepDraft(s, s.activeSessionId, s.composer.getDraft(), { scroll: s.compositor.getScrollOffset(), top: typeof top?.block === 'string' ? top : undefined });
+  keepDraft(s, s.activeSessionId, s.composer.getWritten(), { scroll: s.compositor.getScrollOffset(), top: typeof top?.block === 'string' ? top : undefined });
 }
 
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */

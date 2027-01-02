@@ -1268,11 +1268,14 @@ export async function tryOpenViaCdpImpl(
           if (targetId) await host.downloads.begunIn(targetId, performance.now() + MAX_FOLLOWS_MS, stop);
           throw new FileInsteadError();
         }
+        const heard = host.chromiumManager.whyUnreached(safeUrl.toString());
         if (navError) {
           const end = { ...documentRequests.endOf(), error: navError };
           if (!blockedRequestReason && isEmptyAnswer(end)) throw new NothingToShowError(end.status);
-          throw new NotLoadedError(navError, whyUnreached(safeUrl.toString(), end, host.chromiumManager.whyUnreached(safeUrl.toString())));
+          throw new NotLoadedError(navError, whyUnreached(safeUrl.toString(), end, heard));
         }
+        // Without HTTPS the way out of the browser answers in place of a site that it can't reach.
+        if (heard !== undefined && documentRequests.endOf()?.status === 502) throw new NotLoadedError('502', heard);
         targetFrameId = typeof navRes?.['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 

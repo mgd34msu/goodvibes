@@ -242,7 +242,7 @@ export function SchedulesPanel(props: {
                     <ProjectTag
                       projects={projects}
                       projectId={s.projectId}
-                      otherwise={assistant && s.projectId === assistant.id ? `${assistant.name} does it` : 'runs in the project used last'}
+                      otherwise={!s.projectId ? 'runs in the project used last' : assistant && s.projectId === assistant.id ? `${assistant.name} does it` : 'in another project'}
                     />
                   </div>
                   {!isScheduleOver(s) && (

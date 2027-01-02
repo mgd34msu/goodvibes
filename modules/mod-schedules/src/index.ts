@@ -918,7 +918,7 @@ export class ScheduleStore {
   findDue(now = new Date(), fallbackTimeZone?: string): ScheduleRecord[] {
     const nowMs = now.getTime();
     if (Number.isNaN(nowMs)) {
-      throw new Error('Invalid date provided to schedules.due');
+      throw new Error('Invalid date provided to schedules.findDue');
     }
     const minuteBucket = Math.floor(nowMs / 60_000);
     return this.list().filter((s) => {
@@ -1195,16 +1195,6 @@ export class ScheduleStore {
     ).all();
     if (waiting.length > 0) this.db.query("UPDATE mod_schedule_runs SET status = 'skipped', note = ? WHERE status = 'waiting'").run(note);
     return new Map(waiting.map(({ schedule_id: id, due }) => [id, due]));
-  }
-
-  markRun(
-    id: string,
-    at = Date.now(),
-    status: ScheduleRunStatus = 'dispatched',
-    note?: string,
-    fallbackTimeZone?: string,
-  ): boolean {
-    return this.markRunRecord(id, at, status, note, fallbackTimeZone) !== null;
   }
 
   /** Update status/note on an existing run record WITHOUT mutating `mod_schedules.last_run_at`. */
@@ -1814,7 +1804,7 @@ export function createSchedulesModule(
       version: '4.7.1',
       kind: 'tool-pack',
       description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
-      capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
+      capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.runs'],
     },
     setup(ctx) {
       disposed = false;
@@ -2037,17 +2027,6 @@ export function createSchedulesModule(
         },
       });
       ctx.registerRpc({
-        method: 'schedules.due',
-        riskClass: 'read',
-        description: 'List schedules due at a given ISO timestamp (defaults to now)',
-        inputSchema: z.object({ atIso: z.string().optional() }).optional(),
-        handler: async (p) => {
-          const s = assertActive();
-          const d = p?.atIso !== undefined ? new Date(p.atIso) : currentNow();
-          return { due: s.findDue(d, userZone()) };
-        },
-      });
-      ctx.registerRpc({
         method: 'schedules.runs',
         riskClass: 'read',
         description: 'List the runs of a schedule, or of all of them, newest first, and how many there are',
@@ -2059,19 +2038,6 @@ export function createSchedulesModule(
         handler: async (p) => {
           const s = assertActive();
           return { runs: s.listRuns(p?.scheduleId, p?.limit, p?.offset), total: s.countRuns(p?.scheduleId) };
-        },
-      });
-      ctx.registerRpc({
-        method: 'schedules.markRun',
-        riskClass: 'admin',
-        description: 'Record last execution timestamp for a schedule',
-        inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().max(MAX_SCHEDULE_EPOCH_MS).optional() }),
-        handler: async (p) => {
-          const s = assertActive();
-          const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, userZone());
-          const ran = s.get(p.id);
-          if (updated && ran) tellStatus(ran, 'done');
-          return { updated };
         },
       });
     },

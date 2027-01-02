@@ -196,16 +196,7 @@ describe('#15: Daemon integration for Memory, Knowledge, Triggers, Schedules, Wo
       expect([await firings(broken), await firings(content)]).toEqual([1, 0]);
       expect(seenPrompts.some((p) => p.includes('Look into what is build is Broken'))).toBe(true);
 
-      // 3. Schedule created & evaluated cleanly via schedules.due
-      const createdSched = await client.call<{ id: string }>('schedules.create', {
-        name: 'Periodic Check Job',
-        cron: '* * * * *',
-        prompt: 'Run check',
-      });
-      const dueRes = await client.call<{ due: Array<{ id: string }> }>('schedules.due', {});
-      expect(dueRes.due.some((s) => s.id === createdSched.id)).toBe(true);
-
-      // 4. Workflow step executes inside daemon and persists run history with hydrated steps
+      // 3. Workflow step executes inside daemon and persists run history with hydrated steps
       await client.call('workflows.define', {
         id: 'wf_mh_echo',
         name: 'Echo WF',

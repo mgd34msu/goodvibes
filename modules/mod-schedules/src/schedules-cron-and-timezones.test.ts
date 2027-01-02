@@ -84,7 +84,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       expect(created.prompt).toBe(`Run audit with ${syntheticSecret}`);
 
       db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.parse('2026-12-11T09:50:00Z'), created.id);
-      store.markRun(created.id, Date.parse('2026-12-11T10:00:00Z'), 'error', `Failed with ${syntheticSecret}`);
+      store.markRunRecord(created.id, Date.parse('2026-12-11T10:00:00Z'), 'error', `Failed with ${syntheticSecret}`);
       const runs = store.listRuns(created.id);
       expect(runs).toHaveLength(1);
       expect(runs[0]!.note).toBe(`Failed with ${syntheticSecret}`);
@@ -209,8 +209,8 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     try {
       const store = new ScheduleStore(db);
       const sched = store.create({ name: 'Tie Schedule', cron: '* * * * *', prompt: 'Ping' });
-      expect(store.markRun(sched.id, 100_000, 'dispatched', 'first-run')).toBe(true);
-      expect(store.markRun(sched.id, 100_000, 'error', 'second-run')).toBe(true);
+      store.markRunRecord(sched.id, 100_000, 'dispatched', 'first-run');
+      store.markRunRecord(sched.id, 100_000, 'error', 'second-run');
 
       const bySched = store.listRuns(sched.id, 10);
       expect(bySched[0]!.note).toBe('second-run');
@@ -267,7 +267,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
 
       const store = new ScheduleStore(db);
 
-      // 3. One-shot (`at`) schedule: fires once at/after runAt, atomically auto-disables on markRun, detects missed runs
+      // 3. One-shot (`at`) schedule: fires once at/after runAt, atomically auto-disables when it has run, detects missed runs
       const atTime = Date.parse('2026-12-11T12:00:00Z');
       const oneShot = store.create({
         name: 'One-shot deploy check',
@@ -309,7 +309,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       // Due at anchor + 5m
       expect(store.findDue(new Date(anchor + 300_000)).map((s) => s.id)).toContain(everySched.id);
       // Dispatch slightly late at anchor + 5m + 15s -> must NOT double-fire inside [5m..10m), and next due stays anchored at 10m!
-      expect(store.markRun(everySched.id, anchor + 315_000)).toBe(true);
+      expect(store.markRunRecord(everySched.id, anchor + 315_000)).not.toBeNull();
       expect(store.findDue(new Date(anchor + 315_000)).map((s) => s.id)).not.toContain(everySched.id);
       expect(store.findDue(new Date(anchor + 599_000)).map((s) => s.id)).not.toContain(everySched.id);
       expect(store.findDue(new Date(anchor + 600_000)).map((s) => s.id)).toContain(everySched.id);
@@ -562,7 +562,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     }
   });
 
-  test('regression: all 7 RPC handlers and both tools reject after dispose() without resurrecting ScheduleStore', async () => {
+  test('regression: all RPC handlers and both tools reject after dispose() without resurrecting ScheduleStore', async () => {
     const db = new Database(':memory:');
     try {
       const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
@@ -582,15 +582,13 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
 
       mod.dispose?.();
 
-      expect(rpcs.size).toBe(7);
+      expect(rpcs.size).toBe(5);
       const rpcCalls: Array<[string, unknown]> = [
         ['schedules.create', { name: 'late-job', cron: '0 9 * * *', prompt: 'Should fail' }],
         ['schedules.list', {}],
         ['schedules.toggle', { id: created.id, enabled: false }],
         ['schedules.delete', { id: created.id }],
-        ['schedules.due', {}],
         ['schedules.runs', {}],
-        ['schedules.markRun', { id: created.id }],
       ];
       for (const [method, input] of rpcCalls) {
         await expect(rpcs.get(method)!(input)).rejects.toThrow(/switched off/);

@@ -151,8 +151,10 @@ const homeOf = ({ env }: CommandWalkOptions): string => env?.['HOME']?.trim() ||
 
 /** The walks through this command so far, each with who asked for it. The same command is asked about again and again while it is judged. */
 function walksOf(command: string, options: CommandWalkOptions): Array<{ readonly of: CommandWalkOptions; readonly walk: Walk }> {
-  const { cwd, env, maxDepth, isToItsEnd, names, scriptsInPlainForm } = options;
-  const question = JSON.stringify(['walk', cwd, homeOf(options), Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names, scriptsInPlainForm === true]);
+  const { cwd, isFolderUnknown, env, maxDepth, isToItsEnd, names, scriptsInPlainForm } = options;
+  const question = JSON.stringify([
+    'walk', cwd, isFolderUnknown === true, homeOf(options), Boolean(env?.['CDPATH']), maxDepth, isToItsEnd, names, scriptsInPlainForm === true,
+  ]);
   return remembered<ReturnType<typeof walksOf>>(question, command, () => []);
 }
 
@@ -254,6 +256,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
 
   const programs: WalkedProgram[] = [];
   const codes: WalkedCode[] = [];
+  const startsUnknown = new Set<WalkedProgram>();
   /** Functions and aliases, whose text is walked where they are defined as well. `fn` is undefined for an alias. */
   const definitions: Array<{ readonly name: string; readonly fn: StoredFunction | undefined; readonly here: Stretch }> = [];
   const called = new Set<StoredFunction>();
@@ -348,6 +351,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     },
     noteEnding: (ending) => { endings.push(ending); },
     walkText: (...a) => walkText(...a),
+    walkFromHere: (...a) => walkFromHere(...a),
     walkNode: (...a) => walkNode(...a),
     walkProgramWords: (...a) => walkProgramWords(...a),
     inspectScriptFile: (...a) => pathHelpers.inspectScriptFile(...a),
@@ -413,6 +417,34 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       state.mutations += 1;
       if (didCwdBuiltinFunctionChange(state, own)) state.cwdBuiltinsOpaque = true;
     }
+  };
+
+  /** Walks something without leaving a trace, for what its answer tells. */
+  const aside = <T>(walk: () => T): T => {
+    const { tooDeep, isCutShort, scriptTooLarge, budgetExhausted, totalScriptReads, totalWalkSteps, totalFunctionCalls, totalParallelJobs } = ctx;
+    const lists = [programs, codes, told, unreadReasons, reconstructedCommands, allAssignments, binaryExecutables, definitions, endings];
+    const lengths = lists.map((list) => list.length);
+    const visited = [...visitedScripts];
+    const answer = walk();
+    for (const [i, list] of lists.entries()) list.length = lengths[i]!;
+    visitedScripts.clear();
+    for (const [path, folders] of visited) visitedScripts.set(path, folders);
+    Object.assign(ctx, { tooDeep, isCutShort, scriptTooLarge, budgetExhausted, totalScriptReads, totalWalkSteps, totalFunctionCalls, totalParallelJobs });
+    return answer;
+  };
+
+  const walkFromHere = (text: string, state: WalkState, depth: number, pipedStdin = false): void => {
+    if (!state.cwdOpaque) return walkText(text, state, depth, pipedStdin);
+    const from = programs.length;
+    const known = cloneWalkState(state);
+    known.cwdOpaque = false;
+    const isKnownThen = aside(() => {
+      walkText(text, known, depth, pipedStdin);
+      return programs.slice(from).map(({ cwdOpaque }) => !cwdOpaque);
+    });
+    walkText(text, state, depth, pipedStdin);
+    const found = programs.slice(from);
+    if (found.length === isKnownThen.length) for (const [i, prog] of found.entries()) if (prog.cwdOpaque && isKnownThen[i]) startsUnknown.add(prog);
   };
 
   /** Whether a `cd` just walked surely worked: it names a folder that is there, and nothing before it in this command could have taken it away. */
@@ -1992,13 +2024,13 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   };
 
   const initialCwd = resolve(options.cwd);
-  walkText(
+  walkFromHere(
     command,
     {
       shell: undefined,
       cwd: initialCwd,
       logicalCwd: initialCwd,
-      cwdOpaque: false,
+      cwdOpaque: options.isFolderUnknown === true,
       dirStack: [],
       cdpathSet: Boolean(options.env?.['CDPATH']),
       homeMutated: false,
@@ -2041,27 +2073,15 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   );
 
   /** Walks each text that `trap … EXIT` sets with its shell as it is at its end. Only this list is told what it comes to. */
-  const walkEndings = (): ReadonlyArray<CarriedOut & { readonly here: Stretch }> | undefined => {
-    const { tooDeep, isCutShort, scriptTooLarge, budgetExhausted } = ctx;
-    const lists = [programs, codes, told, unreadReasons, reconstructedCommands, allAssignments, binaryExecutables];
-    const lengths = lists.map((list) => list.length);
-    const visited = [...visitedScripts];
-    const found = [...endings].map(({ text, depth, shell, here }) => {
+  const walkEndings = (): ReadonlyArray<Omit<CarriedOut, 'startsUnknown'> & { readonly here: Stretch }> | undefined => aside(() => {
+    const found = [...endings].map(({ text, depth, shell, isFolderKnown, here }) => {
       const [from, fromCode] = [programs.length, codes.length];
       visitedScripts.clear();
-      if (shell) walkText(text, cloneWalkState(shell.state), depth);
+      if (shell) (isFolderKnown ? walkFromHere : walkText)(text, cloneWalkState(shell.state), depth);
       return { here, programs: programs.slice(from), codes: codes.slice(fromCode) };
     });
-    const isAllRead = !ctx.tooDeep && !ctx.isCutShort;
-    for (const [i, list] of lists.entries()) list.length = lengths[i]!;
-    visitedScripts.clear();
-    for (const [path, folders] of visited) visitedScripts.set(path, folders);
-    ctx.tooDeep = tooDeep;
-    ctx.isCutShort = isCutShort;
-    ctx.scriptTooLarge = scriptTooLarge;
-    ctx.budgetExhausted = budgetExhausted;
-    return isAllRead ? found : undefined;
-  };
+    return ctx.tooDeep || ctx.isCutShort ? undefined : found;
+  });
 
   /** Whether the body of a function runs nowhere but where a call was walked. */
   const isOnlyDefined = (): ((name: string) => boolean) => {
@@ -2081,7 +2101,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   };
 
   const whatRuns = (): CarriedOut => {
-    const all = { programs, codes };
+    const all = { programs, codes, startsUnknown };
     if (ctx.tooDeep || ctx.isCutShort || (definitions.length === 0 && endings.length === 0)) return all;
     const isOnly = definitions.length > 0 ? isOnlyDefined() : undefined;
     const atEnd = endings.length > 0 ? walkEndings() : [];
@@ -2093,6 +2113,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     return {
       programs: [...programs.filter((prog) => !leftOut.has(prog)), ...atEndOfRun.flatMap((end) => end.programs)],
       codes: [...codes.filter(({ by }) => !by || !leftOut.has(by)), ...atEndOfRun.flatMap((end) => end.codes)],
+      startsUnknown,
     };
   };
   const carriedOut = whatRuns();

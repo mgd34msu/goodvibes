@@ -81,7 +81,6 @@ import { createStdioLineReader } from './cli-mcp-commands.ts';
 import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './module-list-text.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
-import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -1194,10 +1193,12 @@ function validateAcpMcpServers(mcpServers: readonly DriverMcpServerSpec[]): void
 export async function handleAcpCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly client: GoodVibesClient;
+  /** Goes along with what is set for this run alone. */
+  readonly forThisRun: () => { readonly forRun: string };
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
-  const { parsed, client, stdin, out } = input;
+  const { parsed, client, forThisRun, stdin, out } = input;
   // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -1205,7 +1206,6 @@ export async function handleAcpCommand(input: {
   console.log = (...a: unknown[]) => console.error(...a);
   console.info = (...a: unknown[]) => console.error(...a);
   console.debug = (...a: unknown[]) => console.error(...a);
-  const loadedSessionOverridesToRestore = new Map<string, RunOverrides>();
   try {
   const acpParty = acpConnectionParty(process.env);
   const requestedMode: PermissionMode | undefined =
@@ -1262,13 +1262,14 @@ export async function handleAcpCommand(input: {
             turnInputParty: acpParty,
           });
         } else if (hasOwnerCliOverrides) {
-          const forRun = await setForRun(client!, sid, {
+          await client!.call('session.setOverrides', {
+            sessionId: sid,
             ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
             ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
             ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
             ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+            ...forThisRun(),
           });
-          if (!loadedSessionOverridesToRestore.has(sid)) loadedSessionOverridesToRestore.set(sid, forRun);
         }
         return true;
       },
@@ -1338,9 +1339,6 @@ export async function handleAcpCommand(input: {
   });
   return 0;
   } finally {
-    if (loadedSessionOverridesToRestore.size > 0 && client.getState().connection === 'connected') {
-      for (const forRun of loadedSessionOverridesToRestore.values()) await takeBackFromRun(client, forRun).catch(() => {});
-    }
     console.log = origLog;
     console.info = origInfo;
     console.debug = origDebug;

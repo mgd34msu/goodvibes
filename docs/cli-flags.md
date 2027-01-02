@@ -76,6 +76,8 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--system-prompt <text>` | Transient per-session system prompt override (never mutates global daemon settings) |
 | `-c`, `--config <key=value>` | Apply transient configuration override for the invocation (JSON-parsed when valid) |
 
+What you set with `-c`, `--autonomy`, `--mode`, `--effort`, `--system-prompt` and the two lists of tools goes back to what it was when the command ends, also when it is killed or the computer goes off. What you change meanwhile in an app stays.
+
 ### Model, Driver & Autonomy
 
 | Flag | Description |

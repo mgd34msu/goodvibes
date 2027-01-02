@@ -19,11 +19,10 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import { exitCodeForStopReason, HEADLESS_SCHEMA_VERSION, type IntakeBinding } from '../intake-journal.ts';
-import { setForRun } from '../run-overrides.ts';
 import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';
-import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { forThisRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import type { TypedLines } from './readline-paste.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
@@ -164,8 +163,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     }
   }
 
-  // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
-  // or admin-only runtime settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
+  // Apply explicit `-c/--config` overrides, NEVER mutating global security-sensitive or admin-only runtime settings
+  // on a shared daemon, where concurrent sessions would have them too.
   for (const ov of parsed.configOverrides ?? []) {
     const lowerKey = ov.key.toLowerCase();
     if (
@@ -184,22 +183,12 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       };
     }
     if (isWithoutYolo && setsYolo(ov)) continue;
-    let prevBaseline: { readonly exists: boolean; readonly value: unknown } | undefined;
-    if (!lifecycle.priorConfigToRestore.has(ov.key)) {
-      // Fail closed if baseline cannot be read so a transient RPC error never records
-      // `{ exists: false }` and deletes pre-existing user configuration during `finally` cleanup.
-      const prev = await activeClient.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key });
-      prevBaseline = { exists: Boolean(prev.exists), value: prev.value };
-    }
-    await activeClient.call('settings.set', { key: ov.key, value: ov.value });
-    if (prevBaseline !== undefined && !lifecycle.priorConfigToRestore.has(ov.key)) {
-      lifecycle.priorConfigToRestore.set(ov.key, prevBaseline);
-    }
+    await activeClient.call('settings.set', { key: ov.key, value: ov.value, ...forThisRun(lifecycle) });
   }
 
   // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
   if (parsed.command === 'acp') {
-    const exitCode = await handleAcpCommand({ parsed, client: activeClient, stdin: options.stdin, out });
+    const exitCode = await handleAcpCommand({ parsed, client: activeClient, forThisRun: () => forThisRun(lifecycle), stdin: options.stdin, out });
     return { kind: 'exit', exitCode };
   }
 
@@ -363,11 +352,13 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   const activeAutonomyLevel: AutonomyLevel | undefined = isWithoutYolo && parsed.autonomy === 'yolo' ? undefined : parsed.autonomy;
   const activeModeOverride: PermissionMode | undefined = mode ?? (activeAutonomyLevel ? autonomyLevelToPermissionMode(activeAutonomyLevel) : undefined);
   if (mode || activeAutonomyLevel || parsed.effort || parsed.systemPrompt) {
-    lifecycle.overrideSessionToRestore = await setForRun(activeClient, session.id, {
+    await activeClient.call('session.setOverrides', {
+      sessionId: session.id,
       ...(mode ? { permissionMode: mode } : {}),
       ...(activeAutonomyLevel ? { autonomyLevel: activeAutonomyLevel } : {}),
       ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
       ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+      ...forThisRun(lifecycle),
     });
   }
 
@@ -377,33 +368,11 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (ranWith !== 'native') {
       errOut(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.\n`);
     }
-    const beforeRules = await activeClient.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
-    const knownSessionRuleIds = new Set(
-      beforeRules.rules
-        .filter((r) => r.scope === 'session' && r.sessionId === session.id)
-        .map((r) => r.id),
-    );
-    const addTransientRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
-      const res = await activeClient.call<{ rules?: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.add', {
-        scope: 'session',
-        sessionId: session.id,
-        toolName,
-        action,
-        isForRun: true,
-      });
-      for (const r of res.rules ?? []) {
-        if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {
-          knownSessionRuleIds.add(r.id);
-          lifecycle.transientRuleIds.push(r.id);
-        }
-      }
+    const addRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
+      await activeClient.call('permissions.rules.add', { scope: 'session', sessionId: session.id, toolName, action, ...forThisRun(lifecycle) });
     };
-    for (const toolName of parsed.allowedTools ?? []) {
-      await addTransientRule(toolName, 'allow');
-    }
-    for (const toolName of parsed.disallowedTools ?? []) {
-      await addTransientRule(toolName, 'deny');
-    }
+    for (const toolName of parsed.allowedTools ?? []) await addRule(toolName, 'allow');
+    for (const toolName of parsed.disallowedTools ?? []) await addRule(toolName, 'deny');
   }
 
   if (parsed.command === 'run') {

@@ -8,7 +8,7 @@ export const PROJECT_MOVES_SETTING = 'projects.moves';
 
 type Daemon = Pick<DaemonContext, 'sink' | 'engine' | 'sessionMutationLocks' | 'idleDriverSessions' | 'activeDriverSessions'>;
 
-const isWorking = ({ status, activeTurnId }: SessionRecord): boolean =>
+export const isWorking = ({ status, activeTurnId }: SessionRecord): boolean =>
   (status !== 'idle' && status !== 'closed') || Boolean(activeTurnId);
 
 const sayNotMoved = (err: unknown): void => {

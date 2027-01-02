@@ -144,6 +144,7 @@ import type { PlaceOfComputer } from './remote-computer-client.ts';
 import { canAnswer } from './pending-model-messages.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
+import { RunIdSchema } from './run-loans.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
 import { stopInChat } from './chat-stop.ts';
@@ -484,10 +485,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
+      forRun: RunIdSchema.optional(),
     }),
     // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
     // rest from the next turn (turn-pipeline.ts).
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => daemon.runLoans.lend(p.forRun, [
+      ...(p.permissionMode !== undefined || p.autonomyLevel !== undefined ? ['level'] : []),
+      ...(['reasoningEffort', 'systemPrompt'] as const).filter((name) => p[name] !== undefined),
+    ].map((name) => ({ sessionId: p.sessionId, name })), async () => {
       assertSessionScope(p.sessionId);
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw noSuchChat();
@@ -569,7 +574,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       });
       return { ok: true, previous: previous ?? null, now: engine.getSessionOverrides(p.sessionId) ?? null };
-    }),
+    })),
   });
 
   ctx.registerRpc({

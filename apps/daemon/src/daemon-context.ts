@@ -112,6 +112,7 @@ import type { FormerSummaries } from './legacy-summary-migration.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { IntoReplies } from './mid-reply-messages.ts';
 import type { LeftCalls } from './background-call-recovery.ts';
+import type { RunLoans } from './run-loans.ts';
 import type { LentDevices } from './agent-device-grants.ts';
 import type { AgentModels } from './agent-models.ts';
 import type { ModelChoices } from './model-choices.ts';
@@ -646,6 +647,7 @@ export interface DaemonContext {
   readonly programConversations: ProgramConversations;
   readonly programAdditions: ProgramAdditions;
   readonly leftCalls: LeftCalls;
+  readonly runLoans: RunLoans;
   readonly checkpointLists: CheckpointLists;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;

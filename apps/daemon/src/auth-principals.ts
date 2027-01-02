@@ -543,6 +543,8 @@ export interface CallLogin extends Pick<ResolvedRequestAuth, 'principal' | 'auth
   readonly isRelayed: boolean;
   /** As `isRemoteAccess` says. */
   readonly isRemoteAccess: boolean;
+  /** The same for every call over one WebSocket. A call over HTTP has none. */
+  readonly connection?: object | undefined;
 }
 export const requestLoginStorage = new AsyncLocalStorage<CallLogin>();
 

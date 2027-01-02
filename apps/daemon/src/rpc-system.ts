@@ -83,6 +83,7 @@ import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
 import { PROJECT_MOVES_SETTING } from './project-moves.ts';
+import { RUN_LOANS_SETTING, RunIdSchema } from './run-loans.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
@@ -118,7 +119,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.', 'runs.',
 ] as const;
 
 /** Written by the service alone. */
@@ -127,6 +128,7 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   DECISION_KEYS_SETTING,
   PROJECT_PLACES_SETTING,
   PROJECT_MOVES_SETTING,
+  RUN_LOANS_SETTING,
 ]);
 
 const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';
@@ -554,7 +556,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       workspaceRoot: z.string().refine(isAbsolute, 'The folder of the project must be a full path').optional(),
       commandPrefix: z.string().min(1).optional(),
       pathPrefix: z.string().min(1).optional(),
-      isForRun: z.boolean().optional().describe('Of a single run, which takes it back: it is not stored'),
+      forRun: RunIdSchema.optional(),
     }),
     handler: async (p) => {
       if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
@@ -577,7 +579,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
-        ...(p.isForRun ? { isForRun: true } : {}),
+        ...(p.forRun ? { isForRun: true } : {}),
         ...(!p.commandPrefix && !p.pathPrefix
           ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
           : {}),
@@ -590,9 +592,32 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             ? `This can't be allowed: there is a ${sign} in it. Name one folder, such as src/. Everything in it is allowed then.`
             : `This can't be allowed: there is a ${sign} in it, and no folder or file has exactly this name. Name one that is there.`);
       }
-      const savedId = policy.listRules().at(-1)?.id;
+      const saved = p.scope === 'once' ? undefined : policy.listRules().at(-1);
+      if (p.forRun && saved) daemon.runLoans.lendRule(p.forRun, saved);
       const rules = await rulesWithRemarks();
-      return { rules, saved: p.scope === 'once' ? undefined : rules.find(({ id }) => id === savedId) };
+      return { rules, saved: saved && rules.find(({ id }) => id === saved.id) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'run.end',
+    riskClass: 'admin',
+    description: 'A run of the command line is over: what was set for it alone is as it was before. The same happens by itself when its connection ends',
+    inputSchema: z.object({ id: RunIdSchema }),
+    handler: async ({ id }) => {
+      await daemon.runLoans.end(id);
+      return { ok: true };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'run.rejoin',
+    riskClass: 'admin',
+    description: 'A run of the command line that was cut off is there again, and gets back what was set for it alone',
+    inputSchema: z.object({ id: RunIdSchema }),
+    handler: async ({ id }) => {
+      await daemon.runLoans.rejoin(id);
+      return { ok: true };
     },
   });
 
@@ -1089,8 +1114,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       value: z.unknown().refine((v) => v !== undefined, 'value is required'),
       /** It names another service for speech. The model and the voice that were chosen of the one before go in the same moment. */
       isOtherService: z.boolean().optional(),
+      forRun: RunIdSchema.optional(),
     }),
-    handler: async (given) => {
+    handler: async (given) => daemon.runLoans.lend(given.forRun, [{ name: given.key }], async () => {
       const p = { ...given, value: settingValue(given.key, given.value) };
       if (p.key === 'modules.enabled') {
         if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
@@ -1471,7 +1497,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       engine.tellSettings();
       return { ok: true };
-    },
+    }),
   });
 
   ctx.registerRpc({

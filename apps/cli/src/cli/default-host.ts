@@ -3,13 +3,13 @@ import { HostCall, HostNotPairedError, sameEndpointUrl } from '@goodvibes/client
 import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import { forgetRemovedHost, keepWhoAnswered, loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
-import { createHostClient, openHost, type OpenHost } from '../host-connection.ts';
+import { openHost, type OpenHost } from '../host-connection.ts';
 import { lastChat, placeOnHost } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';
 import { answerSoon } from '../command-failure-text.ts';
-import { createDaemonSessionLifecycleState, opensFullScreen, undoSettingsOfRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
+import { createDaemonSessionLifecycleState, opensFullScreen, rejoinWhenBack, undoSettingsOfRun, type DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import {
   prepareSessionAndMaybeRunHeadless,
@@ -66,7 +66,7 @@ async function getReadyOnHost(opened: OpenHost, start: DefaultHostStart, isWindo
   const { host, access, client, snapshot } = opened;
   const lifecycle = createDaemonSessionLifecycleState();
   lifecycle.client = client;
-  lifecycle.connectAgain = () => createHostClient({ environmentId: host.id, ...access, isFullScreen: false });
+  rejoinWhenBack(lifecycle, client);
   try {
     const place = await placeOnHost(client, snapshot, start.cwd);
     const parsed = place.isSame ? start.parsed : withoutFolder(start.parsed, lastChat(snapshot) !== undefined);

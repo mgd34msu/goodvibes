@@ -853,6 +853,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
     const topbarHtml = renderToStaticMarkup(
       <AppTopbar
         destination="chat"
+        isReached
         activeSession={undefined}
         activePlace={undefined}
         activeFleetCount={0}
@@ -878,10 +879,13 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         connection="connected"
         approvalsCount={0}
         projects={[]}
+        canMoveChats={false}
         activeProjectName={undefined}
         newProjectPath=""
         onChangeNewProjectPath={() => {}}
-        onAddProject={async () => undefined}
+        connectionId="default:1"
+        callRpc={async () => undefined}
+        onNotify={() => {}}
         onMoveSession={() => {}}
         showArchived={false}
         onToggleShowArchived={() => {}}

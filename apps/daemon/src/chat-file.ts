@@ -22,6 +22,7 @@ import {
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { LEFT_RUNNING, WENT_ON } from '@goodvibes/driver-core';
+import { UNNAMED_SESSION } from '@goodvibes/kernel';
 import { freeSpaceIn, Pace, parseLongJson, roomForGrowing } from '@goodvibes/sandbox';
 import type { PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { summariesOf } from './conversation-summary.ts';
@@ -50,7 +51,8 @@ const FILE_PIECE_BYTES = 1536 * 1024;
 export const MOVE_NOTE = 'handoff_to_';
 
 const ChatSessionSchema = ChosenSchema.extend({
-  session: SessionRecordSchema,
+  /** A call could once empty the title of a chat, and such files are read too. */
+  session: SessionRecordSchema.extend({ title: z.string().transform((title) => title.trim() || UNNAMED_SESSION) }),
   /** A reply of the session above it has started it. */
   isAgent: z.boolean().optional(),
   /** The highest number that a checkpoint of it has got, also when that one stays behind or is gone. */

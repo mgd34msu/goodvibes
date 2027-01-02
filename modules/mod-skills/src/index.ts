@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, fileSizeText, firstChars, type GoodVibesModule, ledFromChannel, shortTitle, skillLabel } from '@goodvibes/contracts';
-import { LONGEST_SKILL_BYTES, textsInHead } from '@goodvibes/contracts/front-matter';
+import { LONGEST_SKILL_BYTES, textsInHead, withoutRemark } from '@goodvibes/contracts/front-matter';
 import { SKILLS_CHANGE_TAG, SKILLS_HEADING } from '@goodvibes/contracts/message-notes';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { FORGET_SKILL_TEXTS_SQL, MOD_SKILLS_MIGRATIONS } from './migrations.ts';
@@ -28,8 +28,7 @@ import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   doInSteps,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
+  matchesForbiddenSystemPath,
   openInPlace,
   Pace,
   realPath,
@@ -948,15 +947,13 @@ export class SkillLedger {
     })();
   }
 
-  /** Deletes the texts that no entry needs. Of a skill file only those before and after its last change are kept. */
-  forgetTexts(): void {
+  /** Deletes the texts that no entry has any more. */
+  private forgetTexts(): void {
     if (this.db) {
       this.db.exec(FORGET_SKILL_TEXTS_SQL);
       return;
     }
-    const lastOfFile = new Map(this.memEntries.filter(({ sourceTier }) => sourceTier && sourceTier !== 'db').map((entry) => [`${entry.skillId}\n${entry.sourcePath}`, entry]));
-    const needed = new Set([...this.memEntries.filter(({ sourceTier }) => !sourceTier || sourceTier === 'db'), ...lastOfFile.values()]
-      .flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
+    const needed = new Set(this.memEntries.flatMap(({ prevSha256, nextSha256 }) => [prevSha256, nextSha256]));
     for (const sha256 of [...this.memBlobs.keys()]) if (!needed.has(sha256)) this.memBlobs.delete(sha256);
   }
 }
@@ -1003,7 +1000,9 @@ export function parseSkillFrontmatter(rawContent: string): {
     const line = rawLine.replace(/\r$/, '');
     const listItem = /^\s*-\s+(.+)$/.exec(line);
     if (listItem && activeList) {
-      const val = stripMatchedQuotes(listItem[1]!.trim());
+      const item = listItem[1]!.trim();
+      // An item can begin with the sign of a remark itself, such as the name of a channel
+      const val = stripMatchedQuotes(item.startsWith('#') ? item : withoutRemark(item));
       if (val) activeList.push(val);
       continue;
     }
@@ -1011,7 +1010,7 @@ export function parseSkillFrontmatter(rawContent: string): {
     const colon = line.indexOf(':');
     if (colon === -1) continue;
     const key = normalizeKey(line.slice(0, colon).trim());
-    const rawVal = line.slice(colon + 1).trim();
+    const rawVal = withoutRemark(line.slice(colon + 1).trim());
 
     const targetList = lists.get(key);
     if (targetList) {
@@ -1066,17 +1065,7 @@ function escapesSkillRelativePath(rel: string): boolean {
 }
 
 function isForbiddenSkillSystemPath(rawPath: string): boolean {
-  const lexNorm = normalizeSkillDirPath(rawPath);
-  const realNorm = normalizeSkillDirPath(resolvePathThroughSymlinks(rawPath));
-  for (const candidate of [lexNorm, realNorm]) {
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return [rawPath, resolvePathThroughSymlinks(rawPath)].some((path) => matchesForbiddenSystemPath(normalizeSkillDirPath(path)));
 }
 
 /** The first link on the way from a folder to something in it, the folder itself included. */
@@ -1653,17 +1642,20 @@ export class SkillRegistry {
       if (others) others.push(skill);
       else skillsAt.set(skill.path, [skill]);
     }
+    const files: {
+      readonly id: string;
+      readonly fallbackName: string;
+      readonly safePath: string;
+      readonly raw: string;
+      readonly fm: ReturnType<typeof parseSkillFrontmatter>;
+      readonly leaveOut: (why: string, path?: string) => void;
+    }[] = [];
     for (const entry of readdirSync(canonicalRoot).sort()) {
       const leaveOut = (why: string, path = join(folder, entry)): void => { leftOut.push({ path, why }); };
-      let safePath: string;
-      let raw: string;
-      let fm: ReturnType<typeof parseSkillFrontmatter>;
-      let fallbackName: string;
       try {
         const place = skillFileOf(canonicalRoot, entry);
         if (!place) continue;
-        fallbackName = place.name;
-        safePath = normalizeSkillDirPath(join(canonicalRoot, place.file));
+        const safePath = normalizeSkillDirPath(join(canonicalRoot, place.file));
         const link = followsLinks ? undefined : firstLinkOn(canonicalRoot, safePath);
         if (link) {
           leaveOut('It is a link. Links are followed only in the folder for your own skills.', join(folder, relative(canonicalRoot, link)));
@@ -1672,18 +1664,18 @@ export class SkillRegistry {
         // Its folder belongs to the skill with all that lies in it
         if (followsLinks) followedPath(canonicalRoot, entry);
         const real = followsLinks ? followedPath(canonicalRoot, place.file) : normalizeSkillDirPath(assertWithinWorkspace(canonicalRoot, place.file));
-        raw = readRegularFileNoFollowBounded(real, LONGEST_SKILL_BYTES);
-        fm = parseSkillFrontmatter(raw);
+        const raw = readRegularFileNoFollowBounded(real, LONGEST_SKILL_BYTES);
+        const fm = parseSkillFrontmatter(raw);
+        const id = skillIdOf(fm.name ?? '') || skillIdOf(place.name);
+        if (id) files.push({ id, fallbackName: place.name, safePath, raw, fm, leaveOut });
+        else leaveOut('Its name has neither a letter nor a digit.');
       } catch (err) {
         leaveOut(whyLeftOut(err));
-        continue;
       }
-      const id = skillIdOf(fm.name ?? '') || skillIdOf(fallbackName);
-      if (!id) {
-        leaveOut('Its name has neither a letter nor a digit.');
-        continue;
-      }
-      for (const former of skillsAt.get(safePath) ?? []) if (former.id !== id) this.takeNewId(former, id);
+    }
+    // Together, as one of them can have the name now that another had before
+    this.takeNewIds(files.flatMap(({ id, safePath }) => (skillsAt.get(safePath) ?? []).filter((former) => former.id !== id).map((former) => [former, id] as const)));
+    for (const { id, fallbackName, safePath, raw, fm, leaveOut } of files) {
       // Higher-precedence roots win within a multi-root discovery pass while allowing subsequent refreshes and re-discovery after delete
       const key = skillKey(id, project);
       const existing = this.skills.get(key);
@@ -1805,36 +1797,45 @@ export class SkillRegistry {
     return found;
   }
 
-  /** The skill has another name now. It stays as the user has set it, with its history, unless there is one with that ID already. */
-  private takeNewId(former: DiscoveredSkill, id: string): void {
-    const project = former.project ?? '';
-    const formerKey = skillKey(former.id, former.project);
-    const key = skillKey(id, former.project);
-    const other = this.skills.get(key);
-    const isTaken = other !== undefined && hasItsFile(other);
-    const path = former.sourceTier === 'db' ? `db://mod_skills/${id}` : former.path;
-    if (!isTaken || other.path === former.path) this.ledger.rename(former, id, path);
-    if (isTaken) {
-      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, former.id);
-    } else {
-      this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, id);
-      this.db?.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(id, path, project, former.id);
-      this.skills.set(key, { ...former, id, path });
-      const body = this.diskBodies.get(formerKey);
-      if (body === undefined) this.diskBodies.delete(key);
-      else this.diskBodies.set(key, body);
-      if (this.preCheckerWorkspaceSkills.has(formerKey)) this.preCheckerWorkspaceSkills.add(key);
-    }
-    this.skills.delete(formerKey);
-    this.diskBodies.delete(formerKey);
-    this.preCheckerWorkspaceSkills.delete(formerKey);
+  /** These skills have other names now. Each stays as the user has set it, with its history, unless there is one with that ID already. */
+  private takeNewIds(renamed: ReadonlyArray<readonly [former: DiscoveredSkill, id: string]>): void {
+    if (renamed.length === 0) return;
+    // No ID has a line break, so nothing else is called like this in the meantime
+    const meanwhile = (at: number): string => `\n${at}`;
+    const rename = (): void => {
+      const taken = renamed.map(([former, id], at) => {
+        const formerKey = skillKey(former.id, former.project);
+        this.db?.query('UPDATE mod_skills SET id = ? WHERE project = ? AND id = ?').run(meanwhile(at), former.project ?? '', former.id);
+        const body = this.diskBodies.get(formerKey);
+        const isUnchecked = this.preCheckerWorkspaceSkills.delete(formerKey);
+        this.skills.delete(formerKey);
+        this.diskBodies.delete(formerKey);
+        return { former, id, body, isUnchecked };
+      });
+      taken.forEach(({ former, id, body, isUnchecked }, at) => {
+        const project = former.project ?? '';
+        const key = skillKey(id, former.project);
+        const other = this.skills.get(key);
+        const isTaken = other !== undefined && hasItsFile(other);
+        const path = former.sourceTier === 'db' ? `db://mod_skills/${id}` : former.path;
+        if (!isTaken || other.path === former.path) this.ledger.rename(former, id, path);
+        this.db?.query('DELETE FROM mod_skills WHERE project = ? AND id = ?').run(project, isTaken ? meanwhile(at) : id);
+        if (isTaken) return;
+        this.db?.query('UPDATE mod_skills SET id = ?, source_path = ? WHERE project = ? AND id = ?').run(id, path, project, meanwhile(at));
+        this.skills.set(key, { ...former, id, path });
+        if (body === undefined) this.diskBodies.delete(key);
+        else this.diskBodies.set(key, body);
+        if (isUnchecked) this.preCheckerWorkspaceSkills.add(key);
+      });
+    };
+    if (this.db) this.db.transaction(rename)();
+    else rename();
     this.onListChanged?.();
   }
 
   /** Puts into the history that the file of a skill is there, or that its text is another one than before. */
   private noteFile({ id, sourceTier, path }: DiscoveredSkill, before: string | undefined, now: string): void {
     this.ledger.record({ skillId: id, action: 'discover', prevContent: before ?? null, nextContent: now, sourceTier, sourcePath: path });
-    if (before !== undefined) this.ledger.forgetTexts();
   }
 
   /**
@@ -2023,13 +2024,19 @@ export class SkillRegistry {
       try {
         const fm = parseSkillFrontmatter(input.head ?? input.body);
         fallbackId = skillIdOf(fm.name ?? '') || skillIdOf(input.name);
-        const formerId = formerSkillIdOf(fm.name ?? '') || formerSkillIdOf(input.name);
-        if (formerId !== fallbackId && !registeredSet.has(formerId)) {
+        // Up to 4.7.1 a remark behind the name was part of it
+        const withRemark = /^name:[ \t]*(\S.*)$/im.exec(input.head ?? '')?.[1];
+        const formerIds = new Set([formerSkillIdOf(fm.name ?? '') || formerSkillIdOf(input.name), formerSkillIdOf(withRemark ?? '')]);
+        for (const formerId of formerIds) {
+          if (!formerId || formerId === fallbackId || registeredSet.has(formerId)) continue;
+          const former = this.skills.get(formerId);
+          const other = this.skills.get(fallbackId);
+          // Both are there, and the one with the new name isn't the plugin's
+          if (former && other && hasItsFile(other) && !ownedIds.has(fallbackId)) continue;
           this.db?.query('UPDATE OR IGNORE mod_skill_choices SET id = ? WHERE id = ? AND plugin = ?').run(fallbackId, formerId, plugin);
           if (ownedIds.delete(formerId)) {
             ownedIds.add(fallbackId);
-            const former = this.skills.get(formerId);
-            if (former?.sourceTier === 'db') this.takeNewId(former, fallbackId);
+            if (former?.sourceTier === 'db') this.takeNewIds([[former, fallbackId]]);
           }
         }
         const { enabled = true, reviewState = 'draft' } = input;

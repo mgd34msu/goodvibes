@@ -10,7 +10,6 @@ import {
   ASSISTANT_CHAT_ID,
   AttachmentRecordSchema,
   AutonomyLevelSchema,
-  autonomyLevelToPermissionMode,
   CHAT_IS_CLOSED,
   DriverIdSchema,
   foldedSearchTerms,
@@ -21,6 +20,7 @@ import {
   isInConversation,
   isWaitRow,
   isWrittenByUser,
+  LEAST_CHARS_TO_KEEP,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -30,7 +30,6 @@ import {
   PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
-  permissionModeToAutonomyLevel,
   programKey,
   ReasoningEffortSchema,
   RefusedError,
@@ -117,6 +116,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import { waitForAgent } from './agent-wait.ts';
+import { AssistantAbility } from './assistant-availability.ts';
 import { looksIn } from './assistant-check-sessions.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, FilePieceSchema, readPiece, storedFiles } from './file-upload-chunks.ts';
@@ -125,6 +125,7 @@ import { pictureToShow, shownFile } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { isIdle, untilIdle } from './chat-idle.ts';
 import { changeLevelOf } from './chat-autonomy-level.ts';
+import { setChatOverrides } from './chat-overrides.ts';
 import { turnsElsewhere } from './cluster-agent-replies.ts';
 import { goBackInChat, whyOnlyFiles, type PutBackOptions } from './checkpoint-chat-restore.ts';
 import { cleanValue } from './export-redaction.ts';
@@ -134,16 +135,17 @@ import type { TurnFilesBack } from './execution-runtime.ts';
 import { findCleanedChats } from './redacted-chat-search.ts';
 import { goneChats } from './deleted-chat-lookup.ts';
 import { handoffTree } from './handoff-folders.ts';
+import { beginLike } from './chat-begun-for-chat.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './file-mentions.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles, withContent, withContents } from './tool-output-files.ts';
-import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-session-ceiling.ts';
 import { storedPeerToken } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './remote-computer-client.ts';
 import { canAnswer } from './pending-model-messages.ts';
 import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
+import { RunIdSchema } from './run-loans.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
 import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
 import { stopInChat } from './chat-stop.ts';
@@ -402,6 +404,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
+      if (parentSessionId !== undefined) beginLike(daemon, created.id, parentSessionId);
       daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(live.peerLinksStore, caller));
       if (p.acpAgentId !== undefined) {
         const curOv = engine.getSessionOverrides(created.id) ?? {};
@@ -484,92 +487,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
+      forRun: RunIdSchema.optional(),
     }),
-    // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
-    // rest from the next turn (turn-pipeline.ts).
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => daemon.runLoans.lend(p.forRun, [
+      ...(p.permissionMode !== undefined || p.autonomyLevel !== undefined ? ['level'] : []),
+      ...(['reasoningEffort', 'systemPrompt'] as const).filter((name) => p[name] !== undefined),
+    ].map((name) => ({ sessionId: p.sessionId, name })), async () => {
       assertSessionScope(p.sessionId);
-      const existing = sink.getSession(p.sessionId);
-      if (!existing) throw noSuchChat();
-      if (existing.status === 'closed') {
-        throw new Error(CHAT_IS_CLOSED);
-      }
-      if (
-        !p.clear
-        && p.permissionMode !== undefined
-        && p.autonomyLevel !== undefined
-        && (p.autonomyLevel === null || autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode)
-      ) {
-        throw new Error(
-          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-        );
-      }
-      const previous = engine.getSessionOverrides(p.sessionId);
-      const preservedOtherParty =
-        previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
-      const isNonOwnerSession = preservedOtherParty !== undefined;
-      changeLevelOf(daemon, p.sessionId, () => {
-        let deletedCeiling = false;
-        if (p.clear) {
-          if (isNonOwnerSession) {
-            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
-              previousMode: previous?.permissionMode,
-              previousAutonomy: previous?.autonomyLevel,
-            });
-          } else {
-            deleteSessionCeiling(sink, p.sessionId);
-            deletedCeiling = true;
-          }
-          engine.setSessionOverrides(
-            p.sessionId,
-            preservedOtherParty ? { turnInputParty: preservedOtherParty } : undefined,
-          );
-        } else {
-          const { permissionMode, autonomyLevel, reasoningEffort, systemPrompt, acpAgentId, ...rest } = (p.replace ? undefined : previous) ?? {};
-          const level = p.autonomyLevel ?? undefined;
-          const effectiveMode = p.permissionMode !== undefined
-            ? policy.clampPermissionMode(p.permissionMode)
-            : level && policy.clampPermissionMode(autonomyLevelToPermissionMode(level));
-          const effectiveAutonomy = level
-            ? policy.clampAutonomyLevel(level)
-            : p.permissionMode && policy.clampAutonomyLevel(permissionModeToAutonomyLevel(p.permissionMode));
-          // null takes away what was chosen before.
-          const chosen = <T,>(asked: T | null | undefined, before: T | undefined): T | undefined => (asked === undefined ? before : asked ?? undefined);
-          const nextMode = p.autonomyLevel === null ? undefined : effectiveMode ?? permissionMode;
-          const nextLevel = p.autonomyLevel === null ? undefined : effectiveAutonomy ?? autonomyLevel;
-          const nextEffort = chosen<string>(p.reasoningEffort, reasoningEffort);
-          const nextPrompt = chosen(p.systemPrompt, systemPrompt);
-          const nextAgent = chosen(p.acpAgentId, acpAgentId);
-          const next = {
-            ...rest,
-            ...(preservedOtherParty ? { turnInputParty: preservedOtherParty } : {}),
-            ...(nextMode !== undefined ? { permissionMode: nextMode } : {}),
-            ...(nextLevel !== undefined ? { autonomyLevel: nextLevel } : {}),
-            ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
-            ...(nextPrompt !== undefined ? { systemPrompt: nextPrompt } : {}),
-            ...(nextAgent !== undefined ? { acpAgentId: nextAgent } : {}),
-          };
-          engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
-          // Owner explicit permissionMode/autonomyLevel overrides replace the ceiling, except on a
-          // channel session, whose ceiling they only intersect downward (never deleting or widening).
-          if ((effectiveMode !== undefined || p.autonomyLevel === null) && !isNonOwnerSession) {
-            deleteSessionCeiling(sink, p.sessionId);
-            deletedCeiling = true;
-          } else if (isNonOwnerSession) {
-            intersectAndWriteNonOwnerSessionCeiling(sink, p.sessionId, {
-              effectiveMode,
-              effectiveAutonomy,
-              previousMode: previous?.permissionMode,
-              previousAutonomy: previous?.autonomyLevel,
-            });
-          }
-        }
-        if (!deletedCeiling) {
-          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-        }
-      });
-      return { ok: true, previous: previous ?? null, now: engine.getSessionOverrides(p.sessionId) ?? null };
-    }),
+      const { previous, now } = setChatOverrides(daemon, p.sessionId, p);
+      return { ok: true, previous: previous ?? null, now: now ?? null };
+    })),
   });
 
   ctx.registerRpc({
@@ -578,13 +505,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     description: 'Update session title, place in the list (pinned, archived), project, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      title: z.string().optional(),
+      title: z.string().trim().min(1, 'A chat needs a title, which can\'t be empty').optional(),
       pinned: z.boolean().optional(),
       archived: z.boolean().optional(),
       /** Moves the chat to another project, whose folder it works in from then on. One at work moves when that is done, as `notice` says. */
       projectId: z.string().min(1).optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** Gives the chat the model that new chats begin with, in place of `model`. */
+      defaultModel: z.literal(true).optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
         id: z.string().min(1),
@@ -635,7 +564,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId
         || (nextDriverId === 'acp' && (p.acpAgentId !== undefined || (named.acpAgentId !== undefined && named.acpAgentId !== before.acpAgentId)));
       const nextAgentId = p.acpAgentId ?? named.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      const nextModel = programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model))
+      const nextModel = p.defaultModel || (programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model)))
         ? engine.rememberedModel(nextDriverId, nextAgentId) ?? null
         : p.model !== undefined && p.acpAgentId === undefined && nextDriverId === 'acp' && nextAgentId && !named.acpAgentId
           ? acpModel(nextAgentId, p.model ?? undefined)
@@ -653,6 +582,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      if (existing.model !== undefined && updated.model !== existing.model) {
+        idleDriverSessions.conversations.hadModel(p.sessionId, programKey(before.driverId, before.acpAgentId));
+      }
       const chosen = p.model?.trim();
       // A sign-in for one chat doesn't see which models were chosen, so what it chooses doesn't count either.
       if (chosen && chosen.toLowerCase() !== 'auto' && nextDriverId === 'native' && !isSessionScopedPrincipal(caller)) noteChosenModel(daemon, chosen);
@@ -670,7 +602,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
         !isAnswering
-        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        && (p.worktreePath !== undefined || p.driverId !== undefined || nextModel === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
@@ -1164,7 +1096,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
-      return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
+      return outside ? { program: outside.program, commands: outside.commands ?? [], shortensItself: outside.canCompact } : { commands: [] };
     },
   });
 
@@ -1470,9 +1402,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'models.canAnswer',
     riskClass: 'read',
-    description: 'Say whether anything is set up that answers in a chat, or in a new one with that program. A message the chat ends with because nothing was is sent once something is',
-    inputSchema: z.object({ sessionId: z.string().min(1).optional(), driverId: DriverIdSchema.optional() }).optional(),
+    description: 'Say whether anything is set up that answers in a chat, or in a new one with that program. A message the chat ends with because nothing was is sent once something is. With a model, whether its provider is set up for GoodVibes\' own agent',
+    inputSchema: z.object({ sessionId: z.string().min(1).optional(), driverId: DriverIdSchema.optional(), model: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
+      if (p?.model !== undefined) {
+        const why = await new AssistantAbility(daemon).whyNot(p.model);
+        return { canAnswer: why === undefined, ...(why === undefined ? {} : { why }) };
+      }
       if (p?.sessionId !== undefined) assertSessionScope(p.sessionId);
       const session = p?.sessionId === undefined ? undefined : sink.getSession(p.sessionId);
       if (session) live.pendingModelMessages?.note(session.id);
@@ -1952,12 +1888,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const targetWindow = p.maxChars !== undefined
-          ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
+        const modelWindow = nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
-          contextWindow: targetWindow,
+          ...(p.maxChars === undefined
+            ? { contextWindow: modelWindow }
+            : { contextWindow: Math.floor(Math.max(LEAST_CHARS_TO_KEEP, p.maxChars) / 4), readWindow: modelWindow }),
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
@@ -2593,8 +2529,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = summaryCalled(p.snapshotRef, all);
       if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
-      await evictCachedDriver(p.sessionId);
+      const undone = all.slice(all.indexOf(snap));
+      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, undone);
+      const gone = evictCachedDriver(p.sessionId);
+      idleDriverSessions.conversations.summariesTakenBack(p.sessionId, undone.map(({ snapshotId }) => snapshotId));
+      await gone;
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),
   });

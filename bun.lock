@@ -840,6 +840,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "zod@3.25.76": "patches/zod@3.25.76.patch",
+  },
   "overrides": {
     "@anthropic-ai/claude-agent-sdk-darwin-arm64": "file:./packages/driver-claude-code/no-bundled-claude",
     "@anthropic-ai/claude-agent-sdk-darwin-x64": "file:./packages/driver-claude-code/no-bundled-claude",

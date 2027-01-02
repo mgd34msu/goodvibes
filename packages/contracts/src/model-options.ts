@@ -54,8 +54,14 @@ export interface OptionValue {
   readonly value: string | boolean;
 }
 
-/** A thinking choice that leaves the level to the program, also where one is kept for all its models. */
-export const LEFT_TO_PROGRAM = 'none';
+/** A thinking choice that leaves the level to the program, also where one is kept for all its models. No level of a program is without a name. */
+export const LEFT_TO_PROGRAM = '';
+/** The level at which a model doesn't think. One that has no such level thinks as its program has it. */
+const NO_THINKING = 'none';
+
+/** Whether a thinking choice leaves the level to the program. */
+export const isLeftToProgram = (value: string | boolean, option: ModelOption | undefined): boolean =>
+  value === LEFT_TO_PROGRAM || (value === NO_THINKING && !(option && takesValue(option, value)));
 
 const LEVEL_NAMES: Readonly<Record<string, string>> = {
   default: 'Default',
@@ -132,7 +138,7 @@ export function takesValue(option: ModelOption, value: string | boolean | undefi
 export function offeredEffort(wanted: string | undefined, offered: readonly string[] | undefined): string | undefined {
   if (!wanted) return undefined;
   if (offered?.includes(wanted)) return wanted;
-  if (wanted === LEFT_TO_PROGRAM) return undefined;
+  if (wanted === NO_THINKING) return undefined;
   if (!offered) return wanted;
   return wanted === 'max' ? ['xhigh', 'high'].find((level) => offered.includes(level)) : undefined;
 }
@@ -270,8 +276,9 @@ export function carryOptions(move: {
     if (own.some((known) => known.id === id)) return [];
     const [before, after] = [findOption(from, id), findOption(to, id)];
     const next = after ? translated(value, before, after) : undefined;
+    // Of an earlier model that isn't in the list nobody knows whether it can do without thinking.
+    if (id === THINKING_OPTION && isLeftToProgram(value, before) && (before || next === undefined)) return [{ id, value: LEFT_TO_PROGRAM }];
     if (next !== undefined) return [{ id, value: next }];
-    if (id === THINKING_OPTION && value === LEFT_TO_PROGRAM) return [{ id, value }];
     // What would have run anyway is no loss.
     if (value !== false && value !== before?.default) dropped.push(valueInWords(before, { id, value }));
     return [];

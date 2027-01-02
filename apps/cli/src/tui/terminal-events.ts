@@ -20,7 +20,7 @@ import { typedInLine } from './text-input-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, joinDrafts, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -83,6 +83,7 @@ import {
 import {
   bringNextProblem,
   dropSentPrompt,
+  emptyComposer,
   forgetDraft,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -275,8 +276,6 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openFullTable(tui, actions, action.openTable);
   } else if (action.takeWay) {
     takeWay(tui, actions, action.takeWay);
-  } else if (action.openProcessId) {
-    actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
     openProgramServer(tui, actions, action.openServer);
   } else if (action.openFile) {
@@ -1226,7 +1225,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     } else if (command) {
       command.stop();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     } else {
       tui.finishLoop?.();
@@ -1273,7 +1272,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     if (cardBeingDenied(tui)) {
       tui.denialFor = undefined;
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.setTransientStatus('Left it: nothing was denied');
       actions.renderNow();
       return;
@@ -1319,7 +1318,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       tui.fleetPaneOpen = false;
       actions.renderNow();
     } else if (!tui.composer.isEmpty()) {
-      tui.composer.clear();
+      emptyComposer(tui);
       actions.renderNow();
     }
     return;
@@ -1730,10 +1729,14 @@ export function handleDaemonEvent(
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
+      const written = tui.composer.getDraft();
+      /** What was being written in the deleted chat goes along into the next one, behind what is being written there. */
+      const takeAlong = (): void => tui.composer.setDraft(joinDrafts([tui.composer.getDraft(), tui.drafts.get(deletedId) ?? written]));
       const fallback = listedChats(tui.client.getState())
-        .find((s) => s.id !== deletedId && (!tui.deps.sshActive || s.driverId === 'native'));
+        .find((s) => s.id !== deletedId && !s.archived && (!tui.deps.sshActive || s.driverId === 'native'));
       if (fallback) {
         actions.setSessionId(fallback.id);
+        takeAlong();
         actions.setTransientStatus('The chat you were in was deleted. This is another one');
         // Said once: what comes meanwhile, such as why the files of the deleted chat didn't go back, would be written over.
         actions.resyncActiveSession();
@@ -1752,6 +1755,15 @@ export function handleDaemonEvent(
         actions.setTransientStatus('This chat was deleted');
         actions.syncSpinner();
         actions.renderNow();
+        // Nothing can be written there any more. Who deleted it with `/delete` gets a new one from that.
+        if (tui.sayingItself === 0) {
+          void actions.executeSlashLine('/new').then(() => {
+            if (tui.activeSessionId === deletedId || tui.closed) return;
+            takeAlong();
+            actions.setTransientStatus('The chat you were in was deleted. This is a new one');
+            void forgetDraft(tui, deletedId);
+          }, () => {});
+        }
       }
     }
     void forgetDraft(tui, deletedId);
@@ -1773,7 +1785,7 @@ export function handleDaemonEvent(
     tui.turnStartedAt = tui.client.serviceNow();
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
-    if (env.event.type === 'turn.completed') actions.refreshGitDirty();
+    actions.refreshGit();
   }
   syncMessages(tui);
   actions.syncSpinner();

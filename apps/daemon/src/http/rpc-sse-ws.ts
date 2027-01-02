@@ -7,6 +7,7 @@ import {
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
+  projectsToWorkIn,
   SPOKEN_CALLS,
   STREAM_FILES_CHARS,
   unrefTimer,
@@ -75,7 +76,7 @@ import { callOfRequest, readCall, rpcParts, type ReadCall } from './chunked-rpc-
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
-  NOT_ITS_ADDRESS,
+  notItsAddress,
   readRequestPieces,
   type HttpRequestHelpers,
   type HttpRouterState,
@@ -205,8 +206,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     session: McpHttpWorkspaceSessionState,
   ): McpWorkspaceResolution => {
     const projects = sink.listProjects();
-    const registeredList = projects.length > 0
-      ? projects.map((p) => p.id).join(', ')
+    const listed = projectsToWorkIn(projects);
+    const registeredList = listed.length > 0
+      ? listed.map((p) => p.id).join(', ')
       : '(none)';
 
     const validateRegisteredProject = (project: ProjectRecord): McpWorkspaceResolution => {
@@ -437,12 +439,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     }
 
     // 3. Single registered project fallback
-    if (projects.length === 1) {
-      return enrichWithAdditionalWorkspaces(validateRegisteredProject(projects[0]!));
+    if (listed.length === 1) {
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(listed[0]!));
     }
 
     // 4. Fail closed (0 or >1 registered projects with no explicit selector) — NEVER fall back to process.cwd()
-    if (projects.length === 0) {
+    if (listed.length === 0) {
       return {
         ok: false,
         code: -32602,
@@ -663,7 +665,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const finish = (authRes: ResolvedRequestAuth | null): Response => {
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       const refused = (code: string, message: string): Response => withCors(Response.json({ ok: false, code, message }, { status: 403 }));
-      if (!isAllowedForRequest(authRes.viaCookie, true)) return refused('FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
+      if (!isAllowedForRequest(authRes.viaCookie, true)) return refused('FORBIDDEN_ORIGIN', notItsAddress(live));
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
       const denied = auth.authorizeDaemonRpc(authRes.principal, 'shell.snapshot', 'read');
@@ -1216,7 +1218,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
       if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
       if (!isAllowedForRequest(authRes.viaCookie)) {
-        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
+        return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: notItsAddress(live) }, { status: 403 }));
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
@@ -1405,7 +1407,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie)) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: notItsAddress(live) }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

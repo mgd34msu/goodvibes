@@ -77,7 +77,7 @@ export class OpenCodeChoices {
   private readonly models: () => Promise<readonly DriverModelInfo[] | undefined>;
   private readonly agents: () => Promise<readonly ModelOption[] | undefined>;
   /** By the agent that answers, which can have a model of its own. */
-  private readonly defaults = new Map<string | undefined, () => Promise<string | undefined>>();
+  private readonly defaults = new Map<string | undefined, () => Promise<string | null | undefined>>();
 
   constructor(
     private chosen: DriverChoice,
@@ -106,10 +106,13 @@ export class OpenCodeChoices {
     const isAgentGone = agents !== undefined && usableChoice({ options }, agents).refused.length > 0;
     // Off is always the plan agent, whichever the user picked.
     const agent = isReadOnly ? 'plan' : typeof wanted === 'string' && !isAgentGone ? wanted : undefined;
-    const hasLevel = Boolean(reasoningEffort) && reasoningEffort !== 'none' && reasoningEffort !== LEFT_TO_OPENCODE;
-    const model = chosenModel ?? (hasLevel || hadModel ? await this.defaultModel(agent) : undefined);
-    // A level of a model that isn't in the list counts as refused: nobody knows whether it has it.
-    const level = hasLevel ? usableChoice({ reasoningEffort }, (await this.models())?.find(({ id }) => id === model)?.options ?? []) : undefined;
+    const hasLevel = Boolean(reasoningEffort) && reasoningEffort !== LEFT_TO_OPENCODE;
+    const found = chosenModel ?? (hasLevel || hadModel ? await this.defaultModel(agent) : undefined);
+    const model = found ?? undefined;
+    const models = hasLevel && found !== undefined ? await this.models() : undefined;
+    // A level of a model that isn't in the list counts as refused: nobody knows whether it has it. What could not be read now
+    // refuses nothing, and the level goes along as it is.
+    const level = hasLevel ? usableChoice({ reasoningEffort }, models && (models.find(({ id }) => id === model)?.options ?? [])) : undefined;
     return {
       model,
       variant: level?.effort,
@@ -122,8 +125,9 @@ export class OpenCodeChoices {
     };
   }
 
-  private defaultModel(agent: string | undefined): Promise<string | undefined> {
-    const read = this.defaults.get(agent) ?? readOnce(() => this.server.defaultModel(agent));
+  /** Null when OpenCode names none, and undefined when that could not be read. */
+  private defaultModel(agent: string | undefined): Promise<string | null | undefined> {
+    const read = this.defaults.get(agent) ?? readOnce(async () => (await this.server.defaultModel(agent)) ?? null);
     this.defaults.set(agent, read);
     return read();
   }

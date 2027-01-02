@@ -8,7 +8,7 @@ import typescriptGrammar from 'tree-sitter-typescript/tree-sitter-typescript.was
 import parserWasm from 'web-tree-sitter/web-tree-sitter.wasm' with { type: 'file' };
 import { appendZeroWidthCluster, createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
 import type { TuiThemeTokens } from './themes.ts';
-import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
+import { graphemeDisplayWidth, segmentCells, TAB_WIDTH } from './width.ts';
 
 /**
  * `web-tree-sitter` WASM async syntax highlighter with cached theme-independent role tokens
@@ -567,7 +567,7 @@ export function roleLinesToCells(
     for (const tok of tokens) {
       if (lineOverflow) break;
       const style = styles[tok.role];
-      for (const cluster of segmentGraphemes(tok.text)) {
+      for (const cluster of segmentCells(tok.text)) {
         const cp = cluster.codePointAt(0);
         if (cp === undefined) continue;
         if (cp === 0x09) {

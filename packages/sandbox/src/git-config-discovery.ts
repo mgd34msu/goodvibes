@@ -2,6 +2,7 @@ import { accessSync, constants, existsSync, readdirSync, utimesSync, type Stats 
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closedGitSettings, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { lastingGitFolder } from './lasting-git.ts';
 import { folderWith } from './sandbox-support-folders.ts';
 import { hasSeparateSettings, hooksPathOf, isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
@@ -47,10 +48,10 @@ export const putFirst = (folder: string): string => `case $PATH in ${inShell(fol
 /**
  * For the hooks of a Git that works with a copy of the index (`git-closed-files.ts`). Git tells the hooks of a commit itself which index
  * they are for, and they know that it is not the one of other repositories. For any other hook, the `git` that is put first here
- * gives the copy to the Gits of that repository alone.
+ * gives the copy to the Gits of that repository alone. In the hooks of a commit it sees to what they add.
  */
-export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ] && [ "\${GIT_INDEX_FILE-}" = "$GV_INDEX" ]; then
-  unset GIT_INDEX_FILE
+export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ]; then
+  [ "\${GIT_INDEX_FILE-}" != "$GV_INDEX" ] || unset GIT_INDEX_FILE
   PATH=$GV_FIRST:$PATH
 fi
 `;
@@ -310,7 +311,7 @@ unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
-  [ "$gv_git" != ${inShell(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
+  [ "$gv_git" != ${inShell(join(own, 'git'))} ] && [ "$gv_git" != ${inShell(join(lastingGitFolder(home), 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
   gv_git=
 done
 if [ -z "$gv_git" ]; then

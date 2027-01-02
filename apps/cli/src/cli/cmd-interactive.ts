@@ -1,5 +1,5 @@
 import {
-  approvalChoices, approvalsIn, approvedText, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+  approvalChoices, approvalsIn, approvedText, lastChat, listedChats, modeOfChat, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
@@ -55,7 +55,6 @@ import {
   folderOfSessionHere,
   inStartFolder,
   isOnThisComputer,
-  lastChat,
   placeOfSession,
   placeOnHost,
   projectToStartIn,

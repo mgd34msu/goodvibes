@@ -563,4 +563,29 @@ describe('salvageGoodVibesHomeDatabase', () => {
       postDb.close();
     }
   });
+
+  test('a database without its end, and without the rows that say which changes it has had, is saved and opens again', async () => {
+    const dir = makePrivateTempDir();
+    const dbPath = join(dir, 'goodvibes.db');
+    const sink = new EventSink(dbPath);
+    const count = sink.db.query<{ readonly n: number }, []>('SELECT COUNT(*) AS n FROM projects');
+    const add = sink.db.query('INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, 1, 1)');
+    for (let i = 0; i < 300; i += 1) add.run(`p${i}`, `Project ${i}`, `/work/${i}/${'x'.repeat(100)}`);
+    expect(count.get()?.n).toBe(300);
+    sink.close();
+
+    const damaged = readFileSync(dbPath);
+    const change = Math.floor(damaged.indexOf('core_v4_projects_without_branch') / 4096) * 4096;
+    damaged.fill(0x5a, change, change + 4096);
+    writeFileSync(dbPath, damaged.subarray(0, -4096), { mode: 0o600 });
+
+    const report = await salvageGoodVibesHomeDatabase(dir);
+    expect(report.tables.find(({ table }) => table === 'schema_migrations')).toMatchObject({ rowsFailed: 0 });
+    const again = new EventSink(dbPath);
+    try {
+      expect(again.allProjects().length).toBeGreaterThan(200);
+    } finally {
+      again.close();
+    }
+  });
 });

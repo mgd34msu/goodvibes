@@ -34,7 +34,7 @@ The question "Do you trust the folder …?" has Yes as its answer when you press
 
 - **Why**: You opened the folder yourself, and nearly always it is your own project. Before you answer, GoodVibes runs nothing that lies in the folder and takes no settings from its `bunfig.toml`, `.env`, `tsconfig.json` or `package.json`.
 - **What it does**: In a folder you trust, GoodVibes' own agent follows its `AGENTS.md` or `CLAUDE.md`, its skills are on, and its Git hooks run when you commit.
-- **What you can set**: Answer `n` in a folder you don't know. `goodvibes untrust <folder>` takes the trust back at any time.
+- **What you can set**: Answer `n` in a folder you don't know. You are asked once for each folder, and the answer counts in all your windows, browsers and devices. In the web app you can change it in the side panel, under **Chat**, **Folders**. `goodvibes untrust <folder>` takes the trust back at any time.
 
 ---
 
@@ -108,4 +108,4 @@ Mail, the calendar, memory, skills, schedules and 33 other parts of GoodVibes ar
 
 - **Why they are off**: What you don't use runs nothing and adds no tools to the requests.
 - **Why they are not shown**: A page for something that is off only leads to a dead end. What you see is what works.
-- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on.
+- **What is left**: Your assistant is offered until you set it up for the first time, because setting it up is what switches it on. A command that you type although its part is off tells you where you switch it on. In a shell, one that makes something, such as `goodvibes memory save`, switches its part on and says so.

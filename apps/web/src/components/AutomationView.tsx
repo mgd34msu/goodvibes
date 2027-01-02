@@ -107,6 +107,8 @@ const WHEN_OFF: Record<AutomationSubTab, string> = {
   jira: 'Jira is switched off.',
 };
 
+const TABS_WITHOUT_ICONS = 10;
+
 interface WatcherChangeView {
   readonly watcherId: string;
   readonly path: string;
@@ -352,25 +354,28 @@ export function AutomationView(props: {
   });
   const workflowPart = { client, hostId, machines: otherMachines, onSaved: () => loadTab(), onNotify };
 
+  const tabs = ([
+    ['workflows', 'Workflows', Workflow],
+    ['schedules', 'Schedules', Clock],
+    ['triggers', 'Triggers', Zap],
+    ['watchers', 'Watchers', Eye],
+    ['ci', 'Checks', Activity],
+    ['hooks', 'Hooks', Webhook],
+    ['gitlab', 'GitLab', GitMerge],
+    ['forgejo', 'Forgejo', GitPullRequest],
+    ['bitbucket', 'Bitbucket', GitPullRequest],
+    ['azure-devops', 'Azure DevOps', GitPullRequest],
+    ['linear', 'Linear', Layers],
+    ['jira', 'Jira', Bell],
+  ] as const).filter(([id]) => isHere(id));
+
   return (
     <div className="gv-dest-stack">
       <div className="gv-row-wrap">
-        {([
-          ['workflows', 'Workflows', Workflow],
-          ['schedules', 'Schedules', Clock],
-          ['triggers', 'Triggers', Zap],
-          ['watchers', 'Watchers', Eye],
-          ['ci', 'Checks', Activity],
-          ['hooks', 'Hooks', Webhook],
-          ['gitlab', 'GitLab', GitMerge],
-          ['forgejo', 'Forgejo', GitPullRequest],
-          ['bitbucket', 'Bitbucket', GitPullRequest],
-          ['azure-devops', 'Azure DevOps', GitPullRequest],
-          ['linear', 'Linear', Layers],
-          ['jira', 'Jira', Bell],
-        ] as const).filter(([id]) => isHere(id)).map(([id, label, Icon]) => (
+        {tabs.map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
-            <Icon size={13} /> {label}
+            {/* All of them stay on one row: with this many there is no room for icons */}
+            {tabs.length < TABS_WITHOUT_ICONS && <Icon size={13} />} {label}
           </button>
         ))}
       </div>
@@ -469,7 +474,7 @@ export function AutomationView(props: {
                   </select>
                 )}
                 {!trGrant && <textarea className="gv-input" rows={2} aria-label="What the agent should do then" placeholder="What the agent should do then" value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
-                <ProjectSelect label="Project of the trigger" places={projectPlaces(state.projects)} value={trProject ?? ''} onChange={setTrProject} />
+                <ProjectSelect label="Project of the trigger" places={projectPlaces(state.projects, trProject)} value={trProject ?? ''} onChange={setTrProject} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"

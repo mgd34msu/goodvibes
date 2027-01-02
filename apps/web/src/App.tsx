@@ -1,15 +1,16 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
-  SIGNED_OUT, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
+  chooseReasoningEffort, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
+  SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LevelPicked,
 } from '@goodvibes/client-runtime';
-import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
+import { listedProjects, permissionModeToAutonomyLevel, projectsToWorkIn, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
 import { ASSISTANT_CHAT_ID } from '@goodvibes/contracts/assistant-chat';
 import { failedModuleText } from '@goodvibes/contracts/module-start-failures';
 import { NOTHING_SHOWN, PLUGIN_QUESTION_IS_OVER } from '@goodvibes/contracts/plugin-screen';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
+import type { TrustOfFolder } from './components/FolderTrust.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { LeftOfChat } from './components/RemainingWorktrees.tsx';
@@ -25,9 +26,10 @@ import {
   consumePairingFragment, defaultSameOriginWsUrl, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
+import { forgetDeletedDraft } from './lib/draft-storage.ts';
 import { evaluateAppGlobalShortcut, hasOpenModalInDom, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
-import { hasOpenModal } from './lib/modal-stack-state.ts';
+import { hasOpenModal, modalStack } from './lib/modal-stack-state.ts';
 import type { Renamed } from './lib/rename-drafts.ts';
 import { messageField } from './lib/toast-placement.ts';
 import { OpenImport } from './lib/import-dialog-state.ts';
@@ -65,17 +67,6 @@ import { checkForPwaUpdate } from './lib/pwa.ts';
 export interface ExtractedShareLocation {
   readonly token: string;
   readonly cleanedUrl: string;
-}
-
-export interface SessionDeleteRpcResult {
-  readonly ok?: boolean | undefined;
-  readonly worktreePreserved?: boolean | undefined;
-  readonly worktreeRemoved?: boolean | undefined;
-  readonly removedWorktreePaths?: readonly string[] | undefined;
-  readonly worktreePath?: string | undefined;
-  readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
-  readonly warning?: string | undefined;
 }
 
 /**
@@ -138,37 +129,6 @@ function pushHash(hash: string): void {
   }
 }
 
-const CHAT_DELETED = 'The chat was deleted.';
-
-/**
- * Format user-facing status for `session.delete`, surfacing any preserved managed worktree warning.
- */
-export function formatSessionDeleteOutcome(
-  res: SessionDeleteRpcResult | null | undefined,
-): {
-  readonly preserved: boolean;
-  readonly message: string;
-  readonly worktreePath?: string | undefined;
-  readonly branchName?: string | undefined;
-  readonly preservedWorktrees?: readonly LeftWorktree[] | undefined;
-} {
-  if (res?.worktreePreserved) {
-    const fallback = res.worktreePath
-      ? `The chat is deleted. Its worktree at ${res.worktreePath} stays, because it has uncommitted files or unmerged commits.`
-      : 'The chat is deleted. Its worktree stays, because it has uncommitted files or unmerged commits.';
-    return {
-      preserved: true,
-      message: res.warning?.trim() || fallback,
-      ...(res.worktreePath ? { worktreePath: res.worktreePath } : {}),
-      ...(res.branchName ? { branchName: res.branchName } : {}),
-      ...(res.preservedWorktrees && res.preservedWorktrees.length > 0
-        ? { preservedWorktrees: res.preservedWorktrees }
-        : {}),
-    };
-  }
-  return { preserved: false, message: CHAT_DELETED };
-}
-
 export {
   buildClientRoutes, normalizeHttpBaseUrl, performSignOutReset, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
@@ -180,6 +140,8 @@ const DeferredStartup = lazy(() => import('./components/DeferredStartup.tsx').th
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
+const DeleteChat = lazy(() => import('./components/DeleteChat.tsx').then((m) => ({ default: m.DeleteChat })));
+const DenyByLink = lazy(() => import('./components/DenyByLink.tsx').then((m) => ({ default: m.DenyByLink })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const DesktopHosts = lazy(() => import('./components/DesktopHosts.tsx').then((m) => ({ default: m.DesktopHosts })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
@@ -278,23 +240,14 @@ export function App() {
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const deletedHereRef = useRef<string>(undefined);
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<LeftOfChat | null>(null);
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
-    readonly path: string;
-    readonly status: 'unknown' | 'untrusted';
-  } | null>(null);
+  /** The folder of which nobody has said yet whether it is trusted. */
+  const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<string | null>(null);
   const [workspaceTrustBusy, setWorkspaceTrustBusy] = useState(false);
   const [workspaceTrustChanges, setWorkspaceTrustChanges] = useState(0);
-  const [dismissedUntrustedPaths, setDismissedUntrustedPaths] = useState<readonly string[]>(() => {
-    try {
-      const raw = JSON.parse(safeGetLocalStorage('gv_dismissed_untrusted_workspaces') ?? '[]') as unknown;
-      return Array.isArray(raw) ? raw.filter((p): p is string => typeof p === 'string' && p.length > 0) : [];
-    } catch {
-      return [];
-    }
-  });
 
   // Persisted UI preferences
   const [chosenTheme, setChosenTheme] = useState(readTheme);
@@ -484,7 +437,9 @@ export function App() {
     ?? (state.signInProblem && state.connection === 'connected' ? `You may have to sign in again when you load this page again: ${state.signInProblem}` : undefined));
   const sessions = useSessionList(clientStore);
   const chats = useListedChats(clientStore);
+  const lastChatId = useClientStore(clientStore, (known) => lastChat(known)?.id);
   const projects = useProjectList(clientStore);
+  const listed = useMemo(() => listedProjects(projects), [projects]);
   /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
   const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
   const approvals = usePendingApprovals(clientStore);
@@ -820,8 +775,8 @@ export function App() {
     ) {
       recentlyCreatedSessionRef.current = null;
     }
-    if (!activeSessionId && chats.length > 0) {
-      setActiveSessionId(chats[0]!.id);
+    if (!activeSessionId && lastChatId) {
+      setActiveSessionId(lastChatId);
       return;
     }
     if (!activeSessionId || connection !== 'connected') return;
@@ -840,11 +795,14 @@ export function App() {
       || drivers.length > 0
       || hasCursor;
     if (isAuthoritativeSnapshot) {
-      setActiveSessionId(chats[0]?.id);
+      // A page that was away for long hears of it only now
+      if (activeClientState) forgetDeletedDraft(activeClientState, activeSessionId, true, true);
+      if (explicitlyDeleted && deletedHereRef.current !== activeSessionId) notify('The chat you were in was deleted.');
+      setActiveSessionId(lastChatId);
       // With a link that leads back to it at the same moment nothing else has changed
       setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, projects.length, sessions, chats, timesLeft]);
+  }, [activeClientState, activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, notify, projects.length, sessions, lastChatId, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
@@ -884,8 +842,8 @@ export function App() {
   const chatMode = modeOfChat({ permissionMode }, activeSession);
   const chatEffort = (shownPick && shownPick.sessionId === activeSession?.id ? undefined : activeSession?.reasoningEffort) ?? reasoningEffort;
   const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
-    [projects, activeSession],
+    () => projects.find((p) => p.id === activeSession?.projectId) ?? (isEverythingHere ? listed : projectsToWorkIn(projects))[0],
+    [projects, listed, isEverythingHere, activeSession],
   );
   const activeCwd = folderOfChat(activeSession, { projects, assistantProject }) ?? activeProject?.path ?? '.';
   // The assistant's folder is GoodVibes' own, so nobody is asked whether it is trusted. Its list and the profile have to do with no folder.
@@ -905,20 +863,9 @@ export function App() {
     let cancelled = false;
     const reqEpoch = hostEpochRef.current;
     void activeClient
-      .call<{ path?: string; status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>(
-        'workspace.trust.status',
-        { path: folderToTrust },
-      )
-      .then((res) => {
-        if (cancelled || hostEpochRef.current !== reqEpoch) return;
-        const resolvedPath = res?.path?.trim() || folderToTrust;
-        if (res?.status === 'unknown') {
-          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'unknown' });
-        } else if (res?.status === 'untrusted' && !dismissedUntrustedPaths.includes(resolvedPath)) {
-          setWorkspaceTrustPrompt({ path: resolvedPath, status: 'untrusted' });
-        } else {
-          setWorkspaceTrustPrompt(null);
-        }
+      .call<TrustOfFolder>('workspace.trust.status', { path: folderToTrust })
+      .then(({ path, status }) => {
+        if (!cancelled && hostEpochRef.current === reqEpoch) setWorkspaceTrustPrompt(status === 'unknown' ? path : null);
       })
       .catch(() => {
         if (!cancelled && hostEpochRef.current === reqEpoch) {
@@ -928,7 +875,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientState, activeEnvId, folderToTrust, connection, dismissedUntrustedPaths, isEverythingHere]);
+  }, [activeClientState, activeEnvId, folderToTrust, connection, isEverythingHere]);
 
   const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
     if (!clientRef.current) return;
@@ -937,14 +884,7 @@ export function App() {
     try {
       await callWithStepUp('workspace.trust.set', { path, trusted });
       if (hostEpochRef.current !== reqEpoch) return;
-      if (!trusted) {
-        setDismissedUntrustedPaths((prev) => {
-          const next = prev.includes(path) ? prev : [...prev.slice(-63), path];
-          safeSetLocalStorage('gv_dismissed_untrusted_workspaces', JSON.stringify(next));
-          return next;
-        });
-      }
-      setWorkspaceTrustPrompt((prompt) => (prompt?.path === path ? null : prompt));
+      setWorkspaceTrustPrompt((asked) => (asked === path ? null : asked));
       setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
@@ -962,7 +902,6 @@ export function App() {
       }
     }
   }, [callWithStepUp, notify]);
-  const trustFolder = useCallback((folder: string): Promise<void> => decideWorkspaceTrust(folder, true), [decideWorkspaceTrust]);
 
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
@@ -985,7 +924,8 @@ export function App() {
       )
     ) return activeSessionId;
     try {
-      let projectId = (await whenLoaded(client)).projects[0]?.id;
+      const loaded = await whenLoaded(client);
+      let projectId = (mayDoEverything(loaded.rights) ? listedProjects : projectsToWorkIn)(loaded.projects)[0]?.id;
       if (isGone()) return undefined;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>(
@@ -1202,7 +1142,6 @@ export function App() {
       if (!e.repeat) shortcutKeyRef.current = undefined;
       // Held down, it stays the one press it was, also when a window has opened since: the browser would print on Ctrl+P.
       else if (shortcutKeyRef.current === e.code) { e.preventDefault(); return; }
-      if (hasOpenModal()) return;
       const inInput = isEditableKeyTarget(e.target);
       const action = evaluateAppGlobalShortcut({
         key: e.key,
@@ -1213,15 +1152,23 @@ export function App() {
         shiftKey: e.shiftKey,
         defaultPrevented: e.defaultPrevented,
         signedOut,
-        modalOpen: hasOpenModal(),
         target: e.target,
-        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
-        doc: typeof document !== 'undefined' ? document : null,
+        activeElement: document.activeElement,
       });
       if (action !== 'ignore' && action !== 'escape') {
+        // Also with a window open: the browser has other uses for these keys, such as to print.
         e.preventDefault();
         shortcutKeyRef.current = e.code;
         if (e.repeat) return;
+      }
+      if (hasOpenModal() || hasOpenModalInDom(document)) {
+        // The key that opened a window closes it, as long as no other one lies on top of it.
+        if (modalStack.length > 1) return;
+        if (action === 'palette') setPaletteOpen(false);
+        if (action === 'settings') setSettingsOpen(false);
+        if (action === 'shortcuts') setShortcutsOpen(false);
+        if (action === 'artifacts') setArtifactsOpen(false);
+        return;
       }
       if (action === 'palette') {
         setPaletteOpen((v) => !v);
@@ -1253,8 +1200,6 @@ export function App() {
         return;
       }
       if (action === 'escape') {
-        if (e.defaultPrevented) return;
-        if (hasOpenModal()) return;
         if (accountMenuOpen) { setAccountMenuOpen(false); return; }
         // All modals handle Escape in capture phase via `isTopmostModal(dialogRef.current)`
         // against the live modal stack; never dismiss background modals in a static order here.
@@ -1275,7 +1220,6 @@ export function App() {
         }
         // In the message box, an open list or a suggestion takes the key before it gets here.
         if (inInput && e.target !== messageField()) return;
-        if (hasOpenModalInDom(document)) return;
         // A second stop ends the program at once, so a key that is held down stops only once.
         if (e.repeat || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || isInputMethodKey({ nativeEvent: e })) return;
         // There the list of chats and the side panel lie over the reply.
@@ -1313,27 +1257,6 @@ export function App() {
     openShortcuts: () => setShortcutsOpen(true),
     notify,
   }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, reach, toggleInspector]);
-
-  const handleAddProject = useCallback(async (): Promise<string | undefined> => {
-    if (!newProjectPath.trim() || !clientRef.current) return undefined;
-    const reqEpoch = hostEpochRef.current;
-    const segs = newProjectPath.trim().split('/').filter(Boolean);
-    try {
-      const { id } = await callWithStepUp<{ readonly id: string }>('project.upsert', {
-        name: segs[segs.length - 1] ?? 'Repo',
-        path: newProjectPath.trim(),
-      });
-      if (hostEpochRef.current !== reqEpoch) return undefined;
-      setNewProjectPath((now) => (now === newProjectPath ? '' : now));
-      notify('The project was added.', 'success');
-      return id;
-    } catch (err) {
-      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
-        notify(err instanceof Error ? err.message : String(err), 'error');
-      }
-      return undefined;
-    }
-  }, [callWithStepUp, newProjectPath, notify]);
 
   const handleMoveSession = useCallback(async (sessionId: string, projectId: string): Promise<void> => {
     const project = projects.find(({ id }) => id === projectId);
@@ -1534,11 +1457,14 @@ export function App() {
             destination={destination}
             connection={connection}
             approvalsCount={approvals.length}
-            projects={projects}
+            projects={listed}
+            canMoveChats={projects.length > 1}
             activeProjectName={activeProject?.name}
             newProjectPath={newProjectPath}
             onChangeNewProjectPath={setNewProjectPath}
-            onAddProject={handleAddProject}
+            connectionId={hostMountKey}
+            callRpc={callWithStepUp}
+            onNotify={notify}
             onMoveSession={(id, projectId) => void handleMoveSession(id, projectId)}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}
@@ -1588,6 +1514,7 @@ export function App() {
         <main className="gv-main">
           <AppTopbar
             destination={destination}
+            isReached={connection === 'connected' || lastError instanceof SignInRefusedError}
             activeSession={activeSession}
             activePlace={(destination === 'chat' && (activeSession?.machine ?? (activeSession?.projectId === assistantProject?.id && assistantProject))) || activeProject}
             activeFleetCount={activeFleetCount}
@@ -1631,7 +1558,7 @@ export function App() {
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
             >
               <span>
-                <strong>Do you trust the folder {workspaceTrustPrompt.path}?</strong>{' '}
+                <strong>Do you trust the folder {workspaceTrustPrompt}?</strong>{' '}
                 Until you do, its AGENTS.md or CLAUDE.md isn't read, its skills stay off and its Git hooks don't run.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -1639,7 +1566,7 @@ export function App() {
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, true)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt, true)}
                 >
                   {workspaceTrustBusy ? 'Saving…' : 'Trust Folder'}
                 </button>
@@ -1647,7 +1574,7 @@ export function App() {
                   type="button"
                   className="gv-btn"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt, false)}
                 >
                   Not This Folder
                 </button>
@@ -1827,7 +1754,8 @@ export function App() {
                 }}
                 onOpenWayIn={(tab) => {
                   setInspectorOpen(false);
-                  if (isSwitchedOff(reach, MACHINE_PAGE_MODULES[tab])) { openSettingsTab('modules'); return; }
+                  // The button for the links switches them on itself
+                  if (tab !== 'links' && isSwitchedOff(reach, MACHINE_PAGE_MODULES[tab])) { openSettingsTab('modules'); return; }
                   navigate('places');
                   setPlacesInitialTab({ tab, seq: ++deepLinkSeqRef.current });
                 }}
@@ -1837,7 +1765,7 @@ export function App() {
                 onClose={() => setInspectorOpen(false)}
                 onNotify={notify}
                 trustChanges={workspaceTrustChanges}
-                onTrustFolder={trustFolder}
+                onDecideTrust={decideWorkspaceTrust}
                 onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                 onSendToChat={(text) => void sendToChat(text)}
               />
@@ -1908,38 +1836,17 @@ export function App() {
 
       {confirmDeleteId !== null && (
         <Suspense fallback={null}>
-          <ConfirmDialog
-            open
-            title="Delete This Chat?"
-            message={deleteChatText(sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat')}
-            confirmLabel="Delete"
-            danger
-            onCancel={() => setConfirmDeleteId(null)}
-            onConfirm={async () => {
-              const targetId = confirmDeleteId;
-              setConfirmDeleteId(null);
-              if (!targetId) return;
-              const reqEpoch = hostEpochRef.current;
-              try {
-                const res = await callWithStepUp<SessionDeleteRpcResult>('session.delete', { sessionId: targetId });
-                if (hostEpochRef.current !== reqEpoch) return;
-                setActiveSessionId((now) => (now === targetId ? undefined : now));
-                const outcome = formatSessionDeleteOutcome(res);
-                const isAskable = outcome.preserved && isEverythingHere;
-                notify(outcome.preserved && !isAskable ? outcome.message : CHAT_DELETED, 'info');
-                if (isAskable) {
-                  setPreservedWorktreeConfirm({
-                    sessionId: targetId,
-                    warning: outcome.message,
-                    ...(outcome.worktreePath ? { worktreePath: outcome.worktreePath } : {}),
-                    ...(outcome.branchName ? { branchName: outcome.branchName } : {}),
-                    ...(outcome.preservedWorktrees ? { preservedWorktrees: outcome.preservedWorktrees } : {}),
-                  });
-                }
-              } catch (err) {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              }
-            }}
+          <DeleteChat
+            sessionId={confirmDeleteId}
+            title={sessions.find(({ id }) => id === confirmDeleteId)?.title ?? 'This chat'}
+            mayRemoveWorktrees={isEverythingHere}
+            call={callWithStepUp}
+            hostEpochRef={hostEpochRef}
+            deletedHereRef={deletedHereRef}
+            onClose={() => setConfirmDeleteId(null)}
+            onDeleted={(deletedId) => setActiveSessionId((now) => (now === deletedId ? undefined : now))}
+            onLeft={setPreservedWorktreeConfirm}
+            onNotify={notify}
           />
         </Suspense>
       )}
@@ -1958,44 +1865,16 @@ export function App() {
 
       {confirmDenyApproval !== null && (
         <Suspense fallback={null}>
-          <ConfirmDialog
-            open
-            title="Deny This?"
-            message={(() => {
-              const matched = approvals.find((a) => a.id === confirmDenyApproval.approvalId);
-              return matched
-                ? `The link you opened denies what the agent is asking you: "${matched.summary}".`
-                : 'The link you opened denies something the agent is asking you.';
-            })()}
-            confirmLabel={connection === 'connected' ? 'Deny' : 'Connecting…'}
-            confirmDisabled={connection !== 'connected' || !clientRef.current}
-            danger
-            onCancel={() => setConfirmDenyApproval(null)}
-            onConfirm={async () => {
-              const pending = confirmDenyApproval;
-              if (!pending || !clientRef.current || connection !== 'connected') return;
-              setConfirmDenyApproval(null);
-              if (hostEpochRef.current !== pending.hostEpoch) return;
-              const activeScope = resolvePushHostScope(clientRef.current);
-              const isHostMismatch = Boolean(
-                (pending.targetEnvId && activeEnvIdRef.current !== pending.targetEnvId)
-                || (pending.targetHostScope && activeScope && activeScope !== pending.targetHostScope)
-                || (pending.targetHostScope && !activeScope),
-              );
-              if (isHostMismatch) {
-                notify('Nothing was denied, as this was asked on another computer. Switch to it first.', 'info');
-                return;
-              }
-              const reqEpoch = hostEpochRef.current;
-              try {
-                await callWithStepUp('approval.resolve', { approvalId: pending.approvalId, approved: false });
-                if (hostEpochRef.current === reqEpoch) {
-                  notify('Denied.', 'info');
-                }
-              } catch (err) {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              }
-            }}
+          <DenyByLink
+            pending={confirmDenyApproval}
+            summary={approvals.find(({ id }) => id === confirmDenyApproval.approvalId)?.summary}
+            isConnected={connection === 'connected'}
+            clientRef={clientRef}
+            activeEnvIdRef={activeEnvIdRef}
+            hostEpochRef={hostEpochRef}
+            call={callWithStepUp}
+            onClose={() => setConfirmDenyApproval(null)}
+            onNotify={notify}
           />
         </Suspense>
       )}

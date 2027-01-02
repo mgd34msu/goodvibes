@@ -373,7 +373,7 @@ export function extractStructuredPluginPanel(
 function metricToneClass(tone: PluginPanelMetricTone | undefined): string {
   if (tone === 'good') return 'gv-pill gv-pill-ok';
   if (tone === 'warn') return 'gv-pill gv-pill-warn';
-  if (tone === 'bad') return 'gv-pill gv-pill-bad';
+  if (tone === 'bad') return 'gv-pill gv-pill-danger';
   return 'gv-pill';
 }
 
@@ -730,8 +730,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                 style={{
                   padding: 8,
                   borderRadius: 6,
-                  background: 'var(--bg-subtle, rgba(255,255,255,0.03))',
-                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--line)',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 4,
@@ -876,7 +876,6 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                     minHeight: 280,
                     border: '1px solid var(--line)',
                     borderRadius: 8,
-                    background: 'var(--bg-2)',
                   }}
                 />
               ) : null

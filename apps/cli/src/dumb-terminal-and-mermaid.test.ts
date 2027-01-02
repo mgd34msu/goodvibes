@@ -1051,7 +1051,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
         stderr: (s) => schemaStderr.push(s),
       });
       expect(codeSchema).not.toBe(0);
-      expect(schemaStderr.join('')).toContain('Missing required --schema fields: field_RED_x');
+      expect(schemaStderr.join('')).toContain('answer lacks the field "field_');
       expect(schemaStderr.join('')).not.toContain('\x1b');
 
       // 3. support-bundle export destination path sanitization

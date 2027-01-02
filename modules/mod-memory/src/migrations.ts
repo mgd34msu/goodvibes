@@ -199,6 +199,12 @@ const MOD_MEMORY_V9_SUGGESTIONS_SQL = `
         )
       );
   END;
+  -- Its text can become the one from before again, and in another place there are others to compare it with
+  CREATE TRIGGER mod_memories_to_compare AFTER UPDATE OF title, content, scope, scope_id ON mod_memories
+    WHEN (new.title, new.content, new.scope, new.scope_id) IS NOT (old.title, old.content, old.scope, old.scope_id) BEGIN
+    DELETE FROM mod_memory_compared WHERE record_id = new.id;
+    DELETE FROM mod_memory_compared_pairs WHERE new.id IN (first_id, second_id);
+  END;
   CREATE TRIGGER mod_memories_gone AFTER DELETE ON mod_memories BEGIN
     DELETE FROM mod_memory_consolidation_proposals WHERE status = 'pending' AND old.id IN (primary_id, secondary_id);
   END;

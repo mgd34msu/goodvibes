@@ -808,7 +808,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         return;
       }
       if (res.ok) {
-        safeRemoveSessionStorage('gv_ws_token');
         goOnWith({ wsUrl: defaultSameOriginWsUrl(), token: '' });
       } else if (res.status === 'refused') {
         joinByLink();
@@ -1020,7 +1019,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage:
     // same-origin exchanges for an HttpOnly `gv_session` cookie, and `keepPairing` keeps it encrypted.
-    safeRemoveSessionStorage('gv_ws_token');
     if (shareLink) openWithoutPairing();
     else rememberConnection(undefined);
     // Kept once it has proved right. This computer lets the page in without it.
@@ -1076,9 +1074,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientStore.setState(createInitialClientState(), true);
     safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     manualRemoteOverrideRef.current = true;
-    // Never leave an orphaned unscoped token in sessionStorage when switching to relay mode
     safeRemoveSessionStorage('gv_ws_url');
-    safeRemoveSessionStorage('gv_ws_token');
     safeRemoveSessionStorage('gv_env_id');
     safeRemoveSessionStorage('gv_env_label');
     const cleanToken = token.trim();
@@ -1202,7 +1198,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       // any non-default loopback port/URL, only clearing when returning to the default local daemon.
       manualRemoteOverrideRef.current = envId !== 'default' || primaryRoute.kind === 'relay' || !isDefaultLocalDaemonTarget(validatedPrimary);
       if (activeEnvIdRef.current !== envId) {
-        safeRemoveSessionStorage('gv_ws_token');
         if (primaryRoute.kind === 'relay') {
           safeRemoveSessionStorage('gv_ws_url');
           safeRemoveSessionStorage('gv_env_id');
@@ -1223,7 +1218,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       manualRemoteOverrideRef.current = envId !== 'default';
       if (activeEnvIdRef.current !== envId) {
         safeRemoveSessionStorage('gv_ws_url');
-        safeRemoveSessionStorage('gv_ws_token');
         safeRemoveSessionStorage('gv_env_id');
         safeRemoveSessionStorage('gv_env_label');
       }

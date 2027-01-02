@@ -21,8 +21,8 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
-import type { PluginText, SessionRecord } from '@goodvibes/contracts';
+import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import type { PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
@@ -40,7 +40,7 @@ import type { UiTheme } from '../lib/themes.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
-import { ChatRows, MoveChatMenu, NewProject, ProjectFolder, SidebarPart } from './SidebarProjects.tsx';
+import { ChatRows, MoveChatMenu, NewProject, ProjectFolder, ProjectMenu, SidebarPart } from './SidebarProjects.tsx';
 
 const AppAccountMenu = lazy(() =>
   import('./AppAccountMenu.tsx').then((m) => ({ default: m.AppAccountMenu })),
@@ -56,12 +56,15 @@ export interface AppSidebarProps extends Reach {
   readonly destination: Destination;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
+  /** Those on the list. Chats can be in one that isn't. */
   readonly projects: ClientRuntimeState['projects'];
+  readonly canMoveChats: boolean;
   readonly activeProjectName: string | undefined;
   readonly newProjectPath: string;
   readonly onChangeNewProjectPath: (path: string) => void;
-  /** Gives the id of the project, or nothing when it could not be added. */
-  readonly onAddProject: () => Promise<string | undefined>;
+  readonly connectionId: string;
+  readonly callRpc: ProgramRpcCall;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onMoveSession: (sessionId: string, projectId: string) => void;
   readonly showArchived: boolean;
   readonly onToggleShowArchived: () => void;
@@ -330,11 +333,12 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
   const [openProjects, setProjectOpen] = useKeptIds('gv_sidebar_open_projects');
   const [isAdding, setIsAdding] = useState(false);
   const [moving, setMoving] = useState<{ readonly chat: SessionRecord; readonly button: HTMLElement }>();
+  const [menuOf, setMenuOf] = useState<{ readonly project: ProjectRecord; readonly button: HTMLElement }>();
   const { carried, shownBy, onPress } = useCarrying<SessionRecord>(list, (chat, projectId) => {
     if (chat.projectId !== projectId) props.onMoveSession(chat.id, projectId);
   });
   const onMove = useStableCallback((chat: SessionRecord, button: HTMLElement) => setMoving({ chat, button }));
-  const canMove = isEverythingHere && projects.length > 1;
+  const canMove = isEverythingHere && props.canMoveChats && projects.length > 0;
 
   const isFiltered = filterText !== '';
   const pinned = useMemo(() => sessions
@@ -346,12 +350,6 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
     [filteredSessions, isFiltered, showArchived, pinnedSet],
   );
 
-  const addProject = async (): Promise<void> => {
-    const id = await props.onAddProject();
-    if (id === undefined) return;
-    setIsAdding(false);
-    setProjectOpen(id, true);
-  };
   const part = (id: string) => ({
     isOpen: !closedParts.has(id),
     onToggle: () => setPartClosed(id, !closedParts.has(id)),
@@ -416,9 +414,16 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
             <NewProject
               path={props.newProjectPath}
               takesFocus={isAdding}
+              projects={projects}
+              connectionId={props.connectionId}
+              callRpc={props.callRpc}
               onChange={props.onChangeNewProjectPath}
-              onAdd={() => void addProject()}
+              onAdded={(id) => {
+                setIsAdding(false);
+                setProjectOpen(id, true);
+              }}
               onClose={() => setIsAdding(false)}
+              onNotify={props.onNotify}
             />
           )}
           {projects.map((project) => (
@@ -436,6 +441,7 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
               pinnedSet={pinnedSet}
               archivedSet={archivedSet}
               rowOf={rowOf}
+              onMenu={isEverythingHere ? (button) => setMenuOf({ project, button }) : undefined}
             />
           ))}
         </SidebarPart>
@@ -498,6 +504,15 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
           onClose={() => setMoving(undefined)}
         />
       )}
+      {menuOf && (
+        <ProjectMenu
+          project={menuOf.project}
+          anchor={menuOf.button}
+          callRpc={props.callRpc}
+          onNotify={props.onNotify}
+          onClose={() => setMenuOf(undefined)}
+        />
+      )}
       {carried && createPortal(
         <div ref={shownBy} className="gv-carried-chat gv-truncate" aria-hidden="true">{carried.row.title}</div>,
         document.body,
@@ -556,7 +571,7 @@ export function AppSidebar(props: AppSidebarProps) {
 
   const hasAssistant = hasDestination(props, 'assistant');
   const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
-  const { activeSessionId, isAssistantsChat, sessions, onSelectSession } = props;
+  const { activeSessionId, isAssistantsChat, sessions, archivedSet, onSelectSession } = props;
   /** The user's own chat that was open last. */
   const lastChat = useRef<string>(undefined);
   useEffect(() => { if (activeSessionId && !isAssistantsChat) lastChat.current = activeSessionId; }, [activeSessionId, isAssistantsChat]);
@@ -567,7 +582,7 @@ export function AppSidebar(props: AppSidebarProps) {
     }
     // The chat that is open is the assistant's, which has a place of its own
     const chat = sessions.find((one) => one.id === lastChat.current)
-      ?? sessions.reduce<SessionRecord | undefined>((newest, one) => (one.agent || (newest && newest.updatedAt >= one.updatedAt) ? newest : one), undefined);
+      ?? sessions.reduce<SessionRecord | undefined>((newest, one) => (one.agent || archivedSet.has(one.id) || (newest && newest.updatedAt >= one.updatedAt) ? newest : one), undefined);
     if (chat) onSelectSession(chat.id);
     else onNewChat();
   };

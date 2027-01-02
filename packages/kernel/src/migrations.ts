@@ -1,7 +1,8 @@
-import type { Database } from 'bun:sqlite';
+import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
+import { canBeStoredLater, resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
 import { COPIED_CHAT_DDL } from './chat-replica.ts';
+import { areMigrationsLost, countMadeChanges, noteMigrationsLost } from './lost-migrations.ts';
 import { rejoinLostBranches } from './orphaned-branches.ts';
 import { noteTextsToMend } from './split-surrogate-repair.ts';
 
@@ -108,6 +109,31 @@ export class SchemaMigrationIntegrityError extends Error {
 
 export function computeMigrationChecksum(checksumSource: string): string {
   return createHash('sha256').update(checksumSource, 'utf8').digest('hex');
+}
+
+/** Of a change that has been made, when the repair of a damaged database found only that. The next start fills it in. */
+const LOST_CHECKSUM = '';
+
+/**
+ * Which changes were made to the database also stands in an index. One whose row is lost must not be made again over what it
+ * has changed already. Says how many it has found there.
+ */
+export function keepMigrationsKnown(damaged: Database, repaired: Database, now: number): number {
+  const keep = repaired.query<unknown, [string, number, string, number]>(
+    "INSERT OR IGNORE INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, '', ?, ?)",
+  );
+  let found = 0;
+  try {
+    const made = damaged.query<{ readonly namespace: string; readonly version: number }, []>(
+      'SELECT namespace, version FROM schema_migrations INDEXED BY sqlite_autoindex_schema_migrations_1',
+    );
+    for (const { namespace, version } of made.iterate()) found += keep.run(namespace, version, LOST_CHECKSUM, now).changes;
+  } catch (err) {
+    if (canBeStoredLater(err)) throw err;
+    // The index is damaged too, from there on. What was made after that is found out at the next start.
+    noteMigrationsLost(repaired);
+  }
+  return found;
 }
 
 export function ensureSchemaMigrationsTable(db: Database): void {
@@ -323,6 +349,23 @@ function failedUpdate(namespace: string, spec: SchemaMigrationSpec, err: unknown
   return err;
 }
 
+/** Puts back into the list what was made to a repaired database, as far as its tables tell. */
+function findLostMigrations(db: Database, namespace: string, migrations: readonly SchemaMigrationSpec[], now: number): void {
+  const empty = new Database(':memory:');
+  try {
+    if (namespace !== 'core') runSchemaMigrations(empty, 'core', CORE_MIGRATIONS);
+    const made = countMadeChanges(db, empty, migrations.map((_, at) => () => {
+      runSchemaMigrations(empty, namespace, migrations.slice(0, at + 1));
+    }));
+    const keep = db.query('INSERT OR IGNORE INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, ?, ?, ?)');
+    const known = getSchemaVersion(db, namespace);
+    const lost = migrations.filter(({ version }, at) => at < made || version < known);
+    for (const { version, name, checksumSource } of lost) keep.run(namespace, version, name, computeMigrationChecksum(checksumSource), now);
+  } finally {
+    empty.close();
+  }
+}
+
 export function runSchemaMigrations(
   db: Database,
   rawNamespace: string,
@@ -336,6 +379,7 @@ export function runSchemaMigrations(
   ensureSchemaMigrationsTable(db);
 
   const nowFn = opts?.now ?? Date.now;
+  if (areMigrationsLost(db, namespace)) findLostMigrations(db, namespace, migrations, nowFn());
   const existingRows = db.query<
     { version: number; name: string; checksum: string; applied_at: number },
     [string]
@@ -381,6 +425,10 @@ export function runSchemaMigrations(
       );
     }
     const expectedChecksum = computeMigrationChecksum(spec.checksumSource);
+    if (row.checksum === LOST_CHECKSUM) {
+      db.query('UPDATE schema_migrations SET name = ?, checksum = ? WHERE namespace = ? AND version = ?').run(spec.name, expectedChecksum, namespace, row.version);
+      continue;
+    }
     if (row.checksum !== expectedChecksum) {
       if (opts?.allowBaselineChecksumAdoption === true && row.version === baselineVersion) {
         if (db.inTransaction) {
@@ -659,13 +707,15 @@ const CORE_V1_DDL = `
   CREATE INDEX IF NOT EXISTS idx_session_exposure_session ON session_exposure(session_id);
 `;
 
+const hasColumn = (db: Database, table: string, column: string): boolean =>
+  db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
+
 function ensureColumn(db: Database, table: string, column: string, columnDef: string): void {
-  const cols = new Set(
-    db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map((c) => c.name),
-  );
-  if (!cols.has(column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
-  }
+  if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDef}`);
+}
+
+function dropColumn(db: Database, table: string, column: string): void {
+  if (hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
 }
 
 function applyCoreV1Baseline(db: Database): void {
@@ -1113,9 +1163,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 16,
     name: 'core_v4_one_account',
     checksumSource: '-- dropped:sessions(account_id)',
-    up(db) {
-      db.exec('ALTER TABLE sessions DROP COLUMN account_id');
-    },
+    up: (db) => dropColumn(db, 'sessions', 'account_id'),
   },
   {
     version: 17,
@@ -1289,9 +1337,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 39,
     name: 'core_v4_projects_without_branch',
     checksumSource: '-- dropped:projects(default_branch)',
-    up(db) {
-      db.exec('ALTER TABLE projects DROP COLUMN default_branch');
-    },
+    up: (db) => dropColumn(db, 'projects', 'default_branch'),
   },
   {
     version: 40,
@@ -1299,6 +1345,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: '-- additive:external_protocol_runs(next_json)',
     up(db) {
       ensureColumn(db, 'external_protocol_runs', 'next_json', 'TEXT');
+    },
+  },
+  {
+    version: 41,
+    name: 'core_v4_projects_off_the_list',
+    checksumSource: '-- additive:projects(unlisted)',
+    up(db) {
+      ensureColumn(db, 'projects', 'unlisted', 'INTEGER');
     },
   },
 ];

@@ -9,15 +9,7 @@ import {
   type DecisionTargetInput,
   type KeyPlace,
 } from '@goodvibes/contracts';
-import {
-  DECISION_MODEL_PROFILES,
-  DEFAULT_MODEL,
-  endpointKind,
-  HOSTED_BASE_URL,
-  isJudgmentAdapterKind,
-  type JudgmentAdapterKind,
-  type JudgmentEndpoint,
-} from '@goodvibes/judgment';
+import { DEFAULT_MODEL, HOSTED_BASE_URL, isJudgmentAdapterKind, type JudgmentAdapterKind } from '@goodvibes/judgment';
 import type { EventSink } from '@goodvibes/kernel';
 import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
@@ -68,25 +60,6 @@ const formatOf = (stored: unknown): DecisionFormat => (stored === 'laya' ? 'laya
 /** One written by hand stays as long as the address and the format do. */
 function adapterFor({ address, format }: Pick<DecisionTargetInput, 'address' | 'format'>, before?: { readonly address: string; readonly adapter: unknown }): JudgmentAdapterKind | undefined {
   return before?.address === address.trim() && formatOf(before.adapter) === format ? adapterOf(before.adapter) : ADAPTERS[format];
-}
-
-/** A server the way it is asked. */
-export function decisionEndpoint(
-  baseURL: string,
-  apiKey: string,
-  adapter: JudgmentAdapterKind | undefined,
-  authentication: 'bearer' | 'none' = apiKey ? 'bearer' : 'none',
-): JudgmentEndpoint {
-  // Laya answers with a name of its own, whichever of its models was asked.
-  const responseModels = adapter === 'laya' ? DECISION_MODEL_PROFILES.find((profile) => profile.adapter === adapter)?.responseModels : undefined;
-  return {
-    kind: endpointKind(baseURL),
-    baseURL,
-    apiKey,
-    authentication,
-    ...(adapter !== undefined ? { adapter } : {}),
-    ...(responseModels !== undefined ? { responseModels } : {}),
-  };
 }
 
 /** The fallbacks as they are stored, with the fields a setting written by hand may have. */

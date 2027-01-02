@@ -1,10 +1,11 @@
 /** Where what a command prints goes: only to be seen, or to something that can carry it out. */
 
 import type { ShellNode, ShellRedirect } from './parser.ts';
+import { startsAt } from './started-program.ts';
 import type { ShellWord } from './word-parser.ts';
 
 const SHOWS_RE = /^(?:awk|b2sum|base64|cat|cksum|cmp|column|comm|cut|diff|expand|[ef]?grep|fmt|fold|head|hexdump|iconv|jq|less|md5sum|more|nl|od|paste|rev|rg|sed|sha\d+sum|sort|strings|tac|tail|tee|tr|unexpand|uniq|wc|xxd)$/;
-const SHOWN_FILE_RE = /^(?:\/dev\/(?:null|stderr|stdout|tty)|[\w./~-]+\.(?:log|txt|out|err|md))$/;
+const SHOWN_FILE_RE = /^(?:\/dev\/(?:null|stderr|stdout|tty)|\/etc\/(?:motd|issue)|[\w./~-]+\.(?:log|txt|out|err|md))$/;
 
 /** Whether what goes there is only looked at later. A file with another ending could be run. */
 export const isOnlyShownAt = ({ operator, target }: ShellRedirect): boolean =>
@@ -13,7 +14,10 @@ export const isOnlyShownAt = ({ operator, target }: ShellRedirect): boolean =>
 /** Whether a program only shows what a pipe brings it. */
 export function onlyShows(node: ShellNode, isRedefined: (name: string) => boolean = () => false): boolean {
   if (node.kind !== 'command' || node.assignments.length > 0 || !node.redirects.every(isOnlyShownAt)) return false;
-  const [program = '', ...args] = node.words.map(({ raw }) => raw);
+  const words = node.words.map(({ raw }) => raw);
+  const at = startsAt(words);
+  if (words.slice(0, at).some((word) => isRedefined(word) || /^[A-Za-z_]\w*=/.test(word))) return false;
+  const [program = '', ...args] = words.slice(at);
   if (!SHOWS_RE.test(program) || isRedefined(program)) return false;
   if (program === 'tee') return args.every((arg) => /^-[aip]+$|^--append$/.test(arg) || SHOWN_FILE_RE.test(arg));
   // These can also write a file.

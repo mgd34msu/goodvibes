@@ -51,16 +51,16 @@ export async function changeKeptFiles(key: string, stays: (file: KeptFile) => bo
 export const serviceOf = (sessionId: string): string | undefined => keptText(SERVICE_PREFIX + sessionId) ?? undefined;
 export const sharedServiceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
 
-type Forget = (sessionId?: string) => void;
+type Forget = (sessionId?: string, wasOpen?: boolean) => void;
 const forgetters: Forget[] = [];
 /** Has `forget` called for what the page itself still holds of a session, or of all of them when none is named. */
 export function alsoForget(forget: Forget): void {
   forgetters.push(forget);
 }
-const forgetShown: Forget = (sessionId) => forgetters.forEach((forget) => forget(sessionId));
+const forgetShown: Forget = (...session) => forgetters.forEach((forget) => forget(...session));
 
 /** Two windows can have the same session open on two computers, after a backup. So what this window holds is looked at for itself. */
-function forgetIts(sessionId: string, isIts: (service: string | undefined) => boolean): void {
+function forgetIts(sessionId: string, isIts: (service: string | undefined) => boolean, wasOpen: boolean): void {
   const isOwn = isIts(serviceOf(sessionId));
   const isShared = isIts(sharedServiceOf(sessionId));
   if (!isOwn && !isShared) return;
@@ -73,12 +73,15 @@ function forgetIts(sessionId: string, isIts: (service: string | undefined) => bo
     if (isOwn) setOwnCopy(name, '');
     else shareAgain(name);
   }
-  if (isOwn) forgetShown(sessionId);
+  if (isOwn) forgetShown(sessionId, wasOpen);
 }
 
-/** The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of. */
-export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean): void {
-  forgetIts(sessionId, (service) => isOfService(client.getState().serviceId, { service }, hasOthers));
+/**
+ * The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of.
+ * @param wasOpen it was the one on screen right before. What was being written there stays, for the one that is opened in its place.
+ */
+export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean, wasOpen = false): void {
+  forgetIts(sessionId, (service) => isOfService(client.getState().serviceId, { service }, hasOthers), wasOpen);
 }
 
 let signedOutAt = -Infinity;

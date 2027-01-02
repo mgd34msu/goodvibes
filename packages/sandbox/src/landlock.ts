@@ -19,8 +19,6 @@ import {
   ensurePrivateSafeTmpCwd,
   escapesRelative,
   FolderSet,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
   isPathAtOrInside,
   isPathEqual,
   isInOneOf,
@@ -29,6 +27,7 @@ import {
   isV4GoodVibesWorktreePath,
   leadsElsewhere,
   listGoodVibesProductHomes,
+  matchesForbiddenSystemPath,
   movedProfiles,
   type OwnProfile,
   remembered,
@@ -440,7 +439,7 @@ export function buildLandlockWrappedCommand(
       `Refused to run with isolateNetwork=true under Linux Landlock (ABI v${options.abiVersion}): Landlock restricts TCP bind/connect only and cannot block UDP/DNS/QUIC egress (requires bwrap --unshare-net or macOS Seatbelt).`,
     );
   }
-  const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'Landlock working directory');
+  const realCwd = assertNotForbiddenSystemCwd(options.cwd);
   if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
   const rawHome = options.homeDir ?? (process.env['HOME']?.trim() || homedir());
   const resolveRealOrParent = rememberedRealPaths();
@@ -509,19 +508,10 @@ export function buildLandlockWrappedCommand(
     ) {
       return false;
     }
-    if (isClosedInOtherHome(norm, realHome)) return false;
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(norm)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-    ) {
-      return false;
-    }
+    if (isClosedInOtherHome(norm, realHome) || matchesForbiddenSystemPath(norm)) return false;
     if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
     if (overlapsDenied(norm, !isWritable && allowV4WorktreeRo)) return false;
-    if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
-      return false;
-    }
-    return true;
+    return !(isWritable && /^\/(?:opt|nix|gnu)(?:\/|$)/.test(norm));
   };
 
   const roSet = new Set<string>();
@@ -560,6 +550,7 @@ export function buildLandlockWrappedCommand(
     '/dev/tty',
     '/opt',
     '/nix/store',
+    '/gnu/store',
   ]) {
     addRoIfExists(sysRo);
   }
@@ -581,20 +572,7 @@ export function buildLandlockWrappedCommand(
   const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
   const isBlockedSingleFileAutoBind = (candidate: string): boolean => {
     const norm = candidate.length > 1 ? candidate.replace(/[\\/]+$/, '') : candidate;
-    if (
-      norm === '/'
-      || norm === '/root' || norm.startsWith('/root/')
-      || norm === '/var/root' || norm.startsWith('/var/root/')
-      || norm === '/private/var/root' || norm.startsWith('/private/var/root/')
-      || norm === '/run' || norm.startsWith('/run/')
-      || norm === '/var/run' || norm.startsWith('/var/run/')
-      || norm === '/private/var/run' || norm.startsWith('/private/var/run/')
-      || norm === '/dev/shm' || norm.startsWith('/dev/shm/')
-      || FORBIDDEN_SYSTEM_ROOTS.has(norm)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-    ) {
-      return true;
-    }
+    if (matchesForbiddenSystemPath(norm)) return true;
     const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
     if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
     if (overlapsDenied(norm)) {
@@ -791,7 +769,7 @@ export function buildLandlockWrappedCommand(
   const effectiveTmp = options.privateTmpDir?.trim()
     ? options.privateTmpDir.trim()
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-  const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp, 'Landlock private temp directory');
+  const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp);
   if (options.isSessionTmp) {
     rwSet.add(tmpTarget);
   } else if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
@@ -869,7 +847,7 @@ export function buildLandlockWrappedCommand(
         GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env,
         ...(beside ? { GV_BESIDE: beside.text } : {}), ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}),
       },
-      ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
+      ...(options.gitCommand ? { first: options.gitCommand.first ?? options.gitCommand.folder } : {}),
       ...(libraries.length > 0 ? { preload: libraries.join(':') } : {}),
       ...(bun && !takesLibrary ? { beforeBun: join(bun.place, BUN_SCRIPTS) } : {}),
     });

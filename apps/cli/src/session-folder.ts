@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { folderOfChat, limitedLine, listedChats, usersProjects, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { projectsToWorkIn } from '@goodvibes/contracts';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -15,13 +16,10 @@ export interface StartedIn {
 type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions' | 'assistantProject'>;
 
 function lastProject(worked: Worked): Worked['projects'][number] | undefined {
-  const projects = usersProjects(worked.projects);
-  const last = listedChats(worked)[0]?.projectId;
+  const projects = projectsToWorkIn(usersProjects(worked.projects));
+  const last = listedChats(worked).find(({ projectId }) => projects.some(({ id }) => id === projectId))?.projectId;
   return projects.find(({ id }) => id === last) ?? projects[0];
 }
-
-/** The chat to go on with when none is named. An archived one was put away, and that of the assistant has a place of its own. */
-export const lastChat = (worked: Worked): Worked['sessions'][number] | undefined => listedChats(worked).find(({ archived }) => !archived);
 
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
 export async function projectToStartIn(client: Pick<GoodVibesClient, 'call' | 'getState'>, folder: string): Promise<StartedIn> {

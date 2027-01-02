@@ -15,6 +15,7 @@ import {
   clockOffLine,
   connectMachine,
   createMachineGroup,
+  disconnectedThereLine,
   disconnectMachine,
   enterByHand,
   enteredByHand,
@@ -340,6 +341,7 @@ function MachineRow({ machine, machines, now, worker, isOff, wake, onConnect, on
   const projects = projectsOf(machines, machine);
   const assistant = worksHereLine(machines, machine);
   const clock = clockOffLine(machines, machine);
+  const disconnected = disconnectedThereLine(machine);
   return (
     <div className="gv-dest-stack" data-row={machine.id} style={{ gap: 4 }}>
       <div className="gv-row-between" style={SMALL}>
@@ -380,6 +382,7 @@ function MachineRow({ machine, machines, now, worker, isOff, wake, onConnect, on
         />
       )}
       {clock && <div style={SMALL}>{clock}</div>}
+      {disconnected && <div style={SMALL}>{disconnected}</div>}
       {waking?.whyNot && <div className="gv-muted" style={SMALL}>{waking.whyNot}</div>}
       {areProjectsOpen && projects.length > 0 && <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{projects.join(', ')}</div>}
       {worker && (

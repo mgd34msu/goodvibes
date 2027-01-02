@@ -26,7 +26,7 @@ import {
   type MessagingChannel,
   type UndeliveredMessage,
 } from '@goodvibes/client-runtime';
-import { DATE_LANGUAGE } from '@goodvibes/contracts';
+import { DATE_LANGUAGE, listedProjects } from '@goodvibes/contracts';
 import { openChannelSignIn, openNewChannel } from './channel-form.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
@@ -319,7 +319,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         id: 'project',
         label: tui.assistant.inChannels ? 'Who answers there' : 'Project',
         right: channelProjectText(channel, projects, tui.assistant.inChannels),
-        run: (visit) => visit.open({ at: 'project' }, 1 + projects.findIndex(({ id }) => id === projectId)),
+        run: (visit) => visit.open({ at: 'project' }, 1 + listedProjects(projects, projectId).findIndex(({ id }) => id === projectId)),
       },
       ...(signIn ? [{ id: 'signIn', label: `Sign-in for ${signIn.name}…`, right: missing ? 'missing' : undefined, run: (visit: ChannelVisit) => visit.signIn(signIn) }] : []),
       ...(accountRequired || (kind === 'telegram' && channelListener(channel)) ? [accountsRow(channel)] : []),
@@ -500,7 +500,7 @@ function heldView(message: HeldMessage | undefined, label: string): View {
 }
 
 function projectView({ label, projectId }: MessagingChannel, { search }: ChannelScreen, tui: TuiSessionState): View {
-  const { projects } = tui.client.getState();
+  const projects = listedProjects(tui.client.getState().projects, projectId);
   const query = search.trim().toLowerCase();
   const { inChannels: assistant } = tui.assistant;
   const choose = (id: string | null, name: string): Row['run'] => (visit) => {

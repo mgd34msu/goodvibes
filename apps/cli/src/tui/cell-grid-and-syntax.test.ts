@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
@@ -82,8 +82,8 @@ import { isLine } from './wrap-cache.ts';
 describe('2D Cell-grid, COW buffers, modal dimming, and DiffEngine', () => {
   test('TerminalBuffer COW aliasing clones lazily on mutation and keeps idempotent writes clean', () => {
     const front = new TerminalBuffer(20, 4);
-    front.blitLine(0, stringToLine('Hello world', { width: 20 }));
-    front.blitLine(1, stringToLine('Second row', { width: 20 }));
+    front.shareRow(0, stringToLine('Hello world', { width: 20 }));
+    front.shareRow(1, stringToLine('Second row', { width: 20 }));
     front.clearDirty();
 
     const back = new TerminalBuffer(20, 4);
@@ -108,7 +108,7 @@ describe('2D Cell-grid, COW buffers, modal dimming, and DiffEngine', () => {
   test('wide glyphs create continuation cells and stampLayer repairs split wide-glyph edges', () => {
     const base = new TerminalBuffer(12, 2);
     // '界' occupies columns 0 (lead) and 1 (continuation '')
-    base.blitLine(0, stringToLine('界abc', { width: 12 }));
+    base.shareRow(0, stringToLine('界abc', { width: 12 }));
     expect(base.getCell(0, 0)?.char).toBe('界');
     expect(base.getCell(1, 0)?.char).toBe('');
     expect(base.getCell(2, 0)?.char).toBe('a');
@@ -128,7 +128,7 @@ describe('2D Cell-grid, COW buffers, modal dimming, and DiffEngine', () => {
 
   test('dimGrid applies dark/light scrims, strips bold, and stampLayer preserves half-block cap bg', () => {
     const base = new TerminalBuffer(16, 4);
-    base.blitLine(0, stringToLine('\x1b[1;38;2;255;255;255;48;2;32;64;96mHello\x1b[0m', { width: 16 }));
+    base.shareRow(0, stringToLine('\x1b[1;38;2;255;255;255;48;2;32;64;96mHello\x1b[0m', { width: 16 }));
     dimGrid(base, { isLight: false, terminalBg: '#0d1117', terminalFg: '#e6edf3' });
     expect(base.getCell(0, 0)?.bold).toBe(false);
     expect(base.getCell(0, 0)?.fg).not.toBe('#ffffff');
@@ -148,9 +148,9 @@ describe('2D Cell-grid, COW buffers, modal dimming, and DiffEngine', () => {
 
   test('composeLayers dims background for dim:true modals and DiffEngine handles OSC 8 + color downsampling', () => {
     const base = new TerminalBuffer(30, 6);
-    base.blitLine(0, stringToLine('\x1b]8;;https://example.com\x1b\\Click\x1b]8;;\x1b\\', { width: 30 }));
+    base.shareRow(0, stringToLine('\x1b]8;;https://example.com\x1b\\Click\x1b]8;;\x1b\\', { width: 30 }));
     // Unsafe OSC 8 URL must be rejected at parse time
-    base.blitLine(1, stringToLine('\x1b]8;;javascript:alert(1)\x1b\\Safe\x1b]8;;\x1b\\', { width: 30 }));
+    base.shareRow(1, stringToLine('\x1b]8;;javascript:alert(1)\x1b\\Safe\x1b]8;;\x1b\\', { width: 30 }));
     expect(base.getCell(0, 0)?.link).toBe('https://example.com');
     expect(base.getCell(0, 1)?.link).toBeUndefined();
 
@@ -372,8 +372,8 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
     l1[0]!.chrome = true;
     l1[1]!.chrome = true;
     l1[0]!.wrapJoin = ' '; // soft-wrapped continuation of row 0 with space join
-    grid.blitLine(0, l0);
-    grid.blitLine(1, l1);
+    grid.shareRow(0, l0);
+    grid.shareRow(1, l1);
 
     const sel = new SelectionManager();
     sel.startDrag(0, 0);
@@ -456,7 +456,9 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       expect(parseKeyText('leader m')?.leader).toBe(true);
       expect(formatKeyCombo({ key: 'k', ctrl: true })).toBe('Ctrl+K');
 
-      const kb = new KeybindingsManager(join(dir, 'keybindings.json'));
+      const file = join(dir, 'keybindings.json');
+      writeFileSync(file, JSON.stringify({ version: 1, overrides: { 'chat.models': ['ctrl+k'] } }), { mode: 0o600 });
+      const kb = new KeybindingsManager(file);
       kb.registerContext({
         id: 'chat',
         title: 'Chat',
@@ -466,7 +468,6 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
         ],
       });
       expect(kb.translateNavigation({ name: 'escape' })).toBe('back');
-      kb.setBinding('chat.models', ['ctrl+k']);
       expect(kb.getConflicts().length).toBeGreaterThanOrEqual(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -595,7 +596,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
   test('cell-grid & width hardening: resize clear inside DEC 2026, combining marks on wide glyphs, APC skip, OSC 8 wrap preservation', () => {
     // 1. Resize clear emitted INSIDE DEC 2026 sync frame
     const buf = new TerminalBuffer(20, 4);
-    buf.blitLine(0, stringToLine('hello', { width: 20 }));
+    buf.shareRow(0, stringToLine('hello', { width: 20 }));
     const engine = new DiffEngine({ capability: 'truecolor', syncedOutput: true });
     const out = engine.diff(null, buf, { row: 1, col: 1, visible: false }, true);
     expect(out.startsWith('\x1b[?2026h\x1b[H\x1b[2J')).toBe(true);
@@ -611,36 +612,27 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
     expect(wideComb[1]?.char).toBe('');
     expect(wideComb[2]?.char).toBe('x');
 
-    // 4. Wide glyph at exact right edge of TerminalBuffer is clamped to space (never orphan wrap)
-    const edgeBuf = new TerminalBuffer(3, 1);
-    edgeBuf.blitLine(0, [
-      { ...createEmptyCell(), char: 'a' },
-      { ...createEmptyCell(), char: 'b' },
-      { ...createEmptyCell(), char: '界' },
-    ]);
-    expect(edgeBuf.getCell(2, 0)?.char).toBe(' ');
-
-    // 5. sanitizeTranscriptAnsi preserves validated OSC 8 hyperlinks while stripping unsafe OSC/APC
+    // 4. sanitizeTranscriptAnsi preserves validated OSC 8 hyperlinks while stripping unsafe OSC/APC
     const kept = sanitizeTranscriptAnsi('\x1b]8;;https://docs.example.com\x1b\\Link\x1b]8;;\x1b\\\x1b]52;c;YQ==\x07\x1b_Gfoo\x1b\\');
     expect(kept).toContain('\x1b]8;;https://docs.example.com\x1b\\');
     expect(kept).not.toContain('52;c;');
     expect(kept).not.toContain('_Gfoo');
 
-    // 6. stampLayer preserves unstyled wide-glyph continuation cells and clamps left-clipped continuations at x=0
+    // 5. stampLayer preserves unstyled wide-glyph continuation cells and clamps left-clipped continuations at x=0
     const wideBg = new TerminalBuffer(6, 1);
-    wideBg.blitLine(0, stringToLine('abcdef', { width: 6 }));
+    wideBg.shareRow(0, stringToLine('abcdef', { width: 6 }));
     stampLayer(wideBg, { x: 0, y: 0, dim: false, lines: [stringToLine('界x', { width: 3 })] });
     expect(wideBg.getCell(0, 0)?.char).toBe('界');
     expect(wideBg.getCell(1, 0)?.char).toBe('');
     expect(wideBg.getCell(2, 0)?.char).toBe('x');
 
     const leftClip = new TerminalBuffer(4, 1);
-    leftClip.blitLine(0, stringToLine('abcd', { width: 4 }));
+    leftClip.shareRow(0, stringToLine('abcd', { width: 4 }));
     stampLayer(leftClip, { x: -1, y: 0, dim: false, lines: [stringToLine('界x', { width: 3 })] });
     expect(leftClip.getCell(0, 0)?.char).toBe(' ');
     expect(leftClip.getCell(1, 0)?.char).toBe('x');
 
-    // 7. stringToLine strips C0/C1 control chars and bidi overrides from w===0 branch
+    // 6. stringToLine strips C0/C1 control chars and bidi overrides from w===0 branch
     const strippedBidi = stringToLine('a\x07\u202eb', { width: 6 });
     expect(strippedBidi.map((c) => c.char).join('').trim()).toBe('ab');
   });

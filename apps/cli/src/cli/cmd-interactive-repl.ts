@@ -799,7 +799,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (sayingItself > 0 || env.event.isOfReply) return;
       writeInline(`\n${ansiWrap(theme.muted, 'This chat went back to an earlier message.')}\n`);
       repaintPromptFn?.();
-    } else if (env.event.type === 'session.noted' &&env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
+    } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
       inlineTurnActive = true;
@@ -1975,7 +1975,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           if (effPicked) {
             await setSessionEffort(activeClient, activeSession(), effPicked.id);
-            writeInline(`Reasoning effort: ${effPicked.id}.\n`);
+            writeInline(`Reasoning effort: ${effPicked.id || effPicked.label}.\n`);
           }
           return null;
         }
@@ -2015,7 +2015,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const tPicked = await invokePicker({
             title: 'Themes',
             items: [
-              { id: 'auto', label: 'The colors of your terminal', category: 'Theme', detail: 'auto' },
+              { id: 'auto', label: 'Light or dark, as your terminal is', category: 'Theme', detail: 'auto' },
               ...getAllTuiThemes(dataDir).map((t) => ({ id: t.id, label: t.name, category: 'Theme', detail: t.id })),
             ],
             theme: getEffectiveTheme(),

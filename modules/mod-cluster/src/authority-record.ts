@@ -609,10 +609,88 @@ function compareEntryVersion(a: AuthorityEntry, b: AuthorityEntry): number {
   return 0;
 }
 
+/** What of a group is changed by itself: on one machine its name, on another its join key. */
+const GROUP_PARTS = ['name', 'joinKeyFingerprint'] as const;
+type GroupPart = (typeof GROUP_PARTS)[number];
+
+/** One of them with the change it comes from. */
+interface PartOfGroup {
+  readonly value: unknown;
+  readonly revision: number;
+  readonly origin: string;
+}
+
+/** In `state.since` stands which change an earlier one comes from. What isn't there came with the entry itself. */
+function partOfGroup(entry: AuthorityEntry, part: GroupPart): PartOfGroup {
+  const value = entry.state[part];
+  const since = isPlainRecord(entry.state.since) ? entry.state.since[part] : undefined;
+  if (Array.isArray(since)) {
+    const [revision, origin] = since as readonly unknown[];
+    if (Number.isSafeInteger(revision) && Number(revision) <= entry.revision && isValidAuthorityActorId(origin)) {
+      return { value, revision: Number(revision), origin };
+    }
+  }
+  return { value, revision: entry.revision, origin: entry.origin };
+}
+
+function comparePartsOfGroup(a: PartOfGroup, b: PartOfGroup): number {
+  if (a.revision !== b.revision) return a.revision > b.revision ? 1 : -1;
+  if (a.origin !== b.origin) return a.origin > b.origin ? 1 : -1;
+  const aValue = canonicalJson(a.value ?? null);
+  const bValue = canonicalJson(b.value ?? null);
+  return aValue === bValue ? 0 : aValue > bValue ? 1 : -1;
+}
+
+/** `state` with these parts, each with the change it comes from unless that is the entry itself. */
+function withPartsOfGroup(
+  state: Record<string, unknown>,
+  parts: Readonly<Record<GroupPart, PartOfGroup>>,
+  entry: Pick<AuthorityEntry, 'revision' | 'origin'>,
+): Record<string, unknown> {
+  const { since: _since, ...next } = state;
+  const since: Record<string, unknown> = {};
+  for (const part of GROUP_PARTS) {
+    const { value, revision, origin } = parts[part];
+    if (value === undefined) delete next[part];
+    else next[part] = value;
+    if (revision !== entry.revision || origin !== entry.origin) since[part] = [revision, origin];
+  }
+  return Object.keys(since).length > 0 ? { ...next, since } : next;
+}
+
+/** What is the same as before keeps the change it comes from. */
+function changedStateOfGroup(
+  before: AuthorityEntry,
+  state: Record<string, unknown>,
+  issued: Pick<AuthorityEntry, 'revision' | 'origin'>,
+): Record<string, unknown> {
+  const partNow = (part: GroupPart): PartOfGroup => {
+    const earlier = partOfGroup(before, part);
+    return state[part] === earlier.value ? earlier : { value: state[part], ...issued };
+  };
+  return withPartsOfGroup(state, { name: partNow('name'), joinKeyFingerprint: partNow('joinKeyFingerprint') }, issued);
+}
+
 /**
- * Pure CRDT single-entry merge (strictly commutative, associative, and idempotent):
+ * The later entry of a group, with what was changed later in the other one. When that makes something new of it, the
+ * revision goes up, so that every machine takes it, also one with a version that knows nothing of the parts.
+ */
+function mergeGroupEntries(later: AuthorityEntry, earlier: AuthorityEntry): AuthorityEntry {
+  const laterPart = (part: GroupPart): PartOfGroup => {
+    const [one, other] = [partOfGroup(later, part), partOfGroup(earlier, part)];
+    return comparePartsOfGroup(one, other) >= 0 ? one : other;
+  };
+  const parts = { name: laterPart('name'), joinKeyFingerprint: laterPart('joinKeyFingerprint') };
+  if (GROUP_PARTS.every((part) => comparePartsOfGroup(parts[part], partOfGroup(later, part)) === 0)) return later;
+  const revision = Math.max(later.revision, Math.min(later.revision + 1, Number.MAX_SAFE_INTEGER - 1));
+  return { ...later, revision, state: withPartsOfGroup(later.state, parts, { revision, origin: later.origin }) };
+}
+
+/**
+ * Pure CRDT single-entry merge (strictly commutative, associative, and idempotent; for a group that is true of what it
+ * says, while its revision may go up once more):
  * 1. Version/state winner is selected strictly by `(directRevoked > active, higher revision, lexicographic origin)` —
- *    a lower revision can NEVER roll back state or revision.
+ *    a lower revision can NEVER roll back state or revision. The name and the join key of a group count each for itself.
  * 2. Parent bindings merge as a grow-only union set (`parentKey = mergedParents[0]`,
  *    `parentKeys = mergedParents.length > 1 ? mergedParents : undefined`), so cascade revocation
  *    is ALWAYS preserved regardless of merge order or re-parenting attempts.
@@ -621,7 +699,8 @@ export function mergeAuthorityEntry(a: AuthorityEntry, b: AuthorityEntry): Autho
   if (a.kind !== b.kind || a.id !== b.id) {
     throw new Error(`Cannot merge distinct authority entries ${a.kind}:${a.id} vs ${b.kind}:${b.id}`);
   }
-  const winner = compareEntryVersion(a, b) >= 0 ? a : b;
+  const [later, earlier] = compareEntryVersion(a, b) >= 0 ? [a, b] : [b, a];
+  const winner = later.kind === 'group' && !later.revoked ? mergeGroupEntries(later, earlier) : later;
   const mergedCreatedAt =
     a.createdAt !== undefined && b.createdAt !== undefined
       ? Math.min(a.createdAt, b.createdAt)
@@ -775,15 +854,15 @@ export function issueAuthorityEntry(
       : input.createdAt !== undefined && Number.isSafeInteger(input.createdAt) && input.createdAt >= 0
         ? input.createdAt
         : undefined;
+  const issued = { revision: (existing?.revision ?? 0) + 1, origin: input.origin };
   const next: AuthorityEntry = {
     kind: input.kind,
     id: input.id,
-    revision: (existing?.revision ?? 0) + 1,
-    origin: input.origin,
+    ...issued,
     ...(resolvedCreatedAt !== undefined ? { createdAt: resolvedCreatedAt } : {}),
     ...(nextParentKey !== undefined ? { parentKey: nextParentKey } : {}),
     ...(nextParentKeys !== undefined ? { parentKeys: nextParentKeys } : {}),
-    state: input.state,
+    state: input.kind === 'group' && existing ? changedStateOfGroup(existing, input.state, issued) : input.state,
   };
   return { groupId: doc.groupId, entries: { ...doc.entries, [key]: next } };
 }

@@ -1,6 +1,9 @@
 import type { SessionRecord } from './core-records.ts';
 import { CHAT_IS_CLOSED } from './chunked-rpc.ts';
 
+/** So much may stay of a chat with GoodVibes' own agent that is shortened, also when the user asked for less: a shorter summary says too little. */
+export const LEAST_CHARS_TO_KEEP = 8_192;
+
 /** Why the messages of a chat stay as they are for now, when it isn't idle. */
 export function whyNotIdle({ status }: Pick<SessionRecord, 'status'>): string {
   switch (status) {

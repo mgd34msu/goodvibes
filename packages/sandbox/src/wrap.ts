@@ -14,10 +14,11 @@ import {
 } from './backends.ts';
 import { browserHome } from './browser-home.ts';
 import { libraryForCalledGit, withFirst } from './git-preload.ts';
+import { behindLasting, lastingGit } from './lasting-git.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { isInSystemFolder, missingLinks, type ForGit } from './git-sandbox.ts';
 import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
-import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
+import { closedForGit, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-config-discovery.ts';
 import { closedGitSettings, findSystemFile, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
@@ -41,10 +42,9 @@ import {
   collectRelocatedSensitiveEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
-  FORBIDDEN_SYSTEM_PREFIXES,
-  FORBIDDEN_SYSTEM_ROOTS,
   HARNESS_PROFILES,
   isInOneOf,
+  isOfPersonInSystem,
   isPathAtOrInside,
   isPathEqual,
   isPathStrictlyInside,
@@ -69,7 +69,7 @@ import { type GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { withKeptFolders } from './sandbox-support-folders.ts';
 import { closedInWorktree } from './worktree-guard.ts';
 import { tmpOnMac } from './mac-tmp.ts';
-import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
+import { isSystemPath, LINUXBREW_FOLDER, programPlaces, SYSTEM_FOLDERS } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-path-guard.ts';
 import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-change-hints.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
@@ -310,7 +310,7 @@ function wrapCommand(
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
   // Where there is a sandbox, this comes later.
-  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+  if (wantSandbox && !bwrap && !seatbelt && !landlock) assertNotForbiddenSystemCwd(options.cwd);
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
   const ownProgram = options.isOwnBun && IS_COMPILED ? realPlaceOf(process.execPath) : undefined;
   const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
@@ -337,7 +337,7 @@ function wrapCommand(
     // The same paths are asked for again and again while one command is prepared.
     const pathEntryLstat = rememberedEntries();
     const resolveRealOrParent = seatbelt ? remembered(realPlaceOf) : rememberedRealPaths(pathEntryLstat);
-    const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+    const realCwd = assertNotForbiddenSystemCwd(options.cwd);
     if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     assertLeadsWhereAdded(options.cwd, realCwd, true);
     const { ownProfile } = options;
@@ -466,37 +466,35 @@ function wrapCommand(
           .filter((path) => !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path))))
       : [];
     const closedFiles = options.noOtherPrograms || options.ownFolderOnly || forGit
-      ? new Map<string, readonly string[]>()
-      : closedAmongFiles(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null);
+      ? []
+      : closedForGit(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null, { home: realHome, folders: [realCwd, ...attached], argv });
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
       // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
-      // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
+      // while NEVER exposing `/`, `/tmp`, `/run` (but for drives), `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
       // $HOME, another home folder as a whole, or any sensitive subpath or its ancestors.
       const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
       const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
       const isBlockedAutoBindDir = (dir: string): boolean => {
         for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
           if (dir === blocked) return true;
+          if (!dir.startsWith(`${blocked}/`)) continue;
           // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
           // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER what lies beside it there.
-          if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            return true;
-          }
-          if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            const isOutside = blocked === '/home' || blocked === '/Users'
+          const isOutside = !HOME_HOSTING_ROOTS.has(blocked)
+            ? !isOfPersonInSystem(dir)
+            : blocked === '/home' || blocked === '/Users'
               ? isClosedInOtherHome(dir, realHome)
               : !realHome || escapesRelative(relative(realHome, dir));
-            if (dir === realHome || isOutside) return true;
-          }
+          if (dir === realHome || isOutside) return true;
         }
         return false;
       };
       const addedRoBinds: string[] = [];
       /** Where one of them really is, if programs look for it under another path. That one was checked, so that one is shown. */
       const realPlaces = new Map<string, string>();
-      const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
+      const seenRoBinds = new Set<string>([...SYSTEM_FOLDERS, '/tmp', '/proc', '/dev']);
       const effectiveArgv = ownProgram ? throughOwnBun(argv, OWN_PROGRAM_AT) : [...argv];
       if (ownProgram) {
         addedRoBinds.push(OWN_PROGRAM_AT);
@@ -508,20 +506,7 @@ function wrapCommand(
       const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
       const isBlockedSingleFileAutoBind = (candidate: string): boolean => {
         const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-        if (
-          norm === '/'
-          || norm === '/root' || norm.startsWith('/root/')
-          || norm === '/var/root' || norm.startsWith('/var/root/')
-          || norm === '/private/var/root' || norm.startsWith('/private/var/root/')
-          || norm === '/run' || norm.startsWith('/run/')
-          || norm === '/var/run' || norm.startsWith('/var/run/')
-          || norm === '/private/var/run' || norm.startsWith('/private/var/run/')
-          || norm === '/dev/shm' || norm.startsWith('/dev/shm/')
-          || FORBIDDEN_SYSTEM_ROOTS.has(norm)
-          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-        ) {
-          return true;
-        }
+        if (matchesForbiddenSystemPath(norm)) return true;
         const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
         if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
         if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
@@ -583,9 +568,7 @@ function wrapCommand(
             ) {
               continue;
             }
-            if (['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc'].some((p) => candidate === p || candidate.startsWith(`${p}/`))) {
-              continue;
-            }
+            if (isSystemPath(candidate)) continue;
             seenRoBinds.add(candidate);
             addedRoBinds.push(candidate);
             realPlaces.set(candidate, realCandidate);
@@ -628,7 +611,7 @@ function wrapCommand(
       }
 
       // Explicit caller-supplied extra read-only & read-write binds (e.g. vendor CLI config/cache dirs)
-      // Strictly refuses ALL FORBIDDEN_SYSTEM_ROOTS / FORBIDDEN_SYSTEM_PREFIXES, `/tmp`, `$HOME` root/ancestors,
+      // Strictly refuses every folder of the system, `/tmp`, `$HOME` root/ancestors,
       // and any sensitive credential/GoodVibes subpath.
       const extraRwBindsArgs: string[] = [];
       const boundGitFolders: GitFolder[] = [];
@@ -650,13 +633,7 @@ function wrapCommand(
         ) {
           return false;
         }
-        if (isClosedInOtherHome(norm, realHome)) return false;
-        if (
-          FORBIDDEN_SYSTEM_ROOTS.has(norm)
-          || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-        ) {
-          return false;
-        }
+        if (isClosedInOtherHome(norm, realHome) || matchesForbiddenSystemPath(norm)) return false;
         if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
         if (
           expandedDeniedTargets.some((d) => {
@@ -668,10 +645,7 @@ function wrapCommand(
         ) {
           return false;
         }
-        if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
-          return false;
-        }
-        return true;
+        return !(isWritable && /^\/(?:opt|nix|gnu)(?:\/|$)/.test(norm));
       };
       const safeExtraRoPaths: string[] = [];
       /** The paths by which the caller knows them, where links are on the way. */
@@ -1304,7 +1278,7 @@ function wrapCommand(
               || (realHome !== '' && (realTarget === realHome || !escapesRelative(relative(realTarget, realHome))));
             if (!targetIsProtectedOrHomeAncestor) {
               const realInsideBound = isStrictlyInsideAnyRoot(realTarget, hostBoundRoots);
-              const realInRoSystem = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/opt', '/nix/store'].some((p) => realTarget === p || realTarget.startsWith(`${p}/`));
+              const realInRoSystem = isSystemPath(realTarget);
               try {
                 const targetStat = statSync(realTarget);
                 coverDirOnOverlay = targetStat.isDirectory();
@@ -1402,9 +1376,10 @@ function wrapCommand(
             },
           )
         : null;
-      const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
+      const callsGit = closedFiles.length > 0 ? libraryForCalledGit(realHome) : null;
       const closedGit = gitForClosedFiles(realHome, closedFiles, ownGit ? { folder: ownGit.folder, isAlone: false } : null, callsGit === null ? null : {});
       const firstGit = closedGit ? CLOSED_GIT_AT : ownGit?.folder;
+      const lasting = firstGit === undefined ? null : lastingGit(rawHome);
       const startOfCommand = text.startOf(firstGit === undefined ? effectiveArgv : withNamedGits(effectiveArgv, { folder: firstGit }), sessionFolder
         ? { folder: join(sessionFolder, 'tmp'), shownAs: (name) => `/tmp/${name}` }
         : { shownAs: () => COMMAND_AT });
@@ -1415,6 +1390,7 @@ function wrapCommand(
         ...(forOtherHomes ? [{ kind: 'ro-bind', source: forOtherHomes, path: SYSTEM_GIT_SETTINGS_AT } as const] : []),
         ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(closedGit && callsGit ? [{ kind: 'ro-bind', source: dirname(callsGit), path: CALLED_GIT_AT } as const] : []),
+        ...(lasting ? [{ kind: 'ro-bind', source: lasting, path: lasting } as const] : []),
         ...(ownGit?.readable ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...[...(ownGit?.writable ?? []), ...(ownGit?.later?.names ?? []).map((name) => join(ownGit?.later?.dir ?? '', name))]
           .map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1538,8 +1514,8 @@ function wrapCommand(
       );
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
       const command = [
-        ...(closedGit ? withFirst(CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []),
-        ...(ownGit ? seatbeltStart(undefined, ownGit.env, closedGit ? undefined : ownGit.folder, []) : []),
+        ...(closedGit ? withFirst(behindLasting(lasting, CLOSED_GIT_AT), CLOSED_GIT_AT, callsGit && join(CALLED_GIT_AT, basename(callsGit))) : []),
+        ...(ownGit ? seatbeltStart(undefined, ownGit.env, closedGit ? undefined : behindLasting(lasting, ownGit.folder), []) : []),
         ...before,
         ...startOfCommand,
       ];
@@ -1556,10 +1532,7 @@ function wrapCommand(
             '--ro-bind', '/usr', '/usr',
             '--ro-bind', '/bin', '/bin',
             '--ro-bind-try', '/sbin', '/sbin',
-            '--ro-bind', '/lib', '/lib',
-            ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-            ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
-            ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+            ...['/lib', '/lib64', '/opt', '/nix/store', '/gnu/store'].flatMap((path) => (existsSync(path) ? ['--ro-bind', path, path] : [])),
             '--ro-bind', '/etc', '/etc',
             '--proc', '/proc',
             '--dev', '/dev',
@@ -1647,24 +1620,26 @@ function wrapCommand(
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
     const effectivePrivateTmpDir = options.privateTmpDir?.trim() || ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-    const callsGit = hasHelper && closedFiles.size > 0 ? libraryForCalledGit(rawHome) : null;
+    const callsGit = hasHelper && closedFiles.length > 0 ? libraryForCalledGit(rawHome) : null;
     const closedGit = gitForClosedFiles(
       rawHome, closedFiles, otherGit ? { folder: otherGit.folder, isAlone: Boolean(ownGit) && isAlone } : null, isAlone || callsGit ? { tmp: effectivePrivateTmpDir } : null,
     );
     const firstGit = closedGit === null
       ? otherGit
       : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit, ...(callsGit ? [dirname(callsGit)] : [])] };
+    const lasting = firstGit ? lastingGit(rawHome) : null;
     const gitCommand = firstGit && {
       ...firstGit,
+      first: behindLasting(lasting, firstGit.folder),
       env: forGit ? { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } : firstGit.env,
       // Git takes a worktree for broken if it can see its `.git` but not read it, and wants to write it again.
-      readable: [...firstGit.readable, ...others.flatMap(({ pointer }) => pointer ?? [])],
+      readable: [...firstGit.readable, ...(lasting ? [lasting] : []), ...others.flatMap(({ pointer }) => pointer ?? [])],
     };
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile, ownSettings?.beside) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
     const namedGit = closedGit ?? ownGit?.folder;
     const command = text.startOf(namedGit === undefined ? named : withNamedGits(named, { folder: namedGit }), { folder: effectivePrivateTmpDir });
-    const start = closedGit ? [...withFirst(closedGit, callsGit), ...before] : before;
+    const start = closedGit ? [...withFirst(behindLasting(lasting, closedGit), closedGit, callsGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1739,7 +1714,7 @@ function wrapCommand(
           '--',
           ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, {
             GIT_CONFIG_GLOBAL: gitSettingsFile, ...(ownHome ? {} : browserHome(effectivePrivateTmpDir, rawHome, effectivePrivateTmpDir)), ...gitCommand?.env, ...inTmp?.env,
-          }, gitCommand?.folder, seatbeltRoFiles),
+          }, gitCommand?.first, seatbeltRoFiles),
           ...start,
           ...command,
         ],

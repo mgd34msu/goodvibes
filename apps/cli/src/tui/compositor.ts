@@ -21,6 +21,7 @@ import {
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
+import { KITTY_KEYS, shortcutKey, TILDE_KEYS, withoutNumberPad } from './keyboard.ts';
 import type { MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './keypress-guard.ts';
@@ -47,6 +48,7 @@ import {
   TERM_MOUSE_ENABLE,
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
+import { SAMPLE_ROW } from './sign-columns.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
 import {
   getThemeTokens,
@@ -64,8 +66,6 @@ import { linkedText } from './url-detection.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
 
-export const SYNC_OUTPUT_START = '\x1b[?2026h';
-export const SYNC_OUTPUT_END = '\x1b[?2026l';
 export const ALT_SCREEN_ENTER = `${TERM_ALT_ENTER}${TERM_CLEAR_VIEWPORT}${TERM_KEYBOARD_EXT_ENABLE}${TERM_PASTE_ENABLE}${TERM_FOCUS_ENABLE}${TERM_MOUSE_ENABLE}`;
 export const ALT_SCREEN_LEAVE = `${TERM_MOUSE_DISABLE}${TERM_FOCUS_DISABLE}${TERM_PASTE_DISABLE}${TERM_KEYBOARD_EXT_DISABLE}${TERM_CURSOR_SHOW}${TERM_ALT_EXIT}`;
 
@@ -140,55 +140,6 @@ function parseCsiModifierFlags(modToken: string | undefined): {
   };
 }
 
-const KITTY_PUA_KEY_MAP: Readonly<Record<number, string>> = {
-  57348: 'insert',
-  57349: 'delete',
-  57350: 'left',
-  57351: 'right',
-  57352: 'up',
-  57353: 'down',
-  57354: 'pageup',
-  57355: 'pagedown',
-  57356: 'home',
-  57357: 'end',
-  57364: 'f1',
-  57365: 'f2',
-  57366: 'f3',
-  57367: 'f4',
-  57368: 'f5',
-  57369: 'f6',
-  57370: 'f7',
-  57371: 'f8',
-  57372: 'f9',
-  57373: 'f10',
-  57374: 'f11',
-  57375: 'f12',
-  57414: 'return',
-};
-
-const TILDE_KEY_MAP: Readonly<Record<number, string>> = {
-  1: 'home',
-  2: 'insert',
-  3: 'delete',
-  4: 'end',
-  5: 'pageup',
-  6: 'pagedown',
-  7: 'home',
-  8: 'end',
-  11: 'f1',
-  12: 'f2',
-  13: 'f3',
-  14: 'f4',
-  15: 'f5',
-  17: 'f6',
-  18: 'f7',
-  19: 'f8',
-  20: 'f9',
-  21: 'f10',
-  23: 'f11',
-  24: 'f12',
-};
-
 /**
  * Stateful raw-stdin ANSI sequence & bracketed-paste decoder.
  * Decodes legacy VT/xterm sequences, Kitty keyboard protocol (CSI-u), xterm
@@ -201,8 +152,7 @@ const CONTROL_STRING_INTRODUCERS = new Set([']', 'P', '_', '^', 'X']);
 const AMBIGUOUS_ESC_PREFIXES = new Set([']', 'P', '_', '^', 'X', '[', 'O']);
 
 function decodeAltPrefixKey(ch: string): Extract<TerminalEvent, { kind: 'key' }> {
-  const isUpper = ch >= 'A' && ch <= 'Z';
-  return makeKeyEvent(isUpper ? ch.toLowerCase() : ch, { alt: true, shift: isUpper });
+  return makeKeyEvent(shortcutKey(ch), { alt: true, shift: ch !== ch.toLowerCase() });
 }
 
 function looksLikeControlStringPayload(introducer: string, rest: string): boolean {
@@ -223,6 +173,8 @@ export class TerminalInputDecoder {
   private discardingCsi = false;
   /** Whether the person is at this window, as the terminal said last. Undefined until it has said so: many never do. */
   hasFocus: boolean | undefined;
+  /** Told the column that the cursor is in after each sample of `askSignColumns`. */
+  onSampleDrawn: ((column: number) => void) | undefined;
 
   isInPaste(): boolean {
     return this.inPaste;
@@ -693,9 +645,12 @@ export class TerminalInputDecoder {
           const baseBtn = rawBtn & 0b11;
           const isWheel = (rawBtn & 64) !== 0;
           const isMotion = (rawBtn & 32) !== 0;
-          if (isWheel) {
-            if ((rawBtn & 1) === 0) events.push({ kind: 'mouse_wheel', direction: 'up' });
-            else events.push({ kind: 'mouse_wheel', direction: 'down' });
+          const isSideButton = (rawBtn & 128) !== 0;
+          const isSideways = isWheel && baseBtn > 1;
+          if (isSideButton || isSideways) {
+            // Nothing is done with these
+          } else if (isWheel) {
+            events.push({ kind: 'mouse_wheel', direction: baseBtn === 0 ? 'up' : 'down' });
           } else {
             const kind = suffix === 'm' ? 'mouse_up' : isMotion ? 'mouse_drag' : 'mouse_down';
             events.push({
@@ -742,6 +697,10 @@ export class TerminalInputDecoder {
           }
 
           const parts = params.length > 0 ? params.split(';') : [];
+          if (final === 'R' && parts.length === 2 && Number(parts[0]) === SAMPLE_ROW) {
+            this.onSampleDrawn?.(Number(parts[1]));
+            continue;
+          }
           const modifyOtherKeys = final === '~' && params.startsWith('27;') && parts.length >= 3;
 
           if (final === 'u' || modifyOtherKeys) {
@@ -758,7 +717,7 @@ export class TerminalInputDecoder {
             }
             const charCode = modifyOtherKeys
               ? Number.parseInt(parts[2] ?? '0', 10)
-              : Number.parseInt(keyCodes[0] ?? '0', 10);
+              : withoutNumberPad(Number.parseInt(keyCodes[0] ?? '0', 10));
 
             // Normalize printable CSI-u / modifyOtherKeys text when only Shift / Lock modifiers are set
             if (((mod.modValue - 1) & 0b111110) === 0) {
@@ -806,10 +765,13 @@ export class TerminalInputDecoder {
             else if (charCode === 27) logicalName = 'escape';
             else if (charCode === 127 || charCode === 8) logicalName = 'backspace';
             else if (charCode === 32) logicalName = 'space';
-            else if (final === 'u' && KITTY_PUA_KEY_MAP[charCode]) logicalName = KITTY_PUA_KEY_MAP[charCode];
-            else if (charCode >= 32 && charCode <= 126) {
-              const rawCh = String.fromCharCode(charCode);
-              logicalName = charCode >= 65 && charCode <= 90 ? rawCh.toLowerCase() : rawCh;
+            else if (final === 'u' && KITTY_KEYS[charCode]) logicalName = KITTY_KEYS[charCode];
+            else if (isPrintableCodePoint(charCode)) {
+              const usCode = Number.parseInt(keyCodes[2] ?? '', 10);
+              logicalName = shortcutKey(
+                String.fromCodePoint(charCode),
+                usCode > 32 && usCode < 127 ? String.fromCharCode(usCode) : undefined,
+              );
             }
             if (logicalName) {
               events.push(makeKeyEvent(logicalName, { ctrl: mod.ctrl, alt: mod.alt, shift: mod.shift }));
@@ -833,7 +795,7 @@ export class TerminalInputDecoder {
           else if (final === 'S') events.push(makeKeyEvent('f4', modOpts));
           else if (final === '~') {
             const code = Number.parseInt(parts[0] ?? '0', 10);
-            const mapped = TILDE_KEY_MAP[code];
+            const mapped = TILDE_KEYS[code];
             if (mapped) events.push(makeKeyEvent(mapped, modOpts));
           }
           continue;
@@ -883,19 +845,11 @@ export class TerminalInputDecoder {
           data = data.slice(2);
           continue;
         }
-        // Alt+<letter> (preserve shift for uppercase letters)
-        if (/^[a-zA-Z]$/.test(data[1]!)) {
-          const ch = data[1]!;
-          const isUpper = ch >= 'A' && ch <= 'Z';
-          events.push(makeKeyEvent(ch.toLowerCase(), { alt: true, shift: isUpper }));
-          data = data.slice(2);
-          continue;
-        }
-        // Alt+<digit or printable punctuation> (excluding `[` and `O` handled above)
-        const nextCode = data.charCodeAt(1);
-        if (nextCode >= 0x20 && nextCode <= 0x7e && data[1] !== '[' && data[1] !== 'O') {
-          events.push(makeKeyEvent(data[1]!, { alt: true }));
-          data = data.slice(2);
+        // Alt+<letter, digit or sign> (`[` and `O` are handled above)
+        const next = String.fromCodePoint(data.codePointAt(1)!);
+        if (next !== '[' && next !== 'O' && isPrintableCodePoint(data.codePointAt(1)!)) {
+          events.push(decodeAltPrefixKey(next));
+          data = data.slice(1 + next.length);
           continue;
         }
         events.push({ kind: 'key', name: 'escape' });
@@ -951,8 +905,10 @@ export interface CompositorHeaderState {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** This connection may not change the autonomy level. */
   readonly isLimited?: boolean | undefined;
-  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy' | 'fleet'> | undefined;
+  readonly keys?: MainKeys | undefined;
   readonly gitBranch?: string | undefined;
+  /** The chat was given none of its own. Where there is little room, this one goes first. */
+  readonly isBranchOfFolder?: boolean | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
   readonly pendingApprovals: number;
@@ -1924,7 +1880,7 @@ export function buildScreenFrame(
   const rightCandidates: Array<{ readonly priority: number; readonly rendered: string }> = [];
   if (safeBranch) {
     const dirtySuffix = state.header.gitDirty ? `${fg(tokens.warning)}, changed${rst}` : '';
-    rightCandidates.push({ priority: 2, rendered: `${fg(tokens.textFaint)}branch ${safeBranch}${rst}${dirtySuffix}` });
+    rightCandidates.push({ priority: state.header.isBranchOfFolder ? 0 : 2, rendered: `${fg(tokens.textFaint)}branch ${safeBranch}${rst}${dirtySuffix}` });
   }
   if (typeof state.header.contextPercent === 'number' && Number.isFinite(state.header.contextPercent)) {
     const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
@@ -2064,7 +2020,9 @@ export function buildScreenFrame(
     }
 
     if (hasScrollPill) {
-      const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
+      // End moves in what is written, and what is typed during a search goes into the search.
+      const key = state.search?.active ? '' : state.composer.isEmpty() ? 'End' : state.header.keys?.bottom ?? 'Ctrl+End';
+      const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below${key && ` · ${key}`}) `;
       const pill = noColor
         ? pillPlain
         : `${bg(tokens.backgroundSelected)}${fg(readableOn(tokens.backgroundSelected, tokens.primary), { bold: true })}${pillPlain}${rst}`;
@@ -2446,26 +2404,6 @@ export function buildScreenFrame(
     modalHitTargets,
     ...(visibleApprovalId !== undefined ? { visibleApprovalId } : {}),
   };
-}
-
-/**
- * Compute minimal ANSI diff string to transition from `prevRows` to `nextFrame`
- * wrapped in Synchronized Output markers (`\x1b[?2026h`...`\x1b[?2026l`).
- */
-export function diffFramesToAnsi(nextFrame: ScreenFrame, prevRows: readonly string[] | null): string {
-  const parts: string[] = [SYNC_OUTPUT_START, '\x1b[?25l'];
-  const fullRedraw = !prevRows || prevRows.length !== nextFrame.rows.length;
-  for (let r = 0; r < nextFrame.rows.length; r += 1) {
-    const nextRow = nextFrame.rows[r]!;
-    if (fullRedraw || prevRows[r] !== nextRow) {
-      parts.push(`\x1b[${r + 1};1H\x1b[2K${nextRow}\x1b[0m`);
-    }
-  }
-  if (nextFrame.cursor.visible) {
-    parts.push(`\x1b[${nextFrame.cursor.row};${nextFrame.cursor.col}H\x1b[?25h`);
-  }
-  parts.push(SYNC_OUTPUT_END);
-  return parts.join('');
 }
 
 /**

@@ -223,7 +223,6 @@ export function createContractWorktreeTools(deps: {
   };
 
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
-    findProjectFolder,
     // When Git can't be asked, making the worktree says why.
     whatIsNeeded: (projectPath) =>
       whatWorktreesNeed(projectPath, { requireOsContainment: requireGitOsContainment }).catch(() => undefined),
@@ -756,7 +755,6 @@ export function populateOptInCatalog(deps: {
       return madeIn !== undefined && sink.getProject(madeIn)?.assistant ? madeIn : resolveProject(from);
     },
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
-    hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;

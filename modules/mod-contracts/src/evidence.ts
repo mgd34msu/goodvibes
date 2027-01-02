@@ -3,9 +3,8 @@ import { closeSync, fstatSync, lstatSync, read } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { firstChars, lastChars } from '@goodvibes/contracts';
-import type { Candidate, JsonValue } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir, assertWithinWorkspace, openInPlace } from '@goodvibes/sandbox';
-import { fileChanged, hashWithoutFile, NO_FILES, noHash, noPlainFile, otherContent, outsideOfFolder, tooManyFiles, twoHashes } from './contract-messages.ts';
+import { fileChanged, NO_FILES, noPlainFile, tooManyFiles } from './contract-messages.ts';
 
 export type ContractStakes = 'high' | 'critical';
 
@@ -23,19 +22,6 @@ export function createAcceptancePolicySnapshot(stakes: ContractStakes): Acceptan
     fulfillment: 'strict-all-criteria',
     content: 'evidence-backed',
   };
-}
-
-export function changedFinalAcceptancePolicy(
-  previous: AcceptancePolicySnapshot | undefined,
-  current: AcceptancePolicySnapshot,
-): boolean {
-  if (!previous) return true;
-  return (
-    previous.schemaVersion !== current.schemaVersion
-    || previous.stakes !== current.stakes
-    || previous.fulfillment !== current.fulfillment
-    || previous.content !== current.content
-  );
 }
 
 export function headAndTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean } {
@@ -83,101 +69,6 @@ export function excerptCitedLines(
   return headAndTail(numbered, maxChars).text;
 }
 
-export interface EvidenceEntry {
-  readonly kind: 'exec' | 'inspection' | 'artifact';
-  readonly label: string;
-  readonly output: string;
-  readonly exitCode?: number | undefined;
-}
-
-export function partitionCommandEvidence(entries: readonly EvidenceEntry[]): {
-  readonly commands: readonly EvidenceEntry[];
-  readonly inspections: readonly EvidenceEntry[];
-} {
-  const commands: EvidenceEntry[] = [];
-  const inspections: EvidenceEntry[] = [];
-  for (const e of entries) {
-    if (e.kind === 'exec') commands.push(e);
-    else inspections.push(e);
-  }
-  return { commands, inspections };
-}
-
-export interface PackableAttempt {
-  readonly id: string;
-  readonly label: string;
-  readonly driverId: string;
-  readonly model?: string | undefined;
-  readonly summary: string;
-  readonly answer?: string | undefined;
-  readonly diffStat?: string | undefined;
-  readonly unifiedDiff?: string | undefined;
-  readonly verificationStatus: 'pending' | 'passed' | 'failed';
-}
-
-/**
- * Equalizes token/char budget across Best-of-N candidate attempts so no single large diff
- * crowds out sibling candidates in `bestOfNSelector`.
- */
-export function packSelectionCandidates(
-  attempts: readonly PackableAttempt[],
-  totalBudgetChars = 24_000,
-): {
-  readonly candidates: readonly Candidate[];
-  readonly omittedByAttempt: Readonly<Record<string, readonly string[]>>;
-  /** What all of them together may have at most. */
-  readonly chars: number;
-} {
-  const count = Math.max(1, attempts.length);
-  const perAttemptBudget = Math.max(1_200, Math.floor(totalBudgetChars / count));
-  const answerCap = Math.floor(perAttemptBudget * 0.45);
-  const diffCap = Math.max(400, perAttemptBudget - answerCap);
-
-  const candidates: Candidate[] = [];
-  const omittedByAttempt: Record<string, string[]> = {};
-
-  for (const att of attempts) {
-    const answerPacked = headAndTail(att.answer || att.summary, answerCap);
-    const omittedFiles: string[] = [];
-
-    let diffPacked = '';
-    if (att.unifiedDiff) {
-      const fileBlocks = att.unifiedDiff.split(/(?=^diff --git )/m).filter(Boolean);
-      let used = 0;
-      const kept: string[] = [];
-      for (const block of fileBlocks) {
-        const fileMatch = /^diff --git a\/(.+?) b\/(.+)$/m.exec(block);
-        const fileName = fileMatch?.[2] ?? 'file';
-        if (used + block.length <= diffCap) {
-          kept.push(block);
-          used += block.length;
-        } else if (used < diffCap - 120) {
-          kept.push(headAndTail(block, diffCap - used).text);
-          used = diffCap;
-        } else {
-          omittedFiles.push(fileName);
-        }
-      }
-      diffPacked = kept.join('\n');
-    }
-    if (omittedFiles.length > 0) omittedByAttempt[att.id] = omittedFiles;
-
-    const payload: Record<string, JsonValue> = {
-      label: att.label,
-      driverId: att.driverId,
-      verificationStatus: att.verificationStatus,
-      summary: answerPacked.text,
-      ...(att.model ? { model: att.model } : {}),
-      ...(att.diffStat ? { diffStat: headAndTail(att.diffStat, 400).text } : {}),
-      ...(diffPacked ? { diff: diffPacked } : {}),
-      ...(omittedFiles.length > 0 ? { omittedDiffFiles: omittedFiles } : {}),
-    };
-    candidates.push({ id: att.id, content: payload });
-  }
-
-  return { candidates, omittedByAttempt, chars: perAttemptBudget * count };
-}
-
 export interface AttestedArtifact {
   readonly path: string;
   readonly sha256: string;
@@ -206,14 +97,12 @@ function toCanonicalWorkspaceRelPath(canonicalRoot: string, absPath: string): st
  * - Confines every claimed file strictly inside `workspaceRoot` (`assertSafeWorkspaceDir` + `assertWithinWorkspace`).
  * - Opens with `openInPlace` to block symlink races and FIFO hangs, re-verifies containment after opening
  *   and after hashing, and verifies regular file identity via `bigint` `fstatSync` + `lstatSync`.
- * - Canonicalizes all artifact paths and `expectedDigests` keys to workspace-relative POSIX paths and fails
- *   closed if any required key in `expectedDigests` was unreferenced or mismatched.
+ * - Names all artifacts by workspace-relative POSIX paths, each once.
  * - Reads the files in pieces, so that others go on meanwhile and a file can have any size.
  */
 export async function verifyWorkspaceArtifacts(
   workspaceRoot: string,
   relPaths: readonly string[],
-  expectedDigests?: Readonly<Record<string, string>>,
 ): Promise<WorkspaceArtifactProof> {
   if (relPaths.length === 0) {
     return {
@@ -224,14 +113,6 @@ export async function verifyWorkspaceArtifacts(
     };
   }
   if (relPaths.length > MAX_PROOF_PATHS) {
-    return {
-      verified: false,
-      artifacts: [],
-      failureCode: 'too-many-paths',
-      reason: tooManyFiles(MAX_PROOF_PATHS),
-    };
-  }
-  if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
     return {
       verified: false,
       artifacts: [],
@@ -269,59 +150,6 @@ export async function verifyWorkspaceArtifacts(
     }
     return resolve(root, raw);
   };
-
-  const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
-  if (expectedDigests !== undefined) {
-    for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
-      let expectedAbsPath: string;
-      try {
-        expectedAbsPath = assertWithinWorkspace(root, rawKey);
-      } catch (err) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'path-escape',
-          reason: err instanceof Error ? err.message : String(err),
-        };
-      }
-      const expectedLexicalPath = toRootRelativeLexical(rawKey);
-      if (expectedLexicalPath !== expectedAbsPath) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'non-regular-file',
-          reason: noPlainFile(rawKey),
-        };
-      }
-      const canonicalRelKey = toCanonicalWorkspaceRelPath(root, expectedAbsPath);
-      if (!canonicalRelKey || canonicalRelKey === '.' || canonicalRelKey === '..' || canonicalRelKey.startsWith('../')) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'path-escape',
-          reason: outsideOfFolder(rawKey),
-        };
-      }
-      if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'digest-mismatch',
-          reason: noHash(rawKey),
-        };
-      }
-      const existing = canonicalExpectedDigests.get(canonicalRelKey);
-      if (existing && existing.digest.toLowerCase() !== expectedValue.toLowerCase()) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'digest-mismatch',
-          reason: twoHashes(canonicalRelKey),
-        };
-      }
-      canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
-    }
-  }
 
   const artifacts: AttestedArtifact[] = [];
   const verifiedCanonicalPaths = new Set<string>();
@@ -448,20 +276,8 @@ export async function verifyWorkspaceArtifacts(
         };
       }
       const sha256 = hasher.digest('hex');
-      const canonicalRelPath = toCanonicalWorkspaceRelPath(root, absPath);
-      const expectedEntry = canonicalExpectedDigests.get(canonicalRelPath);
-      if (expectedEntry !== undefined) {
-        if (expectedEntry.digest.toLowerCase() !== sha256.toLowerCase()) {
-          return {
-            verified: false,
-            artifacts,
-            failureCode: 'digest-mismatch',
-            reason: otherContent(canonicalRelPath, expectedEntry.digest, sha256),
-          };
-        }
-      }
-      verifiedCanonicalPaths.add(canonicalRelPath);
-      artifacts.push({ path: canonicalRelPath, sha256, sizeBytes: totalRead, mtimeMs: Number(fdStat.mtimeMs) });
+      verifiedCanonicalPaths.add(preCanonicalRelPath);
+      artifacts.push({ path: preCanonicalRelPath, sha256, sizeBytes: totalRead, mtimeMs: Number(fdStat.mtimeMs) });
     } catch (err) {
       return {
         verified: false,
@@ -473,17 +289,6 @@ export async function verifyWorkspaceArtifacts(
       if (fd >= 0) {
         try { closeSync(fd); } catch { /* ignore */ }
       }
-    }
-  }
-
-  for (const [canonicalRelKey, entry] of canonicalExpectedDigests) {
-    if (!verifiedCanonicalPaths.has(canonicalRelKey)) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'missing-expected-digest-artifact',
-        reason: hashWithoutFile(entry.rawKey),
-      };
     }
   }
 

@@ -78,7 +78,7 @@ describe('regressions', () => {
     if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
   });
 
-  test('workspace containment blocks non-admin escapes in pty.create, opt-in modules (dynamic + startup auto-load), workspaceRoot, and relative filePath/paths[]', async () => {
+  test('workspace containment blocks non-admin escapes in pty.create, opt-in modules (dynamic + startup auto-load), and relative filePath/paths[]', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r7-contain-'));
     const dataDir = join(dir, 'data');
     const dbPath = join(dataDir, 'goodvibes.db');
@@ -101,10 +101,9 @@ describe('regressions', () => {
 
     let nonAdminToken = '';
     let adminToken = '';
-    let contractId = '';
 
     try {
-      for (const modId of ['mod-remote-access', 'mod-contracts', 'mod-hooks', 'mod-ci-watch']) {
+      for (const modId of ['mod-remote-access', 'mod-hooks', 'mod-ci-watch']) {
         const en = await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: modId, enabled: true });
         expect(en.ok).toBe(true);
       }
@@ -114,16 +113,6 @@ describe('regressions', () => {
         path: registeredRepo,
       });
       expect(projRes.ok).toBe(true);
-      const projectId = projRes.result!.id;
-
-      const contractRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'contracts.create', {
-        projectId,
-        title: 'Containment Contract',
-        goal: 'Verify execution proof containment',
-        criteria: ['stays inside workspace'],
-      });
-      expect(contractRes.ok).toBe(true);
-      contractId = contractRes.result!.id;
 
       // Pair a non-admin device WITH exec + session:read + session:write scopes
       const offer = await callRpc<{ code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
@@ -154,8 +143,6 @@ describe('regressions', () => {
       // 1. Non-admin escapes MUST fail closed across pty, opt-in modules (dynamic enable), and git relative path traversal
       const blockedCases: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [
         { method: 'pty.create', params: { cwd: outsideRepo } },
-        { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: outsideRepo, touchedPaths: ['outside.txt'] } },
-        { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: registeredRepo, touchedPaths: ['../outside-secret.txt'] } },
         { method: 'ci.watch.autoMint', params: { command: 'git push origin main', cwd: outsideRepo } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: '../outside-secret.txt' } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: join(dir, 'outside-secret.txt') } },
@@ -186,29 +173,7 @@ describe('regressions', () => {
       });
       expect(okStage.ok).toBe(true);
 
-      const okProof = await callRpc<{ verified: boolean }>(daemon.url, nonAdminToken, 'contracts.verifyExecutionProof', {
-        contractId,
-        workspaceRoot: registeredRepo,
-        touchedPaths: ['tracked.txt'],
-      });
-      expect(okProof.ok).toBe(true);
-
-      // 3. Admin device positive controls succeed on registered project (and outside workspace is rejected for contract proof forgery)
-      const adminProof = await callRpc(daemon.url, adminToken, 'contracts.verifyExecutionProof', {
-        contractId,
-        workspaceRoot: registeredRepo,
-        touchedPaths: ['tracked.txt'],
-      });
-      expect(adminProof.ok).toBe(true);
-
-      const adminOutsideProof = await callRpc(daemon.url, adminToken, 'contracts.verifyExecutionProof', {
-        contractId,
-        workspaceRoot: outsideRepo,
-        touchedPaths: ['outside.txt'],
-      });
-      expect(adminOutsideProof.ok).toBe(false);
-      expect(adminOutsideProof.message ?? '').toMatch(/not the one this contract works in/);
-
+      // 3. An admin device may open a terminal there
       const adminPty = await callRpc<{ id: string }>(daemon.url, adminToken, 'pty.create', { cwd: outsideRepo });
       expect(adminPty.ok).toBe(true);
       if (adminPty.result?.id) {
@@ -229,16 +194,9 @@ describe('regressions', () => {
       customDrivers: [createImmediateStubDriver()],
     });
     try {
-      const startupBlocked: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [
-        { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: outsideRepo, touchedPaths: ['outside.txt'] } },
-        { method: 'contracts.verifyExecutionProof', params: { contractId, workspaceRoot: registeredRepo, touchedPaths: ['../outside-secret.txt'] } },
-        { method: 'ci.watch.autoMint', params: { command: 'git push origin main', cwd: outsideRepo } },
-      ];
-      for (const tc of startupBlocked) {
-        const res = await callRpc(restarted.url, nonAdminToken, tc.method, tc.params);
-        expect(res.ok).toBe(false);
-        expect(res.message ?? '').toMatch(/none of the projects|outside the folder of the project|may only/i);
-      }
+      const res = await callRpc(restarted.url, nonAdminToken, 'ci.watch.autoMint', { command: 'git push origin main', cwd: outsideRepo });
+      expect(res.ok).toBe(false);
+      expect(res.message ?? '').toMatch(/none of the projects|outside the folder of the project|may only/i);
     } finally {
       await restarted.stop();
       rmSync(dir, { recursive: true, force: true });

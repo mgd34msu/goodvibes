@@ -6,17 +6,12 @@ import { canGoOn } from './attempt-resume.ts';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
-  changedFinalAcceptancePolicy,
   createAcceptancePolicySnapshot,
   type AcceptancePolicySnapshot,
   type ContractStakes,
   type WorkspaceArtifactProof,
 } from './evidence.ts';
-import {
-  attemptWorkFolder,
-  canonicalizeExistingDir,
-  resolveRequireOsContainment,
-} from './git-helpers.ts';
+import { canonicalizeExistingDir, resolveRequireOsContainment } from './git-helpers.ts';
 import { ContractAttemptStore } from './engine-attempts.ts';
 import { settleContract } from './budget.ts';
 import { refusedResult, type RefusedResult } from './refusal.ts';
@@ -26,7 +21,6 @@ import {
   isTerminalContractStatus,
   rowToContract,
   safeParseJson,
-  StaleVerificationError,
   toStructuredCriteria,
   type AttemptPatch,
   type BufferedPostTurn,
@@ -49,22 +43,11 @@ import {
   type PickWinnerResult,
   type RawContractRow,
   type StructuredCriterion,
-  type VerifyAttemptOptions,
-  type VerifyAttemptResult,
   type WorkContractRecord,
 } from './types.ts';
-import {
-  onPostTurnImpl,
-  pickWinnerImpl,
-  pickWinnerWithMergeImpl,
-  verifyAttemptImpl,
-  verifyExecutionProofImpl,
-  verifyManagedWorktreeStateImpl,
-  verifyWorktreeAttemptArtifactsImpl,
-  type ContractVerificationHost,
-} from './verification.ts';
+import { onPostTurnImpl, pickWinnerWithMergeImpl, type ContractVerificationHost } from './verification.ts';
 import { assertInOrder } from './task-order.ts';
-import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
+import { assertNotOver, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
 
 export class ContractEngine {
   private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
@@ -476,13 +459,8 @@ export class ContractEngine {
     readonly decisionIds: readonly string[];
     readonly evidenceDigest?: string | undefined;
     readonly receipt: Record<string, unknown>;
-    readonly allowCompletedReceipt?: boolean | undefined;
   }): ContractCheckReceipt {
-    const contractRow = this.db.query<{ status: string }, [string]>(
-      'SELECT status FROM mod_contracts WHERE id = ?',
-    ).get(input.contractId);
-    if (!contractRow) throw noSuchContract();
-    if (contractRow.status !== 'completed' || input.allowCompletedReceipt !== true) assertNotOver(contractRow.status);
+    assertNotOver(this.getContract(input.contractId)?.status);
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
     this.db.query(`
@@ -506,7 +484,7 @@ export class ContractEngine {
     return { ...input, id, createdAt };
   }
 
-  listChecks(contractId: string, limit = 50, scope?: ContractCheckReceipt['scope']): ContractCheckReceipt[] {
+  listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
     return this.db.query<
       {
         id: string;
@@ -520,11 +498,8 @@ export class ContractEngine {
         receipt_json: string;
         created_at: number;
       },
-      [string, string | null, string | null, number]
-    >(`
-      SELECT * FROM mod_contract_checks WHERE contract_id = ? AND (? IS NULL OR scope = ?)
-      ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `).all(contractId, scope ?? null, scope ?? null, limit).map((r) => {
+      [string, number]
+    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
       const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
       const receiptRaw = safeParseJson<unknown>(r.receipt_json, {});
       return {
@@ -578,16 +553,6 @@ export class ContractEngine {
         createdAt: r.created_at,
       };
     });
-  }
-
-  needsRecheckForPolicy(contractId: string): boolean {
-    const contract = this.getContract(contractId);
-    if (!contract) return false;
-    const [latestDeliverable] = this.listChecks(contractId, 1, 'deliverable');
-    return changedFinalAcceptancePolicy(
-      latestDeliverable?.policy,
-      createAcceptancePolicySnapshot(contract.stakes),
-    );
   }
 
   /** Those of `ids` that are tasks of the contract. One can have been deleted meanwhile. */
@@ -728,7 +693,7 @@ export class ContractEngine {
     return resolveRequireOsContainment(this.requireOsContainment);
   }
 
-  getAttemptEpoch(attemptId: string): number {
+  private getAttemptEpoch(attemptId: string): number {
     return this.attemptMutationEpoch.get(attemptId) ?? 0;
   }
 
@@ -739,7 +704,7 @@ export class ContractEngine {
     return next;
   }
 
-  captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null {
+  private captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null {
     const row = this.db.query<{
       criteria_json: string;
       stakes: string | null;
@@ -769,16 +734,6 @@ export class ContractEngine {
       && current.stakes === snapshot.stakes
       && current.amendmentCount === snapshot.amendmentCount
     );
-  }
-
-  private assertContractVerificationSnapshotUnchanged(
-    contractId: string,
-    snapshot: ContractVerificationSnapshot | undefined,
-  ): void {
-    if (!snapshot) return;
-    if (!this.matchesContractVerificationSnapshot(contractId, snapshot)) {
-      throw this.getContract(contractId) ? new StaleVerificationError(CHANGED_WHILE_CHECKED) : noSuchContract();
-    }
   }
 
   private enqueueAttemptWork<T>(attemptId: string, fn: () => Promise<T>): Promise<T> {
@@ -946,34 +901,6 @@ export class ContractEngine {
     return safeAuthoritative;
   }
 
-  /**
-   * Resolve the authoritative workspace root for verification/proofs:
-   * - The project's folder in the bound attempt's worktree takes precedence when present.
-   * - Otherwise the contract's registered project path (`resolveProjectPath(contract.projectId)`).
-   * - Rejects any caller-supplied `suppliedWorkspaceRoot` that does not canonicalize equal to that root.
-   */
-  resolveAuthoritativeWorkspaceRoot(
-    projectId: string,
-    attempt: ContractAttemptRecord | null | undefined,
-    suppliedWorkspaceRoot?: string,
-  ): string {
-    let folder: string;
-    if (attempt?.worktreePath) {
-      folder = canonicalizeExistingDir(attemptWorkFolder(attempt.worktreePath, attempt.projectFolder), 'Contract attempt worktree');
-    } else if (this.resolveProjectPath) {
-      const registered = this.resolveProjectPath(projectId);
-      if (!registered) throw new Error(PROJECT_GONE);
-      folder = canonicalizeExistingDir(registered, 'Contract registered project workspace');
-    } else {
-      if (!suppliedWorkspaceRoot) throw new Error('Say which folder is checked (workspaceRoot).');
-      return suppliedWorkspaceRoot;
-    }
-    if (suppliedWorkspaceRoot !== undefined && canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot') !== folder) {
-      throw new Error(OTHER_FOLDER);
-    }
-    return folder;
-  }
-
   private getVerificationHost(): ContractVerificationHost {
     return {
       db: this.db,
@@ -993,43 +920,17 @@ export class ContractEngine {
       bumpAttemptEpoch: (attemptId) => this.bumpAttemptEpoch(attemptId),
       captureContractVerificationSnapshot: (contractId) => this.captureContractVerificationSnapshot(contractId),
       matchesContractVerificationSnapshot: (contractId, snapshot) => this.matchesContractVerificationSnapshot(contractId, snapshot),
-      assertContractVerificationSnapshotUnchanged: (contractId, snapshot) =>
-        this.assertContractVerificationSnapshotUnchanged(contractId, snapshot),
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
-      tellRefused: (attempt) => this.tellRefused(attempt),
       stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
       resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
         this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),
-      resolveAuthoritativeWorkspaceRoot: (projectId, attempt, suppliedWorkspaceRoot) =>
-        this.resolveAuthoritativeWorkspaceRoot(projectId, attempt, suppliedWorkspaceRoot),
     };
-  }
-
-  verifyManagedWorktreeState(
-    input: Parameters<typeof verifyManagedWorktreeStateImpl>[1],
-  ): ReturnType<typeof verifyManagedWorktreeStateImpl> {
-    return verifyManagedWorktreeStateImpl(this.getVerificationHost(), input);
-  }
-
-  verifyWorktreeAttemptArtifacts(
-    input: Parameters<typeof verifyWorktreeAttemptArtifactsImpl>[1],
-  ): ReturnType<typeof verifyWorktreeAttemptArtifactsImpl> {
-    return verifyWorktreeAttemptArtifactsImpl(this.getVerificationHost(), input);
-  }
-
-  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): Promise<VerifyAttemptResult> {
-    return verifyAttemptImpl(this.getVerificationHost(), attemptId, opts);
   }
 
   onPostTurn(input: ContractPostTurnInput): Promise<ContractAttemptRecord | null> {
     return onPostTurnImpl(this.getVerificationHost(), input);
-  }
-
-  pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
-    this.noteChange(contractId);
-    return pickWinnerImpl(this.getVerificationHost(), contractId, attemptId, decisionId);
   }
 
   pickWinnerWithMerge(
@@ -1038,12 +939,6 @@ export class ContractEngine {
     opts?: Parameters<typeof pickWinnerWithMergeImpl>[3],
   ): Promise<PickWinnerResult> {
     return pickWinnerWithMergeImpl(this.getVerificationHost(), contractId, attemptId, opts).finally(() => this.noteChange(contractId));
-  }
-
-  verifyExecutionProof(
-    input: Parameters<typeof verifyExecutionProofImpl>[1],
-  ): ReturnType<typeof verifyExecutionProofImpl> {
-    return verifyExecutionProofImpl(this.getVerificationHost(), input).finally(() => this.noteChange(input.contractId));
   }
 
   dispose(): void {

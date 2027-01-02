@@ -115,8 +115,6 @@ export interface ContractWorktreeProvisioner {
     readonly attemptId: string;
     readonly label: string;
   }) => Promise<ContractWorktreeInfo>;
-  /** Where a project lies in its repository; undefined when it is the whole repository. */
-  readonly findProjectFolder?: ((projectPath: string) => Promise<string | undefined>) | undefined;
   /** `touchedPaths` start at the top of the worktree. */
   readonly diffWorktree: (input: {
     readonly projectPath: string;
@@ -179,13 +177,6 @@ export interface ContractVerificationSnapshot {
   readonly amendmentCount: number;
 }
 
-export class StaleVerificationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'StaleVerificationError';
-  }
-}
-
 export interface PickWinnerResult {
   readonly ok: boolean;
   readonly merged?: boolean | undefined;
@@ -196,36 +187,12 @@ export interface PickWinnerResult {
   readonly cleanedWorktrees?: readonly string[] | undefined;
 }
 
-export interface VerifyAttemptOptions {
-  readonly workspaceRoot?: string | undefined;
-  readonly touchedPaths?: readonly string[] | undefined;
-  readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
-  readonly verifiedHeadSha?: string | undefined;
-  readonly precomputedProof?: WorkspaceArtifactProof | undefined;
-  /** The commit changes something. Then it counts without a single file to hash, as when it only deletes files. */
-  readonly committedChanges?: boolean | undefined;
-  readonly status?: 'passed' | 'failed' | undefined;
-  readonly evidence?: string | undefined;
-  readonly decisionIds?: readonly string[] | undefined;
-  readonly hasDecisionId?: ((id: string) => boolean) | undefined;
-  readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
-  readonly expectedAttemptEpoch?: number | undefined;
-}
-
-export interface VerifyAttemptResult {
-  readonly attempt: ContractAttemptRecord;
-  readonly verificationStatus: 'passed' | 'failed';
-  readonly proof?: ContractProofRecord | undefined;
-}
-
 export interface ContractPostTurnInput {
   readonly sessionId: string;
   /** `paused`: the turn ended because the user paused it, and the work goes on when they resume it. */
   readonly status: 'completed' | 'cancelled' | 'failed' | 'paused';
   readonly content: string;
   readonly projectPath?: string | undefined;
-  readonly touchedPaths?: readonly string[] | undefined;
-  readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
 }
 
 export interface ContractCheckReceipt {
@@ -498,7 +465,7 @@ export function buildHostExportRedactionContext(): ExportRedactionContext {
   };
 }
 
-export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
+function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
   const ctx = buildHostExportRedactionContext();
   return proofs.map((prf) =>
     redactValue({ ...prf, workspaceRoot: '[workspace]' }, 'export', ctx) as ContractProofRecord,

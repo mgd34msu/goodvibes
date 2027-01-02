@@ -107,7 +107,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
       {
         id: 'setup',
         name: 'setup',
-        does: 'Choose who answers, what runs without asking you, the colors and the modules',
+        does: 'Choose who answers, and how much it may do on its own. Setup in the terminal app has the rest',
         usage: ['goodvibes setup [status]'],
       },
       {

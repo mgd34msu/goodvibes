@@ -79,6 +79,7 @@ import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isStepUpScope, resolveEffectiveStepUpScope } from './http/shared.ts';
 import { isAllowedDecisionSecretKey } from './judgment-wiring.ts';
 import { settingValue, whyUnknownSetting } from './setting-names.ts';
+import { remarkOnToolName } from './tool-name-remark.ts';
 import { LentDeviceSchema } from './agent-device-grants.ts';
 import { lateAnswerLine, OTHER_DEVICE_ASKED } from './phone-command-store.ts';
 import { ProjectFiles } from './project-files.ts';
@@ -519,12 +520,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
-  /** The rules, and with each that never counts, or only at High, the reason. */
+  /** The rules, and with each that never counts, only at High or not yet, the reason. */
   const rulesWithRemarks = async (): Promise<Array<RememberedRule & { readonly remark?: string }>> => {
     const kinds = new Map(tools.list().map(({ name, riskClass }) => [name.toLowerCase(), riskClass]));
     const rules: Array<RememberedRule & { readonly remark?: string }> = [];
     for (const rule of policy.listRules()) {
-      const remark = await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
+      // A rule with a match key comes from a card, so its tool was there.
+      const remark = (rule.matchKey === undefined ? remarkOnToolName(rule.toolName, daemon) : undefined)
+        ?? await remarkOnRule(rule, kinds.get(rule.toolName.trim().toLowerCase()));
       rules.push(remark === undefined ? rule : { ...rule, remark });
     }
     return rules;

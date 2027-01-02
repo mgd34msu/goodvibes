@@ -647,6 +647,8 @@ export async function executeHeadlessRun(
   } | undefined,
   isTty?: boolean | undefined,
   isolatedDaemon?: boolean | undefined,
+  /** What is known already that a script has to know of its run. */
+  warningsBefore: readonly string[] = [],
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
   // A run whose message can't be kept doesn't start, unless the folder can only be read.
@@ -741,6 +743,7 @@ export async function executeHeadlessRun(
       warnings.push(text);
       tell(`Warning: ${sanitizeDisplayText(text)}`);
     };
+    for (const text of warningsBefore) warn(text);
     const notChecked = parsedSchemaObj ? notCheckedIn(parsedSchemaObj) : [];
     if (notChecked.length > 0) warn(`The answer may not fit --schema in everything: GoodVibes does not check ${notChecked.join(', ')}.`);
     /** What the terminal has of the message that is being written. */

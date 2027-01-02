@@ -373,10 +373,12 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   }
 
   // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
+  /** What doesn't count as it was given. */
+  const warnings: string[] = [];
   if ((parsed.allowedTools?.length ?? 0) > 0 || (parsed.disallowedTools?.length ?? 0) > 0) {
     const ranWith = effectiveDriverForCreate ?? session.driverId;
     if (ranWith !== 'native') {
-      errOut(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.\n`);
+      warnings.push(`--allowed-tools and --disallowed-tools count for GoodVibes' own agent. ${nameOfProgram(ranWith)}, which this chat runs with, goes by rules of its own.`);
     }
     const beforeRules = await activeClient.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
     const knownSessionRuleIds = new Set(
@@ -385,13 +387,19 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         .map((r) => r.id),
     );
     const addTransientRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
-      const res = await activeClient.call<{ rules?: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.add', {
+      const res = await activeClient.call<{
+        rules?: Array<{ id: string; scope?: string; sessionId?: string }>;
+        saved?: { remark?: string };
+      }>('permissions.rules.add', {
         scope: 'session',
         sessionId: session.id,
         toolName,
         action,
         isForRun: true,
       });
+      if (res.saved?.remark && ranWith === 'native') {
+        warnings.push(`${action === 'allow' ? '--allowed-tools' : '--disallowed-tools'} ${toolName}: ${res.saved.remark}`);
+      }
       for (const r of res.rules ?? []) {
         if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {
           knownSessionRuleIds.add(r.id);
@@ -423,6 +431,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       },
       options.isTty,
       Boolean(parsed.standalone || lifecycle.embeddedDaemon !== null),
+      warnings,
     );
     return { kind: 'exit', exitCode };
   }
@@ -432,6 +441,10 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     ?? session.autonomyLevel
     ?? snapshot.autonomyLevel
     ?? permissionModeToAutonomyLevel(snapshot.permissionMode);
+  const startNotes = [
+    ...(isWithoutYolo && opensAt !== 'yolo' ? [withoutYoloText(opensAt)] : []),
+    ...warnings.map(sanitizeDisplayText),
+  ];
   return {
     kind: 'interactive',
     project: await projectHere(),
@@ -439,6 +452,6 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     isNewChat: !snapshot.sessions.some(({ id }) => id === session.id),
     activeAutonomyLevel,
     activeModeOverride,
-    ...(isWithoutYolo && opensAt !== 'yolo' ? { startNote: withoutYoloText(opensAt) } : {}),
+    ...(startNotes.length > 0 ? { startNote: startNotes.join('\n') } : {}),
   };
 }

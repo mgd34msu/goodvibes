@@ -108,7 +108,7 @@ export function sharedDevices(db: Database, service: () => RemoteAccessService, 
         db.query(`INSERT INTO mod_paired_devices (id, name, principal_id, scopes_json, token_hash, revoked_at, created_at, minted_by, is_from_group)
           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1)`).run(id, name, principalId, JSON.stringify(scopes), tokenHash, createdAt, mintedBy ?? null);
       }
-      service().authority.bumpRevision();
+      service().authority.changed();
       return 'put';
     },
     // Whether the others go with it depends on why it went, which the group's list of what has ended says.

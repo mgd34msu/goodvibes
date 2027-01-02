@@ -1,14 +1,20 @@
-import { dirname, join, relative } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { FIND_COMMAND, FORGET_COPY } from './git-config-discovery.ts';
 import { hashOf, keptFolder } from './git-identity.ts';
+import { isPathAtOrInside, remembered } from './paths.ts';
 
 /*
- * A project can have a file in Git that is closed to commands, such as the one that KUBECONFIG names. Git would have to read it as
- * soon as it doesn't look like the one it knows, and in some sandboxes there isn't even a file in its place. So `git commit -a`,
- * `git stash` and others would end with an error, for all the other files as well. A `git` that comes before the real one has it
- * pass over such files instead, as if nothing had changed there: it gives it a copy of the index in which they are marked with what
- * Git has for that (`skip-worktree`), and takes the marks away again before it puts the copy in the place of the index. The index of
- * the person is locked meanwhile, as Git does it, and never has such a mark: their own Git must not pass over the file.
+ * A project can have a file in Git that is closed to commands, such as the one that KUBECONFIG names, or the settings for Git in a
+ * repository with the person's own settings. Git would have to read it as soon as it doesn't look like the one it knows, and in some
+ * sandboxes there isn't even a file in its place, but a link to other settings. So `git commit -a`, `git stash` and others would end
+ * with an error, for all the other files as well, or take what stands there instead. A `git` that comes before the real one has it
+ * pass over such files, as if nothing had changed there: it gives it a copy of the index in which they are marked with what Git has
+ * for that (`skip-worktree`), and takes the marks away again before it puts the copy in the place of the index. The index of the
+ * person is locked meanwhile, as Git does it, and never has such a mark: their own Git must not pass over the file.
+ *
+ * One that Git doesn't have yet must not come in either. While `git add` runs, the copy has an empty one with that name, which Git is
+ * told not to look at. `git stash -u` is told to leave it out. Both say so.
  */
 
 const inShell = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
@@ -26,26 +32,37 @@ const PASSES = [
   'var', 'verify-commit', 'verify-tag', 'version', 'whatchanged', 'worktree', 'write-tree',
 ];
 
-/** Which of these paths lie among the files of a repository: for each top folder of one, their names in it. */
-export function closedAmongFiles(closed: Iterable<string>, isThere: (path: string) => boolean): ReadonlyMap<string, readonly string[]> {
-  const tops = new Map<string, string | null>();
-  const topOf = (folder: string): string | null => {
-    const known = tops.get(folder);
-    if (known !== undefined) return known;
-    const above = dirname(folder);
-    const top = isThere(join(folder, '.git')) ? folder : above === folder ? null : topOf(above);
-    tops.set(folder, top);
-    return top;
-  };
-  const found = new Map<string, Set<string>>();
-  for (const path of closed) {
-    const top = topOf(dirname(path));
-    if (top === null) continue;
-    const name = relative(top, path);
-    if (name === '.git' || name.startsWith('.git/') || !isThere(path)) continue;
-    found.set(top, (found.get(top) ?? new Set()).add(name));
+/** Where the repositories lie that follow files of the home folder from beside it: in there itself, and where programs for that keep them. */
+const BESIDE_HOME = ['.', '.local/share/yadm', '.config/vcsh/repo.d'];
+
+/** Whether one of them has files. A repository that only others push to has no index. */
+const followsHome = (home: string): boolean => BESIDE_HOME.some((place) => {
+  try {
+    return readdirSync(join(home, place), { withFileTypes: true })
+      .some((entry) => entry.isDirectory() && existsSync(join(home, place, entry.name, 'index')) && existsSync(join(home, place, entry.name, 'HEAD')));
+  } catch {
+    return false;
   }
-  return new Map([...found].map(([top, names]) => [top, [...names].sort()]));
+});
+
+/** Whether a text makes a repository, or names one and the folder with its files. */
+const namesRepository = (text: string): boolean => (/\bgit\b/.test(text) && /\binit\b/.test(text))
+  || /--(?:git-dir|work-tree)\b|\bGIT_(?:DIR|WORK_TREE)\b|\bcore\.worktree\b/i.test(text);
+
+/**
+ * Those of the closed paths that are there, if the command can come upon them with Git: when one of them lies in a repository or in
+ * the `folders` of the command, when a repository beside the home folder follows files in there, or when the text of the command is
+ * about such a thing. Only then is a `git` of its own worth it. Which of them a repository has is found out when it is called.
+ */
+export function closedForGit(
+  closed: Iterable<string>, isThere: (path: string) => boolean,
+  { home, folders, argv }: { readonly home: string; readonly folders: readonly string[]; readonly argv: readonly string[] },
+): readonly string[] {
+  const all = [...new Set(closed)].filter((path) => !/\/\.git(?:\/|$)/.test(path) && isThere(path)).sort();
+  const isInRepository = remembered((folder): boolean => isThere(join(folder, '.git')) || (dirname(folder) !== folder && isInRepository(dirname(folder))));
+  const isMet = all.some((path) => isInRepository(dirname(path)) || folders.some((folder) => isPathAtOrInside(path, folder)))
+    || (all.length > 0 && (argv.some(namesRepository) || (home !== '' && followsHome(home))));
+  return isMet ? all : [];
 }
 
 /**
@@ -56,8 +73,8 @@ export interface NextGit { readonly folder: string; readonly isAlone: boolean }
 
 interface Called { readonly tmp?: string | undefined }
 
-const script = (closed: ReadonlyMap<string, readonly string[]>, next: NextGit | null, called: Called | null): string => `#!/bin/sh
-# Git, for a command of GoodVibes. Files in Git that are closed to commands stay as they are, as if nothing had changed there.
+const script = (closed: readonly string[], next: NextGit | null, called: Called | null): string => `#!/bin/sh
+# Git, for a command of GoodVibes. Files that are closed to commands stay as they are: in Git, as if nothing had changed there, or out of it.
 gv_rest=$PATH:
 gv_git=
 gv_path=
@@ -85,8 +102,8 @@ if [ -n "\${GV_PULL-}" ]; then
   GV_FROM=$PWD
 fi
 ${FIND_COMMAND}
-# The index is another one already.
-[ -z "\${GIT_INDEX_FILE-}" ] || exec "$gv_git" "$@"
+# The index is another one already. What a hook adds to it goes into the commit all the same.
+[ -z "\${GIT_INDEX_FILE-}" ] || [ "$gv_name" = add ] || exec "$gv_git" "$@"
 
 gv_ask() {
   "$gv_git" -C "$gv_at" \${gv_dir:+"--git-dir=$gv_dir"} \${gv_tree:+"--work-tree=$gv_tree"} "$@"
@@ -117,19 +134,30 @@ gv_takes_files() {
   return 1
 }
 
+gv_writes=1
+# For a commit that takes only what is in the index: its hooks can add something.
+gv_for_hooks=
 if [ -z "\${GV_INDEX-}" ]; then
   case $gv_name in
     '' | ${PASSES.join(' | ')}) exec "$gv_git" "$@" ;;
     ${READS} | ${WRITES}) ;;
-    *) gv_name=$(gv_ask config --get "alias.$gv_name" 2>/dev/null) ;;
+    *)
+      gv_called=$gv_name
+      gv_name=$(gv_ask config --get "alias.$gv_name" 2>/dev/null)
+${next === null ? `      case $gv_name in '!'*)
+        # Git puts its own folder first for the shell that it starts for this.
+        export GV_FIRST="$gv_first"
+        exec "$gv_git" -c "alias.$gv_called=!PATH=\\$GV_FIRST:\\$PATH; \${gv_name#!}" "$@"
+        ;;
+      esac
+` : ''}      ;;
   esac
-  gv_writes=1
   case \${gv_name%% *} in
     ${READS}) gv_writes= ;;
     commit)
       case $gv_name in
         *' '*) ;;
-        *) gv_takes_files "$@" || exec "$gv_git" "$@" ;;
+        *) gv_takes_files "$@" || gv_for_hooks=1 ;;
       esac
       ;;
     rebase)
@@ -148,27 +176,42 @@ if [ -z "\${GV_INDEX-}" ]; then
   esac
 fi
 
-gv_where=$(gv_ask rev-parse --show-toplevel --git-path index 2>/dev/null) || exec "$gv_git" "$@"
+gv_where=$(gv_ask rev-parse --show-toplevel --absolute-git-dir --git-path index 2>/dev/null) || exec "$gv_git" "$@"
 gv_top=\${gv_where%%
+*}
+gv_where=\${gv_where#*
+}
+gv_folder=\${gv_where%%
 *}
 gv_index=\${gv_where#*
 }
 case $gv_index in /*) ;; *) gv_index=$gv_at/$gv_index ;; esac
 if [ -n "\${GV_INDEX-}" ]; then
   # In a hook of a Git with a copy.
-  [ ! "$gv_top" -ef "$GV_TOP" ] || export GIT_INDEX_FILE="$GV_INDEX"
-  exec "$gv_git" "$@"
+  if [ "$gv_top" -ef "$GV_TOP" ] && [ -z "\${GIT_INDEX_FILE-}" ]; then
+    export GIT_INDEX_FILE="$GV_INDEX"
+    gv_index=$GV_INDEX
+  fi
+  [ "$gv_name" = add ] || exec "$gv_git" "$@"
 fi
 
-# Runs a Git for those in this repository. The first word is the index, if that is not the usual one.
+# Those among the files of this repository, by their names from its top folder on.
+gv_inside=
+for gv_one in ${closed.map(inShell).join(' ')}; do
+  case $gv_one in "\${gv_top%/}"/*) gv_inside="$gv_inside\${gv_one#"\${gv_top%/}/"}
+" ;; esac
+done
+[ -n "$gv_inside" ] || exec "$gv_git" "$@"
+# Runs a Git for them. The first word is the index, if that is not the usual one.
 gv_about() (
   [ -z "$1" ] || export GIT_INDEX_FILE="$1"
   shift
-${[...closed].map(([top, names], i) => `  ${i === 0 ? 'if' : 'elif'} [ "$gv_top" -ef ${inShell(top)} ]; then
-    set -- "$@" -- ${names.map((name) => inShell(`:(top,literal)${name}`)).join(' ')}`).join('\n')}
-  else
-    exit
-  fi
+  set -f
+  IFS='
+'
+  set -- "$@" --
+  for gv_one in $gv_inside; do set -- "$@" ":(top,literal)$gv_one"; done
+  unset IFS
   gv_ask "$@"
 )
 # Their names, by the letter that Git shows them with: H stands for one that it has, and S for one that it passes over.
@@ -181,7 +224,107 @@ gv_change() (
   gv_ask update-index -z "$@"
 )
 gv_names=$(gv_list H '')
-[ -n "$gv_names" ] || exec "$gv_git" "$@"
+
+# Those that Git doesn't have, but would take now. All names are from the top folder of the repository on.
+gv_out=
+# Whether one of them is named in the call, and not only in a folder that is.
+gv_named=
+# Whether there is a "--" in the call, or else a path.
+gv_has_paths=
+gv_find_out() {
+  shift $(($# - gv_left))
+  # The words of an alias come first.
+  set -f
+  case $gv_name in *' '*) set -- \${gv_name#* } "$@" ;; esac
+  set +f
+  gv_seen=--exclude-standard
+  gv_all=
+  gv_rest=
+  gv_before=
+  gv_save=
+  gv_word=\${gv_name%% *}
+  case $gv_word:\${1-} in
+    stash: | stash:-* | add:*) ;;
+    stash:push) shift ;;
+    stash:save)
+      gv_save=1
+      shift
+      ;;
+    *) return ;;
+  esac
+  for gv_arg do
+    shift
+    if [ -n "$gv_before" ]; then
+      gv_before=
+      continue
+    fi
+    case $gv_rest$gv_word:$gv_arg in
+      add:-- | stash:--) gv_rest=1 gv_has_paths=1 ;;
+      add:--update) return ;;
+      add:--all | add:--no-ignore-removal | stash:--include-untracked) gv_all=1 ;;
+      add:--force) gv_seen= ;;
+      stash:--all) gv_all=1 gv_seen= ;;
+      # Nobody has to read that file here, so these are all that there are.
+      add:--pathspec-from-file) gv_all=1 gv_before=1 ;;
+      add:--pathspec-from-file=*) gv_all=1 ;;
+      add:--chmod | stash:--message | stash:--pathspec-from-file | add:--unified | add:--inter-hunk-context | stash:--unified | stash:--inter-hunk-context) gv_before=1 ;;
+      add:--* | stash:--*) ;;
+      add:-?*)
+        gv_flags=\${gv_arg%%U*}
+        case $gv_flags in *u*) return ;; esac
+        case $gv_flags in *A*) gv_all=1 ;; esac
+        case $gv_flags in *f*) gv_seen= ;; esac
+        [ "$gv_arg" != "\${gv_flags}U" ] || gv_before=1
+        ;;
+      stash:-?*)
+        gv_flags=\${gv_arg%%[mU]*}
+        case $gv_flags in *u*) gv_all=1 ;; esac
+        case $gv_flags in *a*) gv_all=1 gv_seen= ;; esac
+        case \${gv_arg#"$gv_flags"} in [mU]) gv_before=1 ;; esac
+        ;;
+      *)
+        # The rest is a text then.
+        if [ -n "$gv_save" ]; then
+          set --
+          break
+        fi
+        gv_has_paths=1
+        set -- "$@" "$gv_arg"
+        ;;
+    esac
+  done
+  # Without one of these, Git adds nothing that it doesn't have, or nothing at all.
+  [ -n "$gv_all" ] || [ "$gv_word$gv_has_paths" = add1 ] || return
+  gv_out=$(gv_about '' ls-files --others --full-name -z $gv_seen 2>/dev/null | tr '\\0' '\\n')
+  [ -n "$gv_out" ] && [ $# -gt 0 ] || return
+  gv_meant=$(gv_ask ls-files --others --full-name -z $gv_seen -- "$@" 2>/dev/null | tr '\\0' '\\n')
+  gv_out=$(printf '%s\\n' "$gv_out" | while IFS= read -r gv_one; do
+    case "
+$gv_meant
+" in *"
+$gv_one
+"*) printf '%s\\n' "$gv_one" ;; esac
+  done)
+  for gv_arg do
+    case "
+$gv_out
+" in *"
+\${gv_arg##*/}
+"* | *"/\${gv_arg##*/}
+"*) gv_named=1 ;; esac
+  done
+}
+case \${gv_name%% *} in
+  add | stash) gv_find_out "$@" ;;
+  commit)
+    # A hook that adds files has to find this one for it.
+    gv_hook=$(gv_ask rev-parse --git-path hooks/pre-commit)
+    case $gv_hook in /*) ;; *) gv_hook=$gv_at/$gv_hook ;; esac
+    [ ! -x "$gv_hook" ] || gv_out=$(gv_about '' ls-files --others --exclude-standard 2>/dev/null)
+    ;;
+esac
+[ -z "$gv_for_hooks" ] || [ -n "$gv_out" ] || exec "$gv_git" "$@"
+[ -n "$gv_names$gv_out" ] || exec "$gv_git" "$@"
 ${next?.isAlone ? `if [ -n "$gv_writes" ] && [ -z "\${GV_FROM-}" ]; then
   # In the place where the other one has Git work. Git names its repository to what it starts, but what is named in the command stays.
   [ "$gv_dir$gv_tree" = "\${GIT_DIR-}\${GIT_WORK_TREE-}" ] || exec "$gv_git" "$@"
@@ -214,8 +357,8 @@ ${called?.tmp === undefined ? '' : `# The programs that start this can have take
 [ -n "\${TMPDIR-}" ] || export TMPDIR=${inShell(called.tmp)}
 `}gv_own=$(mktemp -d "\${TMPDIR:-/tmp}/gv-git.XXXXXX") || gv_as_called "$@"
 gv_copy=$gv_own/index
-# What has another date than the index has to be looked at again, so it keeps its own.
-cp -p "$gv_index" "$gv_copy" || gv_as_called "$@"
+# What has another date than the index has to be looked at again, so it keeps its own. A new repository has none yet.
+[ ! -e "$gv_index" ] || cp -p "$gv_index" "$gv_copy" || gv_as_called "$@"
 # What the person has staged of them stays staged, and isn't put aside with the rest: Git would have to change the files for that.
 gv_staged=
 case \${gv_name%% *} in
@@ -230,9 +373,59 @@ else
   gv_now=$gv_names
 fi
 [ -z "$gv_now" ] || printf '%s\\n' "$gv_now" | tr '\\n' '\\0' | gv_change --skip-worktree --stdin 2>/dev/null || gv_as_called "$@"
-cp -p "$gv_copy" "$gv_own/marked" || gv_as_called "$@"
-${next === null ? `case $gv_name in
-  add | commit | pull | reset | rm | stash) ;;
+# Puts all in "gv_out" into the copy, or takes it out again with a 0.
+gv_enter() (
+  export GIT_INDEX_FILE="$gv_copy"
+  gv_empty=$(gv_ask hash-object -t blob --stdin < /dev/null) &&
+    printf '%s\\n' "$gv_out" | while IFS= read -r gv_one; do printf '%s %s\\t%s\\0' "$1" "$gv_empty" "$gv_one"; done |
+    "$gv_git" -C "$gv_top" --git-dir="$gv_folder" --work-tree="$gv_top" update-index -z --index-info
+)
+gv_entered=
+if [ -n "$gv_out" ]; then
+  case \${gv_name%% *} in
+    add)
+      # Git doesn't look at a file with this mark either, and says nothing about sparse checkouts when it is named.
+      gv_enter 100644 && printf '%s\\n' "$gv_out" | tr '\\n' '\\0' | (
+        export GIT_INDEX_FILE="$gv_copy"
+        "$gv_git" -C "$gv_top" --git-dir="$gv_folder" --work-tree="$gv_top" update-index -z --assume-unchanged --stdin
+      ) || gv_as_called "$@"
+      gv_entered=1
+      ;;
+    stash)
+      if [ -n "$gv_save" ]; then
+        # That way it takes no paths.
+        gv_left=$(($# - gv_left))
+        gv_text=
+        for gv_arg do
+          shift
+          gv_left=$((gv_left - 1))
+          if [ "$gv_left" -ge 0 ]; then
+            set -- "$@" "$gv_arg"
+          elif [ "$gv_left" = -1 ]; then
+            set -- "$@" push
+          else
+            case $gv_text:$gv_arg in
+              :-*) set -- "$@" "$gv_arg" ;;
+              *) gv_text="\${gv_text:+$gv_text }$gv_arg" ;;
+            esac
+          fi
+        done
+        [ -z "$gv_text" ] || set -- "$@" -m "$gv_text"
+      fi
+      [ -n "$gv_has_paths" ] || set -- "$@" --
+      gv_usual=$IFS
+      IFS='
+'
+      set -f
+      for gv_one in $gv_out; do set -- "$@" ":(top,exclude,literal)$gv_one"; done
+      set +f
+      IFS=$gv_usual
+      ;;
+  esac
+fi
+[ ! -e "$gv_copy" ] || cp -p "$gv_copy" "$gv_own/marked" || gv_as_called "$@"
+${next === null ? `case $gv_name\${gv_out:+:} in
+  add | add: | commit | pull | reset | rm | stash | stash:) ;;
   *)
     gv_hooks=$(gv_ask rev-parse --git-path hooks)
     case $gv_hooks in /*) ;; *) gv_hooks=$(cd "$gv_at" && pwd)/$gv_hooks ;; esac
@@ -279,6 +472,7 @@ $gv_one
   {
     { [ ! -s "$gv_own/names" ] || gv_change --no-skip-worktree --stdin < "$gv_own/names"; } &&
       { [ -z "$gv_staged" ] || gv_change --index-info < "$gv_staged"; } &&
+      { [ -z "$gv_entered" ] || gv_enter 0; } &&
       cp -p "$gv_copy" "$gv_new" && mv -f "$gv_new" "$gv_index"
   } || {
     rm -f "$gv_new"
@@ -288,18 +482,26 @@ $gv_one
 fi
 case $gv_code:\${gv_name%% *} in
   0:* | *:commit | *:diff* | *:pull | *:status) ;;
-  *) printf 'Closed to commands, so Git leaves it as it is here: %s\\n' "$(printf '%s' "$gv_names" | tr '\\n' ' ')" >&2 ;;
+  *) [ -z "$gv_names" ] || printf 'Closed to commands, so Git leaves it as it is here: %s\\n' "$(printf '%s' "$gv_names" | tr '\\n' ' ')" >&2 ;;
 esac
+if [ -n "$gv_out" ]; then
+  case \${gv_name%% *} in
+    add) printf 'Closed to commands, so Git does not add it: %s\\n' "$(printf '%s' "$gv_out" | tr '\\n' ' ')" >&2 ;;
+    stash) printf 'Closed to commands, so Git does not put it aside: %s\\n' "$(printf '%s' "$gv_out" | tr '\\n' ' ')" >&2 ;;
+  esac
+  # As Git does it for a file that is to be ignored.
+  [ -z "$gv_named" ] || [ "$gv_code" != 0 ] || gv_code=1
+fi
 exit "$gv_code"
 `;
 
 /**
- * The folder with this `git`, which stays for later. Null when there is no such file, or it can't be written. `called`: that a Git
- * which is called by its full path starts this one, and the temporary folder for one without the variables of the command, if
- * that isn't `/tmp`.
+ * The folder with this `git`, which stays for later. Null when there is no such path (`closedForGit`), or it can't be written.
+ * `called`: that a Git which is called by its full path starts this one, and the temporary folder for one without the variables of
+ * the command, if that isn't `/tmp`.
  */
-export function gitForClosedFiles(home: string, closed: ReadonlyMap<string, readonly string[]>, next: NextGit | null, called: Called | null): string | null {
-  if (closed.size === 0) return null;
+export function gitForClosedFiles(home: string, closed: readonly string[], next: NextGit | null, called: Called | null): string | null {
+  if (closed.length === 0) return null;
   const text = script(closed, next, called);
   return keptFolder(home, `closed-${hashOf(text)}`, [['git', text, 0o700]]);
 }

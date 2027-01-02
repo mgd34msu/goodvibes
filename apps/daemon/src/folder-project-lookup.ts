@@ -1,6 +1,7 @@
+import { mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { parse, resolve, sep } from 'node:path';
-import { FOLDER_WITHOUT_PROJECT, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
+import { FOLDER_WITHOUT_PROJECT, RefusedError, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
@@ -40,6 +41,32 @@ export function projectOfFolder(
 export const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
 
 export const isSameFolder = (a: string, b: string): boolean => realFolder(a) === realFolder(b);
+
+const MAY_NOT = new Set(['EACCES', 'EPERM', 'EROFS']);
+const codeOf = (err: unknown): string => (err as NodeJS.ErrnoException).code ?? '';
+
+/**
+ * For a project that is added. A folder that isn't there is only made when that was asked for (`isMade`): a mistyped name
+ * would become a folder of its own with the first file that is written in it.
+ */
+export function assertProjectFolder(path: string, isMade: boolean): void {
+  try {
+    if (statSync(path).isDirectory()) return;
+  } catch (err) {
+    if (MAY_NOT.has(codeOf(err))) throw new Error(`GoodVibes may not look into ${path}. Give your user access to it, then try again.`);
+    if (!['ENOENT', 'ENOTDIR'].includes(codeOf(err))) throw err;
+    if (!isMade) throw new RefusedError('NO_FOLDER', `There is no folder ${path}.`);
+    try {
+      mkdirSync(path, { recursive: true });
+      return;
+    } catch (reason) {
+      if (MAY_NOT.has(codeOf(reason))) throw new Error(`GoodVibes may not make the folder ${path}. Make it yourself, or choose another one.`);
+      if (!['ENOTDIR', 'EEXIST'].includes(codeOf(reason))) throw reason;
+      throw new Error(`The folder ${path} can't be made, because a part of this path is a file.`);
+    }
+  }
+  throw new Error(`${path} is a file. A project needs a folder.`);
+}
 
 /**
  * The project for work that is started in a folder: the nearest one above it. The home folder and the root hold everything

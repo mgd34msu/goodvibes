@@ -309,9 +309,9 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
           startNote: expect.stringContaining('This folder is not trusted, so YOLO is not used.'),
         });
       }
-      expect(levelsSet(await startAtQuestion(['--yolo'], 'y\n'))).toEqual([{ sessionId: sess.id, permissionMode: 'yolo' }]);
+      expect(levelsSet(await startAtQuestion(['--yolo'], 'y\n'))).toMatchObject([{ sessionId: sess.id, permissionMode: 'yolo' }]);
       const refusedAtMax = await startAtQuestion(['--autonomy', 'max'], 'n\n');
-      expect(levelsSet(refusedAtMax)).toEqual([{ sessionId: sess.id, autonomyLevel: 'max' }]);
+      expect(levelsSet(refusedAtMax)).toMatchObject([{ sessionId: sess.id, autonomyLevel: 'max' }]);
       expect(refusedAtMax.result).not.toHaveProperty('startNote');
 
       // A message typed or pasted during the start or at the question is no answer: it reaches the chat, in the order in which it was typed.

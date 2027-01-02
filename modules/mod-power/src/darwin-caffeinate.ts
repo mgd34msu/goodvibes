@@ -111,21 +111,14 @@ const CAFFEINATE_FLAG: Partial<Record<PowerInhibitClass, string>> = {
 };
 
 /**
- * Build exact `caffeinate` argv: class flags (`-i`, `-s`, optional `-d`),
+ * Build exact `caffeinate` argv: class flags (`-i`, `-s`),
  * followed by `-w <ownerPid>` so macOS releases assertions if the owner exits.
  */
-export function caffeinateArgs(
-  classes: readonly PowerInhibitClass[],
-  ownerPid: number,
-  options?: { readonly preventDisplaySleep?: boolean | undefined },
-): string[] {
+export function caffeinateArgs(classes: readonly PowerInhibitClass[], ownerPid: number): string[] {
   const flags: string[] = [];
   for (const cls of classes) {
     const flag = CAFFEINATE_FLAG[cls];
     if (flag && !flags.includes(flag)) flags.push(flag);
-  }
-  if (options?.preventDisplaySleep && !flags.includes('-d')) {
-    flags.push('-d');
   }
   return [...flags, '-w', String(ownerPid)];
 }
@@ -520,9 +513,7 @@ export function createDarwinCaffeinateSeam(
 
       if (granted.length === 0) return null;
 
-      const args = caffeinateArgs(held, process.pid, {
-        preventDisplaySleep: input.preventDisplaySleep,
-      });
+      const args = caffeinateArgs(held, process.pid);
 
       const probed = await probeCaffeinateStart(
         () => spawnInhibitor(resolvedCaffeinate, args, {

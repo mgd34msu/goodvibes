@@ -34,7 +34,7 @@ The question "Do you trust the folder …?" has Yes as its answer when you press
 
 - **Why**: You opened the folder yourself, and nearly always it is your own project. Before you answer, GoodVibes runs nothing that lies in the folder and takes no settings from its `bunfig.toml`, `.env`, `tsconfig.json` or `package.json`.
 - **What it does**: In a folder you trust, GoodVibes' own agent follows its `AGENTS.md` or `CLAUDE.md`, its skills are on, and its Git hooks run when you commit.
-- **What you can set**: Answer `n` in a folder you don't know. `goodvibes untrust <folder>` takes the trust back at any time.
+- **What you can set**: Answer `n` in a folder you don't know. You are asked once for each folder, and the answer counts in all your windows, browsers and devices. In the web app you can change it in the side panel, under **Chat**, **Folders**. `goodvibes untrust <folder>` takes the trust back at any time.
 
 ---
 

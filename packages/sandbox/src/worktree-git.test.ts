@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, wrapContainedCommand } from './index.ts';
@@ -99,6 +99,28 @@ test('a command commits and stashes around a closed file that Git tracks, and th
     else process.env['KUBECONFIG'] = before;
     rmSync(project, { recursive: true, force: true });
   }
+});
+
+test('a command that commits the person\'s dotfiles puts nothing in the place of closed ones, in Git or as new files', async () => {
+  if (detectBubblewrapPath() === null) return;
+  await inNewHome(async (home) => {
+    const git = (cwd: string, command: string): string => Bun.spawnSync(['sh', '-c', `git ${command}`], { cwd: join(home, cwd) }).stdout.toString();
+    const settings = '[user]\n\tname = x\n\temail = x@example.invalid\n';
+    writeFileSync(join(home, '.gitconfig'), settings);
+    writeFileSync(join(home, '.profile'), 'one\n');
+    git('.', 'init -q --bare .cfg; git --git-dir=.cfg --work-tree=. add .gitconfig .profile; git --git-dir=.cfg --work-tree=. commit -qm one');
+    const dotfiles = join(home, 'dotfiles');
+    mkdirSync(dotfiles);
+    writeFileSync(join(dotfiles, 'npmrc'), 'registry=https://example.invalid/\n');
+    writeFileSync(join(dotfiles, 'bashrc'), 'one\n');
+    symlinkSync('dotfiles/npmrc', join(home, '.npmrc'));
+    writeFileSync(join(dotfiles, 'save'), 'echo two >> ~/.profile; GIT_DIR=~/.cfg GIT_WORK_TREE=~ git commit -qam two\ngit init -q && git add -A && git commit -qm one');
+
+    const ran = await runContained(['sh', 'save'], { cwd: dotfiles, useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')) });
+    expect([ran.exitCode, ran.stderr]).toEqual([0, 'Closed to commands, so Git does not add it: npmrc\n']);
+    expect(git('.', '--git-dir=.cfg show HEAD:.profile HEAD:.gitconfig')).toBe(`one\ntwo\n${settings}`);
+    expect(git('dotfiles', 'ls-tree -r --name-only HEAD; git status --short')).toBe('bashrc\nsave\n?? npmrc\n');
+  });
 });
 
 test('Git works in a worktree without a way to the hooks and settings of the project or to another project', async () => {

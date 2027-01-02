@@ -6,7 +6,7 @@ import {
   countsAt,
   findProgramModel,
   isFast,
-  LEFT_TO_PROGRAM,
+  isLeftToProgram,
   MODE_OPTION,
   namedOption,
   nextThinkingLevel,
@@ -158,7 +158,7 @@ function unknownOptions(list: ProgramModels, conversation: AnsweredConversation,
   const listed = findProgramModel(list.models, model);
   if (!listed && values.length === 0) return undefined;
   const set = values
-    .filter(({ id, value }) => !(id === THINKING_OPTION && value === LEFT_TO_PROGRAM))
+    .filter(({ id, value }) => !(id === THINKING_OPTION && isLeftToProgram(value, undefined)))
     .map((value) => valueInWords(namedOption(list, model, value.id), value));
   const name = listed?.displayName ?? acpSelection(model).model ?? programName;
   return {

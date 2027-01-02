@@ -46,8 +46,6 @@ export interface InboundAuthDecision {
   readonly rejectionNoticeRaw?: string | undefined;
   /** When true alongside `rejectionNoticeRaw`, immediately close the inbound socket (`1008`) after sending the notice. */
   readonly closeAfterNotice?: boolean | undefined;
-  /** It is who it says, and isn't wanted: nothing more is to come over this connection. */
-  readonly closeNow?: boolean | undefined;
 }
 
 export type InboundPeerAuthenticator = (attempt: InboundAuthAttempt) => InboundAuthDecision;
@@ -63,6 +61,8 @@ export interface OutboundAuthDecision {
   readonly consumed: boolean;
   /** What still waits to go out over this link was said at a time that is wrong now. */
   readonly isTimeMoved?: boolean | undefined;
+  /** It is that machine, and the user has disconnected this one there. */
+  readonly isDisconnectedThere?: boolean | undefined;
 }
 
 export type OutboundPeerAuthenticator = (attempt: OutboundAuthAttempt) => OutboundAuthDecision;
@@ -92,6 +92,13 @@ export interface ClusterTransport {
 
 /** Something answers at the address, but no GoodVibes that listens for other machines. */
 export class OtherProgramError extends Error {}
+
+/** The machine is there, and the user has disconnected this one there. */
+export class DisconnectedThereError extends Error {
+  constructor() {
+    super('This machine was disconnected on the other one. To link the two again, press Connect there.');
+  }
+}
 
 export interface WsMeshPeerConfig {
   readonly peerId: string;
@@ -163,6 +170,9 @@ export const ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS: ReadonlySet<string> = ne
 export const ALLOWED_MESH_CHALLENGE_FRAME_KEYS: ReadonlySet<string> = new Set(['kind', 'challenge']);
 export const ALLOWED_MESH_HELLO_FRAME_KEYS: ReadonlySet<string> = new Set(['kind']);
 
+/** The answer in place of `mesh.auth.ok` to a machine that the user has disconnected here. GoodVibes up to 4.7.1 passes over it. */
+export const DISCONNECTED_KIND = 'mesh.auth.disconnected';
+
 /**
  * Wire `kind` values strictly reserved for unencrypted/Ed25519 transport control frames.
  * Symmetric application envelopes (`sendEnvelope`) MUST NEVER use these kinds.
@@ -172,6 +182,7 @@ export const RESERVED_MESH_CONTROL_KINDS: ReadonlySet<string> = new Set([
   'mesh.hello',
   'mesh.auth',
   'mesh.auth.ok',
+  DISCONNECTED_KIND,
   'authority.signed',
   'authority.signed.chunk',
 ]);

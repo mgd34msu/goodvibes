@@ -421,8 +421,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
   /**
    * Human-readable activity label shown live in WebUI/Desktop/CLI.
-   * `amongOthers`: for the calls that a script makes at once, what the class and the paths don't say. `alone`: what it does
-   * depends on all that was done before it. `waits`: it is over once another agent has done its work.
+   * `amongOthers`: for the calls made at once by a script or in one answer of the model, what the class and the paths don't say.
+   * `alone`: what it does depends on all that was done before it. `waits`: it is over once another agent has done its work.
    */
   describeActivity(input: TInput, context?: ToolActivityContext): CallDescription & { readonly amongOthers?: 'alone' | 'waits' | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -1122,7 +1122,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It runs until it is done, however long that takes, unless it is stopped: start what does not end by itself, such as a server or a watcher, with `bg_exec`. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, shell start files and system folders stay closed: writing there is an error.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It runs until it is done, however long that takes, unless it is stopped: start what does not end by itself, such as a server or a watcher, with `bg_exec`. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, the personal Git settings, browser profiles and system folders stay closed: writing there is an error.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
@@ -1963,6 +1963,7 @@ export class ToolRegistry {
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
           ...(typeof path === 'string' ? { detail: path, targetPaths: [path], lookAhead: lookAtPath(path, { ...actCtx, workspaceRoot }) } : {}),
+          ...(reg.waitsForOthers?.(input) ? { amongOthers: 'alone' } : {}),
         };
       },
       execute: async (input, ctx) => {

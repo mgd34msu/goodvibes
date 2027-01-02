@@ -125,10 +125,6 @@ export type ShareLinkRejectReason =
   | 'passcode_required'
   | 'invalid_passcode';
 
-export type ShareLinkVerifyResult =
-  | { readonly valid: true; readonly link: ShareLinkRecord }
-  | { readonly valid: false; readonly reason: ShareLinkRejectReason };
-
 export type ShareLinkRedeemResult =
   | { readonly ok: true; readonly link: ShareLinkRecord }
   | { readonly ok: false; readonly reason: ShareLinkRejectReason };
@@ -336,25 +332,6 @@ export class ShareLinkStore {
       }
     }
     return null;
-  }
-
-  verifyShareLink(token: string, passcode?: string): ShareLinkVerifyResult {
-    const trimmed = token.trim();
-    if (!trimmed) return { valid: false, reason: 'not_found' };
-    const now = this.nowFn();
-    const presentedHash = sha256Hex(trimmed);
-    const row = this.db.query<ShareLinkRow, [string]>(
-      `SELECT id, token_hash, session_id, room_id, role, expires_at, max_uses, uses_count,
-              passcode_hash, created_by, created_at, revoked_at
-       FROM mod_share_links
-       WHERE token_hash = ?
-       LIMIT 1`,
-    ).get(presentedHash);
-    const rejectReason = this.checkRowEligibility(row ?? null, presentedHash, passcode, now);
-    if (rejectReason !== null || !row) {
-      return { valid: false, reason: rejectReason ?? 'not_found' };
-    }
-    return { valid: true, link: mapShareLinkRow(row) };
   }
 
   redeemShareLink(input: {

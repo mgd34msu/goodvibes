@@ -1,5 +1,6 @@
 /** The turns that a pause cut off: stored, so that they also go on when their session is resumed after a restart. */
 import type { EventSink } from './event-sink.ts';
+import type { GivenSettings } from './settings-of-run.ts';
 
 /** What a session hears when it goes on with work that a pause cut off. */
 export const GO_ON_AFTER_PAUSE =
@@ -10,6 +11,8 @@ export interface PausedTurn {
   readonly explicitOwnerTurn: boolean;
   /** No person had asked for it. Not known of one that was paused up to version 4.4.0. */
   readonly beganByItself?: boolean | undefined;
+  /** The settings that the run had which it is for. */
+  readonly settings?: GivenSettings | undefined;
   /** The message in the queue it goes on with, sent into the session while it was paused. */
   readonly instructionId?: string | undefined;
 }

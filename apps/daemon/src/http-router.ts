@@ -128,7 +128,10 @@ function pageOf(headers: Headers): string | null {
 }
 
 /** Where there are no files of the web app. */
-const NO_FILES = /^\/(?:api(?:\/|$)|v1(?:\/|$)|mcp|a2a|(?:ws|health|\.well-known\/agent\.json)$)/;
+const NO_FILES = /^\/(?:api(?:\/|$)|v1(?:\/|$)|mcp|a2a|\.well-known(?:\/|$)|(?:ws|health)$)/;
+
+/** Where a program that speaks A2A looks for what it finds here: since 0.3, and before that. */
+const AGENT_CARD_PATHS: ReadonlySet<string> = new Set(['/.well-known/agent-card.json', '/.well-known/agent.json']);
 
 /** The files of the web app whose names change with every build. */
 const HASHED_ASSET_RE = /^assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map|f16)$/i;
@@ -345,7 +348,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       || url.pathname === '/v1/runs'
       || url.pathname.startsWith('/v1/runs/')
       || url.pathname === '/a2a'
-      || url.pathname === '/.well-known/agent.json';
+      || AGENT_CARD_PATHS.has(url.pathname);
     const isMcpPathname = MCP_PATHS.has(url.pathname);
 
     if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname || isExternalProtocolPath)) {
@@ -360,14 +363,14 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           'Access-Control-Allow-Methods': isMcpPathname ? 'GET, POST, DELETE, OPTIONS' : 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': isMcpPathname
             ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-Project-Id, X-GoodVibes-Workspace, X-GoodVibes-Session-Id, X-GoodVibes-Additional-Workspaces, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
-            : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
+            : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, A2A-Version, A2A-Extensions, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
           ...(isMcpPathname ? { 'Access-Control-Expose-Headers': 'Mcp-Session-Id' } : {}),
           'Access-Control-Max-Age': '600',
           Vary: 'Origin',
         },
       });
     }
-    if (url.pathname === '/.well-known/agent.json') {
+    if (AGENT_CARD_PATHS.has(url.pathname)) {
       return daemon.externalProtocols
         ? daemon.externalProtocols.handleAgentCard(req, httpCtx, helpers)
         : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'A2A service unavailable' }, { status: 503 }));

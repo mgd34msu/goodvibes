@@ -529,7 +529,7 @@ describe('regressions', () => {
   test('browserSessions and wsTickets partition eviction per principal so peer/device floods cannot evict owner sessions or tickets', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r9-eviction-'));
 
-    // No time passes, as a ticket is good for 15 seconds and the requests here can take longer than that.
+    // A ticket is good for 15 seconds, and hundreds of requests can take longer. So the clock stands still.
     const now = Date.now();
     const daemon = await startDaemon({
       port: 0,

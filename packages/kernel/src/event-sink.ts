@@ -55,6 +55,7 @@ import {
   type PendingStreamingDelta,
 } from './delta-coalescer.ts';
 import { ownLevelsOf, SELECT_SESSIONS, withOwnLevels } from './session-level-overrides.ts';
+import { countsForAll, readGivenSettings, settingsOfRun, type GivenSettings, type RunSettings } from './settings-of-run.ts';
 import { rowToProject, SELECT_ALL_PROJECTS, type ProjectRow } from './project-rows.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
 import { leadsToLeaf, newestMessageId, TranscriptProjection } from './transcript-projection.ts';
@@ -226,6 +227,8 @@ export interface CutOffTurn {
   /** What it waited for an answer to. */
   readonly asked?: string | undefined;
   readonly continuation?: TurnContinuation | undefined;
+  /** The settings that the run had which it is for. */
+  readonly settings?: GivenSettings | undefined;
   /** What the machine is called that it ran on, when that was another one, which can't be reached any more. */
   readonly on?: string | undefined;
   /** That is this machine, which couldn't be reached for a while: another one had ended what the reply asked. */
@@ -257,8 +260,9 @@ const STARTED_AGAIN = 'GoodVibes started again before you answered';
 /** What `turnAtWork` gives, after it was stored or has come from another machine. */
 export function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked' | 'on'> | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, beganByItself, isStopped, continuation } = value as Record<string, unknown>;
+  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, beganByItself, isStopped, continuation, settings } = value as Record<string, unknown>;
   if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
+  const given = readGivenSettings(settings);
   return {
     sessionId,
     turnId,
@@ -267,6 +271,7 @@ export function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked' | 'on'> | 
     beganByItself: beganByItself === true,
     isStopped: isStopped === true,
     continuation: readTurnContinuation(continuation),
+    ...(given ? { settings: given } : {}),
   };
 }
 
@@ -355,6 +360,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly moduleWorker: SqliteReadWorkerClient | null;
   /** And one that reads the whole file, which takes a minute for a few GB. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
+  /** The runs at work that have settings of their own, the newest last. */
+  readonly runsWithSettings = new Set<RunSettings>();
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly keepers: KeepWithEvent[] = [];
   /** What the keepers have changed in memory since the running transaction began. */
@@ -2507,13 +2514,24 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   // -------------------------------------------------------------------------
 
   getSetting<T>(key: string, fallback: T): T {
+    const ofRun = this.settingOfRun(key);
+    if (ofRun !== undefined) return ofRun === null ? fallback : JSON.parse(ofRun) as T;
     const row = this.db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
     return row ? (JSON.parse(row.value_json) as T) : fallback;
   }
 
   hasSetting(key: string): boolean {
+    const ofRun = this.settingOfRun(key);
+    if (ofRun !== undefined) return ofRun !== null;
     const row = this.db.query<{ key: string }, [string]>('SELECT key FROM settings WHERE key = ?').get(key);
     return Boolean(row);
+  }
+
+  /** What the run this is done for has in front of the stored setting, as JSON. */
+  private settingOfRun(key: string): string | null | undefined {
+    const own = settingsOfRun()?.get(key);
+    if (own !== undefined || this.runsWithSettings.size === 0 || !countsForAll(key)) return own;
+    return [...this.runsWithSettings].findLast((run) => run.get(key) !== undefined)?.get(key);
   }
 
   /** The settings whose names begin so, by the rest of the name. */
@@ -2527,10 +2545,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   setSetting(key: string, value: unknown): void {
     this.db.query('INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
       .run(key, JSON.stringify(value), Date.now());
+    this.dropFromRuns(key);
   }
 
   deleteSetting(key: string): boolean {
-    return this.db.query('DELETE FROM settings WHERE key = ?').run(key).changes > 0;
+    const { changes } = this.db.query('DELETE FROM settings WHERE key = ?').run(key);
+    this.dropFromRuns(key);
+    return changes > 0;
+  }
+
+  /** What was chosen just now comes before what a run was started with. */
+  private dropFromRuns(key: string): void {
+    settingsOfRun()?.drop(key);
+    if (countsForAll(key)) for (const run of this.runsWithSettings) run.drop(key);
   }
 
   // -------------------------------------------------------------------------
@@ -3549,9 +3576,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) return;
     this.db.query(`
       INSERT INTO external_protocol_runs (
-        id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at
+        id, kind, session_id, principal_key, model, turn_id, status, output, error, next_json, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         kind = excluded.kind,
         session_id = excluded.session_id,
@@ -3561,6 +3588,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         status = excluded.status,
         output = excluded.output,
         error = excluded.error,
+        next_json = excluded.next_json,
         updated_at = excluded.updated_at
     `).run(
       record.id,
@@ -3572,6 +3600,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       record.status,
       record.output ?? null,
       record.error ?? null,
+      record.next ? JSON.stringify(record.next) : null,
       record.createdAt,
       record.updatedAt,
     );
@@ -3580,7 +3609,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   getExternalProtocolRun(id: string): ExternalProtocolRunRecord | null {
     if (this.closed) return null;
     const row = this.db.query<RawExternalProtocolRunRow, [string]>(
-      'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE id = ?',
+      'SELECT * FROM external_protocol_runs WHERE id = ?',
     ).get(id);
     return row ? rowToExternalProtocolRun(row) : null;
   }
@@ -3595,12 +3624,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const statuses = opts?.statuses?.filter((s) => s.length > 0) ?? [];
     if (statuses.length === 0) {
       return this.db.query<RawExternalProtocolRunRow, [number]>(
-        'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs ORDER BY updated_at DESC, id DESC LIMIT ?',
+        'SELECT * FROM external_protocol_runs ORDER BY updated_at DESC, id DESC LIMIT ?',
       ).all(limit).map(rowToExternalProtocolRun);
     }
     const placeholders = statuses.map(() => '?').join(', ');
     return this.db.query<RawExternalProtocolRunRow, (string | number)[]>(
-      `SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE status IN (${placeholders}) ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      `SELECT * FROM external_protocol_runs WHERE status IN (${placeholders}) ORDER BY updated_at DESC, id DESC LIMIT ?`,
     ).all(...statuses, limit).map(rowToExternalProtocolRun);
   }
 
@@ -3710,6 +3739,18 @@ export type ExternalProtocolRunStatus =
   | 'failed'
   | 'canceled';
 
+/** What a run does once its chat is free. */
+export interface ExternalProtocolRunNext {
+  /** It waits for a signal or a time, and sends its message after that. */
+  readonly wait?: {
+    readonly prompt: string;
+    readonly signalName?: string | undefined;
+    readonly wakeAt?: number | undefined;
+  } | undefined;
+  /** It goes on with these messages, which wait in the queue. */
+  readonly messageIds?: readonly string[] | undefined;
+}
+
 export interface ExternalProtocolRunRecord {
   readonly id: string;
   readonly kind: ExternalProtocolRunKind;
@@ -3720,6 +3761,7 @@ export interface ExternalProtocolRunRecord {
   readonly status: ExternalProtocolRunStatus;
   readonly output?: string | undefined;
   readonly error?: string | undefined;
+  readonly next?: ExternalProtocolRunNext | undefined;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -3734,6 +3776,7 @@ interface RawExternalProtocolRunRow {
   status: string;
   output: string | null;
   error: string | null;
+  next_json: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -3759,6 +3802,7 @@ function rowToExternalProtocolRun(row: RawExternalProtocolRunRow): ExternalProto
     status,
     ...(row.output !== null ? { output: row.output } : {}),
     ...(row.error !== null ? { error: row.error } : {}),
+    ...(row.next_json !== null ? { next: JSON.parse(row.next_json) as ExternalProtocolRunNext } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

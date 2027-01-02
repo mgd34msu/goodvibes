@@ -12,6 +12,7 @@ export {
   type EventSubscriber,
   type IfUndone,
   type ExternalProtocolRunKind,
+  type ExternalProtocolRunNext,
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,
@@ -39,6 +40,7 @@ export {
 export { type OwnTurnOwner, type OwnTurnRequest } from './unprompted-turns.ts';
 export { HERE, type MessageForElsewhere, type PlaceOfTurn, type SentBy, type TurnsElsewhere } from './remote-turn-routing.ts';
 export { noteAwaited } from './rpc-call-dedup.ts';
+export { countsForAll, RunSettings, settingsOfRun, withSettingsOfRun } from './settings-of-run.ts';
 export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';
 export { followComputerZone } from './system-time-zone.ts';

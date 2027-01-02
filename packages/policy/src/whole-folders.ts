@@ -146,10 +146,15 @@ function namedBy({ program, args, cwd }: WalkedProgram): Named | undefined {
 /** Places among the arguments where something stands that the program is to leave out. */
 export const leftOutBy = (prog: WalkedProgram): ReadonlySet<number> => new Set(namedBy(prog)?.leftOut.map(({ at }) => at));
 
+/** Whether the command has the shell count hidden files for `*` too. */
+export const isHiddenMeant = (programs: readonly WalkedProgram[]): boolean => programs.some(({ program, args }) => program === 'shopt' && args.includes('dotglob'));
+
 /** The place a path with a pattern in it stands for, when that can be this path, or one that it is in. */
-export function meantByPattern(pattern: string, path: string): string | undefined {
+export function meantByPattern(pattern: string, path: string, withHidden: boolean): string | undefined {
   const names = path.split('/');
   const parts = pattern.split('/').slice(0, names.length);
+  // The dot of a hidden file has to be written out.
+  if (!withHidden && parts.some((part, at) => names[at]!.startsWith('.') && !part.startsWith('.'))) return undefined;
   const place = names.slice(0, parts.length).join('/');
   return shellGlobMatches(parts.join('/'), place) ? place : undefined;
 }
@@ -158,11 +163,11 @@ export function meantByPattern(pattern: string, path: string): string | undefine
 export function wholeFoldersIn(commands: readonly string[], cwds: readonly string[], rules: readonly string[]): WholeFolder[] {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const found: WholeFolder[] = [];
-  const placesOf = (cwd: string, value: string, isPattern: boolean): readonly string[] => {
+  const placesOf = (cwd: string, value: string, pattern: { readonly withHidden: boolean } | undefined): readonly string[] => {
     try {
       // Of a link only the link itself is taken, but not with a slash behind it.
       const path = value.length > 1 && value.endsWith('/') ? realPathOf(resolve(fullPath(cwd, value, homeDir))) : fullPath(cwd, value, homeDir);
-      return isPattern ? rules.flatMap((rule) => meantByPattern(path, rule) ?? []) : [path];
+      return pattern ? rules.flatMap((rule) => meantByPattern(path, rule, pattern.withHidden) ?? []) : [path];
     } catch {
       return [];
     }
@@ -170,6 +175,7 @@ export function wholeFoldersIn(commands: readonly string[], cwds: readonly strin
   for (const command of commands) {
     for (const startsIn of cwds) {
       const { programs, assignments } = walkShellCommand(command, { cwd: startsIn, readScripts: true, ...namesFor(command, rules) });
+      const withHidden = isHiddenMeant(programs);
       let values: ReadonlyMap<string, readonly string[]> | undefined;
       for (const prog of programs) {
         const named = namedBy(prog);
@@ -180,7 +186,7 @@ export function wholeFoldersIn(commands: readonly string[], cwds: readonly strin
           values ??= buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
           const paths = new Set([arg, ...expandShellAssignedVars(arg, values, homeDir, cwd).values]
             .flatMap((value) => braceValues(value, { cwd, names: rules }).values)
-            .flatMap((value) => placesOf(cwd, value, prog.words[at + 1]?.hasUnquotedGlob === true)));
+            .flatMap((value) => placesOf(cwd, value, prog.words[at + 1]?.hasUnquotedGlob ? { withHidden } : undefined)));
           for (const path of paths) found.push({ path, leftOut });
         }
       }

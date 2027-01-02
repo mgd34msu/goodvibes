@@ -247,6 +247,7 @@ export const ProgramAccountSettingsSchema = z.object({
   problem: z.string().optional(),
   canReadAgain: z.boolean().optional(),
   running: z.number().int().nonnegative(),
+  revision: z.number().optional(),
 }) satisfies z.ZodType<ProgramAccountSettings>;
 
 export const FailedModuleSchema = z.object({

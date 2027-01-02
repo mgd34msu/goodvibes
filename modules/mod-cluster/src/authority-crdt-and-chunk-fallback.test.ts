@@ -379,6 +379,27 @@ describe('mod-cluster regression suite', () => {
     }
   });
 
+  test('A new join key and a new name of the group that were made apart both stay, in whatever order the machines hear of them', () => {
+    const groupId = 'grp_parts';
+    const change = (doc: AuthorityDocument, origin: string, state: Record<string, unknown>): AuthorityDocument =>
+      issueAuthorityEntry(doc, { kind: 'group', id: groupId, origin, state });
+    const before = change({ groupId, entries: {} }, 'alice', { name: 'home', joinKeyFingerprint: 'old' });
+    const changed = [
+      change(before, 'alice', { name: 'home', joinKeyFingerprint: 'new' }),
+      change(change(before, 'bob', { name: 'first', joinKeyFingerprint: 'old' }), 'bob', { name: 'second', joinKeyFingerprint: 'old' }),
+      change(before, 'carol', { name: 'by carol', joinKeyFingerprint: 'old' }),
+    ] as const;
+    const orders: ReadonlyArray<ReadonlyArray<0 | 1 | 2>> = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    const heard = orders.map((order) => order.map((i) => changed[i]).reduce(mergeAuthorityDocuments, before));
+    const partsOf = (doc: AuthorityDocument): unknown[] => Object.values(doc.entries).map(({ state }) => [state.name, state.joinKeyFingerprint]);
+    for (const doc of heard) expect(partsOf(doc)).toEqual([['second', 'new']]);
+
+    // Once they have told each other, all have the same record, and nobody has anything new to tell.
+    const settled = heard.map((_, i) => [...heard.slice(i), ...heard.slice(0, i)].reduce(mergeAuthorityDocuments));
+    expect(new Set(settled.map(authorityDigest)).size).toBe(1);
+    expect(mergeAuthorityDocuments(settled[0]!, heard[3]!)).toEqual(settled[0]!);
+  });
+
   test('Concurrent leaveGroup(), createGroup(), and waitUntilSettled() fully await in-flight activeElectionStop', async () => {
     const clock = new FakeClusterClock(1_769_100_000_000);
     const db = new Database(':memory:');

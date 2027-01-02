@@ -242,7 +242,7 @@ describe('mod-ssh', () => {
         expect(typeof res.exitCode).toBe('number');
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        expect(msg).not.toMatch(/system root|working directory/i);
+        expect(msg).not.toMatch(/system folder|working directory/i);
       }
     } finally {
       process.chdir(origCwd);

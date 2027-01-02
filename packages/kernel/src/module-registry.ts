@@ -56,6 +56,7 @@ import {
 } from './module-storage-namespace.ts';
 import { ClientLiveDeltaTracker } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
+import { withSettingsOfRun, type RunSettings } from './settings-of-run.ts';
 import { lengthOf, NoRoomForMessageError, WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
@@ -1112,7 +1113,7 @@ export interface WsConnectionAdapter {
   /** The client said that it keeps the texts it gets piece by piece (`texts=once`). It gets long pieces in parts. */
   readonly keepsTexts?: boolean | undefined;
   readonly deviceId?: string | undefined;
-  /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
+  /** Optional session ID when this WS connection is scoped to a single session (e.g. that of a shared chat). */
   readonly sessionId?: string | undefined;
   /** Optional dynamic principal-scope resolver used to partition RPC idempotency keys (e.g. `device:<id>:session:<sid>`). */
   readonly getPrincipalScope?: (() => string) | undefined;
@@ -1123,6 +1124,8 @@ export interface WsConnectionAdapter {
     rawAssembled: Record<string, unknown>,
   ) => Promise<WsRpcRejection | null> | WsRpcRejection | null) | undefined;
   readonly runRpc?: (<T>(fn: () => Promise<T>) => Promise<T>) | undefined;
+  /** What the run has in front of the stored settings that this connection is of. */
+  readonly settingsOfRun?: (() => RunSettings | undefined) | undefined;
 }
 
 interface ClientSubState {
@@ -1193,8 +1196,12 @@ export class KernelWsHub {
 
   /** Gives a client an event that it wants. */
   /** False when only a part of it went out, and the event is to be given once more for the rest. */
-  private giveEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
-    if (!this.wants(client, envelope)) return true;
+  private giveEvent(client: ClientSubState, stored: EventEnvelope): boolean {
+    if (!this.wants(client, stored)) return true;
+    const ofRun = client.adapter.settingsOfRun?.();
+    const envelope = stored.event.type === 'settings.updated' && ofRun?.get('model.reasoningEffort') !== undefined
+      ? { ...stored, event: { ...stored.event, reasoningEffort: withSettingsOfRun(ofRun, () => this.sink.getReasoningEffort()) } }
+      : stored;
     const { sent, isLast } = client.adapter.keepsTexts
       ? client.liveDeltas.partInPlaceOf(envelope)
       : { sent: client.liveDeltas.inPlaceOf(envelope), isLast: true };
@@ -1497,7 +1504,7 @@ export class KernelWsHub {
           give: (envelope) => this.giveEvent(client, envelope),
           giveState: async (after) => {
             if (after !== undefined && !this.sendFrame(client, { kind: 'gap', expectedSeq: after + 1, currentSeq: this.sink.getCurrentSeq() })) return undefined;
-            const snapshot = await this.buildSnapshotForClientAsync(client);
+            const snapshot = await withSettingsOfRun(client.adapter.settingsOfRun?.(), () => this.buildSnapshotForClientAsync(client));
             return snapshot && client.feed === feed && this.sendFrame(client, { kind: 'snapshot', snapshot }) ? snapshot.cursor : undefined;
           },
         }, frame.sinceSeq);

@@ -12,7 +12,7 @@ import type { CompiledNeverRunPattern, PolicyRequest } from './policy-types.ts';
 /** Calls that show a text and do nothing else with it. */
 const SHOWS_RE = /^(?:print|logging\.\w+|console\.\w+)$/;
 /** With one of these, such a call can be another one, or what it shows can go to a program. */
-const SHOWS_ELSEWHERE_RE = /\b(?:print|logging|console)\s*=(?!=)|\b(?:as|def|function|class)\s+(?:print|logging|console)\b|\bstd(?:out|err)\b/;
+const SHOWS_ELSEWHERE_RE = /\b(?:print|logging|console)(?:\.\w+)?\s*=(?!=)|\b(?:as|def|function|class)\s+(?:print|logging|console)\b|\bstd(?:out|err)\b/;
 
 /** The code without its comments and without the texts that it only shows. Spaces stand in their place. */
 export function withoutShownTexts(code: string, languageName: string): string {

@@ -113,6 +113,11 @@ export class CutOffWork {
     return this.cutOff !== undefined;
   }
 
+  /** Once every reply that the end of GoodVibes cut off and that goes on has begun again. */
+  get whenStarted(): Promise<void> {
+    return this.started.promise;
+  }
+
   /** Whether it isn't decided yet that the reply of this session, which the end of GoodVibes cut off, goes on. */
   isOpen(sessionId: string): boolean {
     return this.cutOff === undefined || this.cutOff.has(sessionId);

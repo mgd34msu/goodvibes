@@ -270,7 +270,7 @@ describe('vcs-git', () => {
       ).rejects.toThrow(/Invalid git baseRef/i);
       await expect(
         createWorktree({ repoRoot: dir, branchName: 'feat/bad2', worktreePath: '/etc/evil-wt' }),
-      ).rejects.toThrow(/Refused to use system root/i);
+      ).rejects.toThrow(/is a system folder/i);
       await removeWorktree(dir, wtPath, true);
 
       // getGitDiff throws on invalid ref instead of silently returning ""
@@ -282,7 +282,7 @@ describe('vcs-git', () => {
 
   test('round-3 guards: assertSafeWorkspaceDir on git/checkpoints, case-insensitive .git patch guard, dangling symlink cleanup (#5, #10)', async () => {
     // #5: Refuse system root and GoodVibes product home as git cwd
-    await expect(getGitStatus('/etc')).rejects.toThrow(/Refused to use system root/i);
+    await expect(getGitStatus('/etc')).rejects.toThrow(/is a system folder/i);
     const gvHome = join(homedir(), '.goodvibes', 'v4');
     await expect(createHiddenCheckpoint({ cwd: gvHome, sessionId: 's-bad', turnNumber: 1 })).rejects.toThrow(
       /Refused access to GoodVibes product home/i,
@@ -300,7 +300,7 @@ describe('vcs-git', () => {
         },
         skipSafetyCheckpoint: true,
       }),
-    ).rejects.toThrow(/Refused to use system root/i);
+    ).rejects.toThrow(/is a system folder/i);
 
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-r3-'));
     try {

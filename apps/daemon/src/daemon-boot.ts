@@ -39,7 +39,7 @@ import {
   type KeepaliveSettings,
 } from '@goodvibes/driver-native';
 import { FleetCoordinator, takesNoMessages, type FleetProcessNode, type FleetRemoteControlHandler } from '@goodvibes/fleet';
-import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import { settingsOfRun, type EventSink, type SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, notInManagedPolicy, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl, realPath } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
@@ -641,25 +641,16 @@ export function createDaemonDrivers(deps: {
     return out;
   };
   const liveTierModels: Partial<Record<DecisionRouterTier, string>> = readTierModelsFromSettings();
+  /** Those of the run that this is for, if it has some, with the model of a plugin's own in place of its name. */
+  const tierModelsNow = (): Partial<Record<DecisionRouterTier, string>> => {
+    const resolved = turnVirtualModelOverridesStorage.getStore()?.tierModels;
+    const isOfRun = settingsOfRun()?.get('routing.tierModels') !== undefined;
+    return resolved || isOfRun ? { ...(isOfRun ? readTierModelsFromSettings() : liveTierModels), ...resolved } : liveTierModels;
+  };
   const effectiveTierModelsProxy: Partial<Record<DecisionRouterTier, string>> = new Proxy(liveTierModels, {
-    get(target, prop, receiver) {
-      const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
-      if (override && typeof prop === 'string' && Object.hasOwn(override, prop)) {
-        return override[prop as DecisionRouterTier];
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-    ownKeys(target) {
-      const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
-      return Reflect.ownKeys(override ?? target);
-    },
-    getOwnPropertyDescriptor(target, prop) {
-      const override = turnVirtualModelOverridesStorage.getStore()?.tierModels;
-      if (override && typeof prop === 'string' && Object.hasOwn(override, prop)) {
-        return Object.getOwnPropertyDescriptor(override, prop);
-      }
-      return Reflect.getOwnPropertyDescriptor(target, prop);
-    },
+    get: (_target, prop) => Reflect.get(tierModelsNow(), prop) as unknown,
+    ownKeys: () => Reflect.ownKeys(tierModelsNow()),
+    getOwnPropertyDescriptor: (_target, prop) => Reflect.getOwnPropertyDescriptor(tierModelsNow(), prop),
   });
   const positiveSetting = (key: string): number | undefined => {
     const stored = sink.getSetting<unknown>(key, undefined);
@@ -907,6 +898,7 @@ export function createDaemonDrivers(deps: {
       cancelAuthLogin: (flowId) => acpAccounts.cancel(flowId),
       logoutAuth: async (options = {}) => acpAccounts.signOut(allowed(options)),
       forgetAccount: (account) => { acpAccounts.remove(account); },
+      hasStoredValues: (account) => acpAccounts.hasValues(account),
       dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
         const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId };

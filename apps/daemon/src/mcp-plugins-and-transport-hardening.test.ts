@@ -11,6 +11,7 @@ import {
   encodeStepUpAssertionHeader,
   RELAY_VIA_HEADER,
   STEP_UP_ASSERTION_HEADER,
+  StepUpService,
 } from '@goodvibes/mod-remote-access';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
@@ -714,11 +715,11 @@ describe('Transport hardening: sign-in without a code and /api/preview/tunnel We
       const ecPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = ecPair.publicKey.export({ format: 'der', type: 'spki' });
       const coseB64 = base64UrlEncode(encodeCoseP256PublicKey(new Uint8Array(spki.subarray(spki.length - 65))));
-      expect((await callRpc(daemon.url, daemon.token, 'stepup.credentials.register', {
+      new StepUpService(daemon.sink.db).registerCredential({
         credentialId: 'preview-stepup-key',
         publicKeyCoseBase64Url: coseB64,
         label: 'Preview Step-Up Key',
-      })).ok).toBe(true);
+      });
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
         key: 'remote.requireStepUpForMutations',
         value: true,

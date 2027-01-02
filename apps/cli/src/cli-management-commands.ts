@@ -68,8 +68,8 @@ import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/po
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
 import { readUnexpectedErrors } from '../../daemon/src/unexpected-errors.ts';
+import { AcpChat } from './acp-chat.ts';
 import { historyFor } from './acp-history.ts';
-import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -81,7 +81,6 @@ import { createStdioLineReader } from './cli-mcp-commands.ts';
 import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './module-list-text.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
-import { setForRun, takeBackFromRun, type RunOverrides } from './run-overrides.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -104,10 +103,15 @@ export interface DoctorDbDiagnostics {
   readonly healthy: boolean;
 }
 
-/** Said with a pairing code when the service knows of no address for another device. */
-const ONLY_THIS_COMPUTER = 'Only this computer can open this address. For a phone, set up Tailscale or Cloudflare: in the web app under Places, Machines, or in the menu of the terminal app. '
-  + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
-  + '`goodvibes pair` then shows an address the phone can open.';
+/** Said with a pairing code when the service knows of no address for another device. The pages of Tailscale and Cloudflare are there while they are switched on. */
+function onlyThisComputer({ modulesOff = [] }: ShellSnapshot): string {
+  const isThere = ['mod-tailscale', 'mod-cloudflare'].some((id) => !modulesOff.includes(id));
+  return 'Only this computer can open this address. For a phone, '
+    + (isThere ? 'set up Tailscale or Cloudflare' : 'switch on Tailscale or Cloudflare first: in the web app under Settings, Modules, or under Modules in the menu of the terminal app. Then set it up')
+    + ': in the web app under Places, Machines, or in the menu of the terminal app. '
+    + 'In your own network it works without them too: end GoodVibes, then start it with `goodvibes serve --hostname 0.0.0.0`. '
+    + '`goodvibes pair` then shows an address the phone can open.';
+}
 const NO_COMPUTER = 'No other device can open this address. Leave out --origin, and GoodVibes shows those that lead to this computer.';
 
 /** What each `BackendState` of `tailscale status --json` means, besides "Running". */
@@ -1064,7 +1068,7 @@ export async function handleDaemonManagementCommand(input: {
     // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
     const warning = whyNoWebApp ?? (isNamed
       ? (/^https?:\/\/(0\.0\.0\.0|\[::\])/.test(baseUrl) ? NO_COMPUTER : undefined)
-      : (isOnlyHere(baseUrl) ? ONLY_THIS_COMPUTER : undefined));
+      : (isOnlyHere(baseUrl) ? onlyThisComputer(snapshot) : undefined));
     // The code works at each of them
     const others = isNamed ? [] : [...new Set([...found, reached])].filter((address) => address !== baseUrl)
       .map((address) => ({ url: `${address}/#pair=${encodeURIComponent(qr.code)}`, isOnlyHere: isOnlyHere(address) }));
@@ -1108,12 +1112,6 @@ export async function handleDaemonManagementCommand(input: {
         ? `${JSON.stringify({ ok: true, file: dest })}\n`
         : `The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
-    }
-    if (sub === 'inspect' || sub === 'import') {
-      return emitUsageError(`Usage: goodvibes support-bundle ${sub} <file>`, parsed.output, out, errOut);
-    }
-    if (sub !== undefined && sub !== 'generate' && sub !== 'create') {
-      return emitUsageError(`Unknown support-bundle subcommand "${sub}". Usage: goodvibes support-bundle [export <file>|inspect <file>|import <file>]`, parsed.output, out, errOut);
     }
     out(await report());
     return 0;
@@ -1194,10 +1192,12 @@ function validateAcpMcpServers(mcpServers: readonly DriverMcpServerSpec[]): void
 export async function handleAcpCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly client: GoodVibesClient;
+  /** Goes along with what is set for this run alone. */
+  readonly forThisRun: () => { readonly forRun: string };
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
-  const { parsed, client, stdin, out } = input;
+  const { parsed, client, forThisRun, stdin, out } = input;
   // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -1205,7 +1205,6 @@ export async function handleAcpCommand(input: {
   console.log = (...a: unknown[]) => console.error(...a);
   console.info = (...a: unknown[]) => console.error(...a);
   console.debug = (...a: unknown[]) => console.error(...a);
-  const loadedSessionOverridesToRestore = new Map<string, RunOverrides>();
   try {
   const acpParty = acpConnectionParty(process.env);
   const requestedMode: PermissionMode | undefined =
@@ -1213,7 +1212,7 @@ export async function handleAcpCommand(input: {
   const hasOwnerCliOverrides = Boolean(
     parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt,
   );
-  const activeAcpTurns = new Map<string, AcpReply>();
+  const acpChats = new Map<string, AcpChat>();
   const host = createAcpStdioHost(
     {
       async createSession(sessionCwd, mcpServers) {
@@ -1262,27 +1261,24 @@ export async function handleAcpCommand(input: {
             turnInputParty: acpParty,
           });
         } else if (hasOwnerCliOverrides) {
-          const forRun = await setForRun(client!, sid, {
+          await client!.call('session.setOverrides', {
+            sessionId: sid,
             ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
             ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
             ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
             ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
+            ...forThisRun(),
           });
-          if (!loadedSessionOverridesToRestore.has(sid)) loadedSessionOverridesToRestore.set(sid, forRun);
         }
         return true;
       },
       // The session may work for the web app or another client too: only what this editor sent is taken back.
-      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
-      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
-      async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        const reply = new AcpReply(client, sid, { onDelta, onToolUpdate, extra });
-        activeAcpTurns.set(sid, reply);
-        try {
-          return await reply.send(prompt);
-        } finally {
-          if (activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
-        }
+      cancelSession: async (sid) => acpChats.get(sid)?.cancel(),
+      closeSession: async (sid) => acpChats.get(sid)?.cancel(),
+      runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
+        const chat = acpChats.get(sid) ?? new AcpChat(client, sid);
+        acpChats.set(sid, chat);
+        return chat.send(prompt, { onDelta, onToolUpdate, extra });
       },
     },
     { writeLine: (line) => out(`${line}\n`) },
@@ -1291,12 +1287,12 @@ export async function handleAcpCommand(input: {
   const inflightLines = new Set<Promise<void>>();
   let acpShuttingDown = false;
   const abortActiveTurns = (): void => {
-    for (const reply of [...activeAcpTurns.values()]) {
-      const timer = setTimeout(() => reply.abort(), 1500);
+    for (const chat of acpChats.values()) {
+      const timer = setTimeout(() => chat.abort(), 1500);
       timer.unref();
-      void reply.cancel().finally(() => {
+      void chat.cancel().finally(() => {
         clearTimeout(timer);
-        reply.abort();
+        chat.abort();
       });
     }
   };
@@ -1338,9 +1334,6 @@ export async function handleAcpCommand(input: {
   });
   return 0;
   } finally {
-    if (loadedSessionOverridesToRestore.size > 0 && client.getState().connection === 'connected') {
-      for (const forRun of loadedSessionOverridesToRestore.values()) await takeBackFromRun(client, forRun).catch(() => {});
-    }
     console.log = origLog;
     console.info = origInfo;
     console.debug = origDebug;

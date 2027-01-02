@@ -397,14 +397,14 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(rpcReports[1]?.params['commandId']).toBe('w_cam_deny');
     expect(rpcReports[1]?.params['why']).toBe('never');
 
-    // 4. `node.dispatch` with `ask` grant (screen -> approved) executes and reports via `device.commandResult`
+    // 4. `phone.command` with `ask` grant (screen -> approved) executes and reports via `phone.commandResult`
     emitEvent({
       seq: 4,
-      event: { type: 'node.dispatch', deviceId: 'dev_pixel_9', commandId: 'w_screen_ok', capability: 'screen' },
+      event: { type: 'phone.command', deviceId: 'dev_pixel_9', commandId: 'w_screen_ok', command: 'screen' },
     });
     await waitForReports(3);
     expect(askedCaps).toContain('screen');
-    expect(rpcReports[2]?.method).toBe('device.commandResult');
+    expect(rpcReports[2]?.method).toBe('phone.commandResult');
     expect(rpcReports[2]?.params['commandId']).toBe('w_screen_ok');
     expect(rpcReports[2]?.params['ok']).toBe(true);
     expect((rpcReports[2]?.params['output'] as { imageDataUrl?: string }).imageDataUrl).toBe('data:image/png;base64,BBBB');
@@ -475,7 +475,6 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
       args: { title: 'Hello', body: 'World' },
       createdAt: 100,
     })).toEqual({
-      eventType: 'phone.command',
       workId: 'phcmd_1',
       rawCapability: 'notify',
       targetDeviceId: 'dev_pixel_exact',
@@ -489,7 +488,6 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
         command: 'phone.clipboard',
       },
     })).toEqual({
-      eventType: 'phone.command',
       workId: 'phcmd_push_1',
       rawCapability: 'clipboard',
       targetDeviceId: 'dev_pixel_exact',
@@ -993,7 +991,7 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(cameraInvocations).toBe(0);
     expect(executor.getExecutedCount()).toBe(0);
     expect(
-      reported.filter((r) => r.method === 'phone.commandResult' || r.method === 'device.commandResult'),
+      reported.filter((r) => r.method === 'phone.commandResult'),
     ).toHaveLength(0);
   });
 

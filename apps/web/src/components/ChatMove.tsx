@@ -1,7 +1,7 @@
 /** Moving a chat to GoodVibes on another computer, saving it as a file and taking in one from there. */
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, Download, Square } from 'lucide-react';
-import { linkedNow, noLongerLinked, type GoodVibesClient, type LinkedComputer, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { LINKED_COMPUTERS_MODULE, linkedNow, noLongerLinked, type GoodVibesClient, type LinkedComputer, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import {
   HANDOVER_WORDS as WORDS,
   howFarMoved,
@@ -22,6 +22,7 @@ import { useAct } from '../lib/use-action.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { LoadStatusLine } from './LoadStatusLine.tsx';
+import { ModuleOffNotice } from './ModuleOffNotice.tsx';
 import { SecretInput } from './SecretInput.tsx';
 
 /** Stands for a computer that is not linked. */
@@ -42,7 +43,7 @@ function FileLine({ file, does }: { readonly file: ChatFileNow; readonly does: '
   );
 }
 
-export function ChatMove({ client, call, isConnected, changes, session, onNotify }: {
+export function ChatMove({ client, call, isConnected, changes, session, onOpenLinks, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
@@ -50,6 +51,8 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
   /** Another number whenever a computer was linked or a link was ended. */
   readonly changes: number | undefined;
   readonly session: Pick<SessionRecord, 'id' | 'status'>;
+  /** Goes to the page on which computers are linked. */
+  readonly onOpenLinks?: (() => void) | undefined;
   readonly onNotify: Notify;
 }) {
   const { id: sessionId, status } = session;
@@ -69,7 +72,7 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
   const takenIn = useChatFile(client);
   const wasKept = useRef(false);
   const { readings, read } = useReadings(client);
-  const { run } = useClientCalls(client, onNotify);
+  const { run, tellError } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setLinks([]);
     setTo(() => undefined);
@@ -129,9 +132,13 @@ export function ChatMove({ client, call, isConnected, changes, session, onNotify
         <div className="gv-muted" style={SMALL}>{WORDS.aboutMoving}</div>
         {!readings['links']?.isOff && <LoadStatusLine reading={readings['links']} what="Your linked computers" onLoad={() => loadLinks({ isByPerson: true })} />}
         {ended && <div role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{noLongerLinked(ended.label)}</div>}
-        {(readings['links']?.isOff || isUpToDate(readings['links'])) && links.length === 0 && !ended && (
+        {links.length === 0 && !ended && (readings['links']?.isOff ? (
+          <ModuleOffNotice client={client} call={call} moduleId={LINKED_COMPUTERS_MODULE} onOn={() => onOpenLinks?.()} onError={tellError}>
+            No computer is linked, and the links are switched off. Switch them on to link one, or give its address here.
+          </ModuleOffNotice>
+        ) : isUpToDate(readings['links']) && (
           <div className="gv-muted" style={SMALL}>No computer is linked. You can link one in Places, under Machines, Linked Computers, or give its address here.</div>
-        )}
+        ))}
         {(links.length > 0 || ended) && (
           <Field label={WORDS.to}>
             <select className="gv-select" value={(chosen ?? ended)?.id ?? BY_ADDRESS} onChange={(event) => setTo(() => links.find(({ id }) => id === event.target.value) ?? null)}>

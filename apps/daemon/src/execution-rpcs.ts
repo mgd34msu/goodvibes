@@ -468,7 +468,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async () => {
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
-      const agents = execution.acpRegistry.listAgents().map(withInstalled);
+      const agents = execution.acpRegistry.listAgents().map((agent) => {
+        const account = { driverId: 'acp', acpAgentId: agent.id } as const;
+        const hasSettings = daemon.programAccounts.hasSettings(account) || daemon.drivers.get('acp')?.hasStoredValues?.(account) === true;
+        return { ...withInstalled(agent), hasSettings };
+      });
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };

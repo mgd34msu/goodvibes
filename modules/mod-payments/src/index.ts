@@ -1067,7 +1067,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.recordPurchase',
         riskClass: 'admin',
-        description: 'Record a purchase of the user, so it counts toward the card\'s daily and monthly limit',
+        description: 'Record a purchase of the user, so it counts toward the card\'s limit for the day',
         inputSchema: z.object({
           profileId: z.string().min(1),
           merchant: z.string().trim().min(1),

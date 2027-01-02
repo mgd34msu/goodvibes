@@ -1122,7 +1122,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It runs until it is done, however long that takes, unless it is stopped: start what does not end by itself, such as a server or a watcher, with `bg_exec`. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, shell start files and system folders stay closed: writing there is an error.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It runs until it is done, however long that takes, unless it is stopped: start what does not end by itself, such as a server or a watcher, with `bg_exec`. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, the personal Git settings, browser profiles and system folders stay closed: writing there is an error.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),

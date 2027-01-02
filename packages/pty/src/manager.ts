@@ -229,6 +229,8 @@ const TRUSTED_SHELL_PREFIXES = [
   '/opt/homebrew/bin/',
   '/run/current-system/sw/bin/',
   '/nix/store/',
+  '/run/current-system/profile/bin/',
+  '/gnu/store/',
 ];
 
 /**

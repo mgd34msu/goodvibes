@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
-import { FORBIDDEN_SYSTEM_PREFIXES, FORBIDDEN_SYSTEM_ROOTS } from '@goodvibes/sandbox';
+import { matchesForbiddenSystemPath } from '@goodvibes/sandbox';
 import { resolveDefaultV3SourceDir } from './archive.ts';
 import {
   importChannels,
@@ -171,8 +171,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   }
   for (const candidate of [normSourceLex, normSourceReal]) {
     if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
+      matchesForbiddenSystemPath(candidate)
       || candidate === homeResolved
       || candidate === homeReal
       || candidate === tmpResolved

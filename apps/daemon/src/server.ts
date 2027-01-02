@@ -1809,7 +1809,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const usageHistory = new DaemonUsageHistory({
       dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, programAccounts,
-      resolveSessionCwd, sink,
+      resolveSessionCwd, sink, syncClusterSetting: authoritySync.syncClusterSetting,
       acpAgentName: (agentId) => daemonCtx.execution?.acpRegistry.getAgent(agentId)?.displayName,
     });
     daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });

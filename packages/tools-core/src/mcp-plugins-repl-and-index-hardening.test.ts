@@ -151,7 +151,7 @@ describe('Core tools, REPL, and CodeIndex hardening', () => {
           hasOsContainment: () => false,
         },
       ),
-    ).rejects.toThrow(/system root/i);
+    ).rejects.toThrow(/system folder/i);
   });
 
   test('REPL runs code and bindings that are longer than one argument of a program may be, and bounds ReplHistoryStore payloads', async () => {

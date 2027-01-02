@@ -2252,7 +2252,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
         if (args[0] === 'route') {
-          const { node } = await callWithAutoEnable<{ node: { label: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+          const { node } = await callWithAutoEnable<{ node: ListedMachine | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
           ctx.write(machineForTaskLine(node));

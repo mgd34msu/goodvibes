@@ -171,6 +171,11 @@ export class MemberWorkers {
     return this.tokenOf(nodeId) !== null;
   }
 
+  /** That machine is gone from the list, and its access token, if it has one, goes with it. */
+  dropToken(nodeId: string): void {
+    if (this.hasToken(nodeId)) deleteWorkerAuthToken(this.port.secretStore, nodeId);
+  }
+
   private tokenOf(nodeId: string): string | null {
     try {
       return getWorkerAuthToken(this.port.secretStore, nodeId);

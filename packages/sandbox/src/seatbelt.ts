@@ -325,7 +325,7 @@ export function buildSeatbeltRules(
     readonly id?: string | undefined;
   },
 ): SeatbeltRules {
-  const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
+  const realCwd = assertNotForbiddenSystemCwd(cwd, true);
   const lexicalCwd = resolve(cwd);
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
@@ -337,7 +337,7 @@ export function buildSeatbeltRules(
   const effectivePrivateTmpDir = privateTmpDir?.trim()
     ? privateTmpDir.trim()
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, 'Seatbelt private temp directory', true);
+  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, true);
   const tmpVariants = [...new Set([
     ...macPathVariants(resolve(effectivePrivateTmpDir)),
     ...macPathVariants(safePrivateTmpReal),
@@ -578,7 +578,9 @@ export function buildSeatbeltRules(
   const otherDenyReadRules: string[] = [
     '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd") (literal "/private/etc/master.passwd"))',
     '(deny file-read* (literal "/etc/sudoers") (literal "/private/etc/sudoers") (literal "/etc/sudoers.d") (subpath "/etc/sudoers.d") (literal "/private/etc/sudoers.d") (subpath "/private/etc/sudoers.d"))',
-    '(deny file-read* (subpath "/var/root") (literal "/var/root") (subpath "/private/var/root") (literal "/private/var/root"))',
+    ...(homeRoots.some((home) => isPathAtOrInside(home, '/private/var/root', true))
+      ? []
+      : ['(deny file-read* (subpath "/var/root") (literal "/var/root") (subpath "/private/var/root") (literal "/private/var/root"))']),
   ];
   const otherDenyWriteRules: string[] = [];
   const emittedOtherTargets = new Set<string>();

@@ -11,6 +11,7 @@ import {
   calendarAccountAgain,
   calendarAccountProblem,
   CalendarFiles,
+  calendarLine,
   calendarSyncText,
   changeEvent,
   connectCalendar,
@@ -505,6 +506,7 @@ class CalendarScreen extends PagesScreen<Page> {
     const answered = answerOf(event, address);
     const text = [event.notes?.trim(), isInvitation ? `Invited:\n${invitedLines(event).join('\n')}` : ''].filter(Boolean).join('\n\n');
     const unknownDates = repeatProblem(event);
+    const calendar = calendarLine(event);
     return {
       title: event.title,
       lines: [
@@ -512,7 +514,7 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(unknownDates === undefined ? [] : [{ text: unknownDates, isWarning: true }]),
         ...(event.cancelled ? [{ text: 'This event was cancelled.', isWarning: true }] : []),
         ...(event.location ? [{ text: event.location }] : []),
-        ...(event.keptIn ? [{ text: `Kept in ${event.keptIn}, where it can be changed.` }] : []),
+        ...(calendar === undefined ? [] : [{ text: calendar }]),
         ...(isInvitation && this.owner.problem !== undefined ? [{ text: whyNotDone('Your details could not be loaded', this.owner.problem), isWarning: true }] : []),
       ],
       rows: [

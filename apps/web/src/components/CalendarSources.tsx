@@ -287,7 +287,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
           onChange={(e) => setTyped({ file: e.target.value })}
         />
       </Field>
-      <Field label="Calendar the events go to (optional)">
+      <Field label="Calendar name (optional)" help="Shown at the events of this file, so that you can tell them from others.">
         <input
           className="gv-input"
           value={calendarId}

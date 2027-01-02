@@ -706,7 +706,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Import ICS payload
       const icsSample = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Imported Summit\r\nDTSTART:20260602T100000Z\r\nDTEND:20260602T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
-      const calIdInput = findField(doc.body, 'input', 'Calendar the events go to');
+      const calIdInput = findField(doc.body, 'input', 'Calendar name');
       const icsTextarea = findField(doc.body, 'textarea', 'Or paste the text of an .ics file');
       await act(async () => {
         fireChange(calIdInput, 'team-cal');

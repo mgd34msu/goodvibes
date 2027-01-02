@@ -2,7 +2,7 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  ANSWERED_DATES, answeringAddress, answeringHelp, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats,
+  ANSWERED_DATES, answeringAddress, answeringHelp, answerInvitation, answerOf, CALENDAR_FILE, calendarLine, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats,
   eventWhen, hasDatesToAnswer, invitedAddresses, invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
   type CalendarEvent, type Calendars, type CalendarStretch, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -285,7 +285,7 @@ export function CalendarEvents({
                 {changing?.id !== ev.id && repeatProblem(ev) && (
                   <div style={WARNING}>{ev.keptIn ? repeatProblem(ev) : 'Its other dates are unknown.'}</div>
                 )}
-                {ev.keptIn && <div className="gv-muted" style={{ fontSize: 11 }}>Kept in {ev.keptIn}, where it can be changed.</div>}
+                {calendarLine(ev) && <div className="gv-muted" style={{ fontSize: 11 }}>{calendarLine(ev)}</div>}
                 {invitedLines(ev).map((line, at) => <div key={at} className="gv-muted" style={{ fontSize: 11 }}>{line}</div>)}
               </div>
               <div className="gv-row-wrap" style={{ gap: 4, alignItems: 'center' }}>

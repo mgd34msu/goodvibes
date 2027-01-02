@@ -26,6 +26,7 @@ export interface CalendarEvent extends EventDates {
   readonly accountId?: string | undefined;
   /** The other calendar the event is kept in: only there can it be changed. */
   readonly keptIn?: string | undefined;
+  readonly calendarId?: string | undefined;
   /** The address of the one who invites. */
   readonly organizer?: string | undefined;
   readonly attendees?: ReadonlyArray<{
@@ -88,6 +89,12 @@ export function eventDaysInMonth(ev: EventDates, year: number, month: number): n
 /** Whether an event is one date of several. */
 export function eventRepeats({ rrule, rdates, recurrenceId, seriesUid }: CalendarEvent): boolean {
   return Boolean(rrule || rdates?.length || recurrenceId || seriesUid);
+}
+
+/** Where an event belongs, for the reader: another calendar, or the one that was named when it was imported. Undefined for all others. */
+export function calendarLine({ keptIn, calendarId = '' }: CalendarEvent): string | undefined {
+  if (keptIn) return `Kept in ${keptIn}, where it can be changed.`;
+  return ['', 'primary', 'imported'].includes(calendarId) ? undefined : `Calendar: ${calendarId}`;
 }
 
 /** What an event says of its repetition when only its first date is known. */

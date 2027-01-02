@@ -7,6 +7,8 @@ import { timeZoneLines } from './zone-rules.ts';
 
 /** Ends a rule that was stored only in part, because it is too long or can't be read. */
 export const CUT_RULE = '…';
+/** In a file, what follows the id of an event that was made here. */
+export const OWN_UID_END = '@goodvibes.local';
 
 export interface FileEvent extends CalendarEventRecord {
   /** How a series repeats, as its calendar gives it for such a file. */
@@ -131,7 +133,7 @@ class IcsFile {
       : e.id;
     const icsUid = e.remoteUid?.trim()
       ? stripCtl(e.remoteUid.trim())
-      : `${stripCtl(baseIdForUid)}@goodvibes.local`;
+      : `${stripCtl(baseIdForUid)}${OWN_UID_END}`;
     this.fold(`UID:${icsUid}`);
     if (e.recurrenceId) {
       // The date it replaces is one of its series, which may be all day when this event is not, and the other way round.

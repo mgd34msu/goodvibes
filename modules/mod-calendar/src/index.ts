@@ -73,7 +73,7 @@ import {
   type WriteInSteps,
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
-import { CUT_RULE, exportEventsToIcs, foldIcsLine, writeIcs, type FileEvent } from './ics-writing.ts';
+import { CUT_RULE, exportEventsToIcs, foldIcsLine, OWN_UID_END, writeIcs, type FileEvent } from './ics-writing.ts';
 import { sharedCalendars } from './shared-calendars.ts';
 import { asSyncError, CALENDAR_IS_GONE, CalendarSyncError, NotWantedError, partlySynced, refusedSync, SWITCHED_OFF } from './sync-errors.ts';
 import { accountOf, FIRST_CALENDAR, FROM_ENVIRONMENT, isFirstCalendar, SyncMarks, syncKey, type SyncedCalendar } from './sync-tokens.ts';
@@ -413,10 +413,13 @@ export interface ParsedIcsEvent {
   readonly remoteUid?: string | undefined;
 }
 
+/** The calendar of the events of a file that is given no name. */
+const FILE_CALENDAR = 'imported';
+
 /** `localTimeZone` is the clock for times the file gives without a zone (default: this computer's). */
 export function parseIcsEvents(
   icsText: string,
-  calendarId = 'imported',
+  calendarId = FILE_CALENDAR,
   accountId?: string,
   localTimeZone?: string,
 ): ParsedIcsEvent[] {
@@ -1708,7 +1711,7 @@ export class CalendarStore {
     const recurrenceId = input.recurrenceId !== undefined
       ? parseStrictIso(input.recurrenceId, 'recurrenceId').canonical
       : undefined;
-    const invited = CalendarStore.isReadAgain({ ...input, id }) ? this.withAnswersHere({ ...input, id, calendarId }) : input.attendees;
+    const invited = CalendarStore.isAnsweredHereOnly({ ...input, id }) ? this.withAnswersHere({ ...input, id, calendarId }) : input.attendees;
     const attendees = invited && invited.length > 0
       ? invited.map((att) => ({
           ...att,
@@ -1966,7 +1969,7 @@ export class CalendarStore {
     const email = assertSafeAttendeeEmail(attendeeEmail);
     const { event, dates, seriesUid } = this.invitationOf(eventId, scope);
     const remember = (answered: CalendarEventRecord, id = answered.id): void => {
-      if (!CalendarStore.isReadAgain(answered)) return;
+      if (!CalendarStore.isAnsweredHereOnly(answered)) return;
       const shown = answerIn(answered.attendees, email);
       const ofSeries = this.db.query<{ was: string | null }, [string, string, string | null]>(
         'SELECT was FROM mod_calendar_answers WHERE event_id = ? AND email = ? AND status = ?',
@@ -2172,20 +2175,58 @@ export class CalendarStore {
   }
 
   /**
-   * Store the events of a file. `timeZone` is the clock for times it gives without a zone (default: the owner's). `leftOut` is
-   * the number of events in it that can't be read.
+   * Store the events of a file. Those that came from a file before are brought up to date, also when their calendar is given
+   * another name now. `timeZone` is the clock for times it gives without a zone (default: the owner's). `leftOut` is the number
+   * of events in it that can't be read.
    */
   async importIcs(
     ics: string | readonly string[],
-    calendarId = 'imported',
+    calendarName?: string,
     untrustedExternal = false,
     timeZone?: string,
   ): Promise<{ readonly imported: number; readonly leftOut: number; readonly isCutOff: boolean }> {
     const pieces = typeof ics === 'string' ? [ics] : ics;
     const survey = await surveyIcs(pieces);
     if (!survey.isCalendar) throw new Error('This is not a calendar file, so nothing was imported. Calendar programs save one with the ending .ics.');
-    const { imported } = await this.notice.after(() => this.storeIcs(pieces, survey, { calendarId, untrustedExternal, timeZone }));
+    const given = calendarName?.trim() || undefined;
+    const { imported } = await this.notice.after(() => this.storeIcs(pieces, survey, {
+      calendarId: given ?? FILE_CALENDAR, untrustedExternal, timeZone, known: (ev) => this.asKnownHere(ev, given),
+    }));
     return { imported, leftOut: survey.events - imported, isCutOff: survey.isCutOff };
+  }
+
+  /** An event of a file as the one it is here already, in the calendar that is given now or else the one it is in. */
+  private asKnownHere(inFile: ParsedIcsEvent, calendarId: string | undefined): ParsedIcsEvent {
+    // An event without a UID is known by what it says.
+    const ev = { ...inFile, id: inFile.id ?? icsEventId(FILE_CALENDAR, JSON.stringify({ ...inFile, calendarId: FILE_CALENDAR })) };
+    const ownId = CalendarStore.seriesIdOf(ev);
+    const known = this.fromFileBefore(ownId, ev.remoteUid);
+    if (!known) return ev;
+    const knownId = CalendarStore.seriesIdOf(known);
+    if (calendarId !== undefined && calendarId !== known.calendarId) {
+      // All its dates: what begins with the id and "@".
+      this.db.query("UPDATE mod_calendar_events SET calendar_id = ?1 WHERE id = ?2 OR (id > ?2 || '@' AND id < ?2 || 'A')").run(calendarId, knownId);
+      this.notice.changed();
+    }
+    const asKnown = (id: string): string => `${knownId}${id.slice(ownId.length)}`;
+    return {
+      ...ev,
+      id: asKnown(ev.id),
+      ...(ev.formerIds ? { formerIds: ev.formerIds.map(asKnown) } : {}),
+      calendarId: calendarId ?? known.calendarId,
+    };
+  }
+
+  /** The event a file has brought already: by its UID, or, for one that was saved here, by the id in it. */
+  private fromFileBefore(id: string, uid: string | undefined): CalendarEventRecord | null {
+    const row = uid === undefined ? null : this.db.query<CalendarEventRow, [string, string]>(
+      `SELECT * FROM mod_calendar_events
+        WHERE account_id IS NULL AND subscription_id IS NULL AND remote_href IS NULL AND remote_uid = ?1 AND id NOT GLOB 'gcal_*'
+        ORDER BY substr(id, 1, length(?2)) = ?2 DESC LIMIT 1`,
+    ).get(uid, id);
+    if (row) return this.mapRow(row);
+    const saved = this.get(uid?.endsWith(OWN_UID_END) ? uid.slice(0, -OWN_UID_END.length) : id);
+    return saved && this.sourceOf(saved) === undefined ? saved : null;
   }
 
   /**
@@ -2197,8 +2238,10 @@ export class CalendarStore {
     readonly untrustedExternal: boolean;
     readonly timeZone?: string | undefined;
     readonly subscriptionId?: string | undefined;
+    /** An event of it as it is to be stored. Undefined when the person doesn't want it here. */
+    readonly known: (inFile: ParsedIcsEvent) => ParsedIcsEvent | undefined;
   }): Promise<{ readonly imported: number; readonly storedIds: Set<string> }> {
-    const { calendarId, untrustedExternal, subscriptionId } = into;
+    const { calendarId, untrustedExternal, subscriptionId, known } = into;
     const times = createIcsTimeReader(survey.zoneLines, into.timeZone ?? this.localTimeZone());
     const read = createIcsEventReader(calendarId, undefined, times);
     const lines = unfoldedLines(pieces);
@@ -2218,7 +2261,7 @@ export class CalendarStore {
         return false;
       }
       const inFile = read(next.value);
-      const ev = inFile && subscriptionId ? this.withoutDeleted(inFile) : inFile;
+      const ev = inFile && known(inFile);
       if (!ev) return true;
       if (ev.id) storedIds.add(ev.id);
       try {
@@ -2248,6 +2291,11 @@ export class CalendarStore {
   /** Whether an event comes from a calendar that is read again and again, but doesn't learn of what is changed here. */
   private static isReadAgain(ev: Parameters<typeof CalendarStore.isFromEnvironment>[0]): boolean {
     return Boolean(ev.subscriptionId) || CalendarStore.isFromEnvironment(ev);
+  }
+
+  /** Whether an event comes from such a calendar or from a file, which has no answers that are given here when it is imported again. */
+  private static isAnsweredHereOnly(ev: Parameters<typeof CalendarStore.isFromEnvironment>[0] & { readonly remoteUid?: string | undefined }): boolean {
+    return CalendarStore.isReadAgain(ev) || (!ev.accountId && Boolean(ev.remoteUid));
   }
 
   /** The id that stands for an event with all its dates. Those of a Google series are events of their own; `seriesUid` stands for all of them. */
@@ -2523,6 +2571,7 @@ export class CalendarStore {
         calendarId: res.calendarId,
         untrustedExternal: true,
         subscriptionId,
+        known: (ev) => this.withoutDeleted(ev),
       });
       const slice = this.storing(subscriptionId);
       await slice(() => this.keepAnsweredDates(res.calendarId, storedIds));
@@ -3855,7 +3904,7 @@ export function createCalendarModule(
       changes.registerRpc({
         method: 'calendar.importIcs',
         riskClass: 'admin',
-        description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense). Text that is no calendar is refused; `leftOut` is the number of events that could not be read, and `isCutOff` says that the file breaks off',
+        description: 'Import RFC 5545 iCalendar (.ics) events into the local store (always marks untrustedExternal=true for prompt-injection defense). Text that is no calendar is refused; `leftOut` is the number of events that could not be read, and `isCutOff` says that the file breaks off. `calendarId` is the name of the calendar these events are shown in here; events that an earlier file brought are brought up to date and go to that calendar',
         inputSchema: z.object({
           ics: z.string(),
           calendarId: z.string().optional(),
@@ -3871,7 +3920,7 @@ export function createCalendarModule(
           chats.ofCall();
           const file = p.part ? arrivingFiles.take(p.part, p.ics) : p.ics;
           if (file === undefined) return { imported: 0, waitingForMore: true };
-          return requireStore().importIcs(file, p.calendarId ?? 'imported', true, p.timeZone);
+          return requireStore().importIcs(file, p.calendarId, true, p.timeZone);
         },
       });
       ctx.registerRpc({

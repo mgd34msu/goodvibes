@@ -161,6 +161,11 @@ const MOD_CALENDAR_V10_ANSWERS_DDL = `
   );
 `;
 
+// The events of calendar files are found by their UID.
+const MOD_CALENDAR_V11_FILE_UIDS = `
+  CREATE INDEX idx_calendar_file_uid ON mod_calendar_events(remote_uid) WHERE account_id IS NULL AND subscription_id IS NULL AND remote_href IS NULL;
+`;
+
 export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -261,6 +266,14 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_V10_ANSWERS_DDL,
     up(db: Database): void {
       runStatements(db, MOD_CALENDAR_V10_ANSWERS_DDL);
+    },
+  },
+  {
+    version: 11,
+    name: 'mod_calendar_v11_events_of_files',
+    checksumSource: MOD_CALENDAR_V11_FILE_UIDS,
+    up(db: Database): void {
+      runStatements(db, MOD_CALENDAR_V11_FILE_UIDS);
     },
   },
 ];

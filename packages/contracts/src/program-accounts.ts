@@ -58,6 +58,11 @@ export interface ProgramAccountSettings extends ProgramRef {
   readonly canReadAgain?: boolean | undefined;
   /** Conversations in which its program runs now. */
   readonly running: number;
+  /**
+   * Another one after each saved change, also when only a secret was typed anew: what its program said of the account before
+   * may no longer hold. Missing until something is changed.
+   */
+  readonly revision?: number | undefined;
 }
 
 export interface ProgramAccountList {

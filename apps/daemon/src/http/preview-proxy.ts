@@ -25,7 +25,7 @@ import {
 import type { HttpRequestContext } from './loopback-uid.ts';
 import {
   markWsDataRemoteNonLoopback,
-  NOT_ITS_ADDRESS,
+  notItsAddress,
   resolveEffectiveStepUpScope,
   shouldRequireStepUpForTransport,
   type HttpRequestHelpers,
@@ -259,7 +259,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     const refuse = (status: number, code: string, message: string): Response => apart(
       req.headers.get('accept')?.includes('text/html') ? new Response(message, { status }) : Response.json({ ok: false, code, message }, { status }),
     );
-    if (!isAllowedForRequest(authRes.viaCookie, true)) return refuse(403, 'FORBIDDEN_ORIGIN', NOT_ITS_ADDRESS);
+    if (!isAllowedForRequest(authRes.viaCookie, true)) return refuse(403, 'FORBIDDEN_ORIGIN', notItsAddress(live));
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return apart(badRelayCode);
     const validation = validatePreviewTunnelRequest({
@@ -320,7 +320,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     const authRes = await auth.resolveRequestAuthAsync(req);
     if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
     if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
-      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: NOT_ITS_ADDRESS }, { status: 403 }));
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: notItsAddress(live) }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
     if (badRelayCode) return withCors(badRelayCode);

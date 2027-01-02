@@ -1357,6 +1357,8 @@ export interface StructuredCompactionOptions {
   readonly contextWindow: number;
   /** The whole window of the model, when `contextWindow` is only the part of it to be used. */
   readonly modelWindow?: number | undefined;
+  /** The same for a user who said how much may stay: the model reads what it has room for, and is told how long its summary may be. */
+  readonly readWindow?: number | undefined;
   readonly reinjectedInstructions?: string | undefined;
   readonly trackedModifiedFiles?: readonly string[] | undefined;
   readonly trackedReadFiles?: readonly string[] | undefined;
@@ -2016,8 +2018,10 @@ export async function distillConversation(
     throw new NothingToCompactError('The older messages are as short as a summary of them');
   }
 
-  const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(options.contextWindow / 2));
-  const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
+  const { readWindow } = options;
+  const canRead = readWindow ?? options.contextWindow;
+  const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(canRead / 2));
+  const maxTranscriptChars = Math.max(4_000, (canRead - reserved) * 4);
   const units = groupAtomicUnits(nonSystem);
   const unread = new Set(units.slice(firstUnread(units)).flat());
   const told = teller(nonSystem, older);
@@ -2049,10 +2053,15 @@ export async function distillConversation(
     lines = lines ? `${candidate}\n${lines}` : candidate;
   }
   const transcript = [earlier, lines].filter(Boolean).join('\n');
+  const tailTokens = estimateConversationTokens(tail);
+  const bridgeReserve = tail[0]?.role === 'user' ? COMPACTION_BRIDGE_RESERVE_TOKENS : 0;
+  const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
+  const parts = summaryHead(older, options.modelWindow ?? options.contextWindow, availableSummaryTokens);
+  const longest = Math.max(0, availableSummaryTokens - estimateTextTokens(parts.join('\n\n'))) * 4;
 
   try {
     const distilledRaw = (await options.callDistiller({
-      systemPrompt: DISTILLER_SYSTEM_PROMPT,
+      systemPrompt: readWindow === undefined ? DISTILLER_SYSTEM_PROMPT : `${DISTILLER_SYSTEM_PROMPT}\nThe whole document may have at most ${longest} characters.`,
       transcript,
       noCacheWrite: true,
       signal: options.signal,
@@ -2063,11 +2072,7 @@ export async function distillConversation(
       throw new DistillerUnavailableError('Distiller output missed mandatory sections');
     }
 
-    const tailTokens = estimateConversationTokens(tail);
-    const bridgeReserve = tail[0]?.role === 'user' ? COMPACTION_BRIDGE_RESERVE_TOKENS : 0;
-    const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
     const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
-    const parts = summaryHead(older, options.modelWindow ?? options.contextWindow, availableSummaryTokens);
     const sectionsIncluded = ['handoff-header', ...(parts.length > 1 ? ['user-messages'] : []), 'distiller'];
     const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
     if (reinjectedSection) {
@@ -2162,6 +2167,8 @@ export function describeSummary(
 export interface CompactionManagerOptions {
   readonly sessionId: string;
   readonly contextWindow: number | (() => number);
+  /** How much the model can read, when the user said how much may stay and `contextWindow` is that. */
+  readonly readWindow?: number | undefined;
   readonly thresholdFraction?: number | undefined;
   readonly onEvent?: ((event: CompactionLifecycleEvent) => void) | undefined;
 }
@@ -2425,6 +2432,7 @@ export class CompactionManager {
         /** With all that the model has room for. */
         const whole: StructuredCompactionOptions = {
           contextWindow,
+          readWindow: this.options.readWindow,
           reinjectedInstructions: input.reinjectedInstructions,
           trackedModifiedFiles: input.trackedModifiedFiles,
           trackedReadFiles: input.trackedReadFiles,

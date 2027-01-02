@@ -4,9 +4,10 @@ import { commitDoneLine, commitHooksLine, commitRunLine, splitCommitError, type 
 import type { CommitOutcome } from '@goodvibes/contracts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import type { DecideTrust } from './FolderTrust.tsx';
 
 /** Makes a commit in `cwd`, shows which hook runs, and can stop it. */
-export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAll, trustChanges, onTrustFolder, onChanged, onNotify }: {
+export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAll, trustChanges, onDecideTrust, onChanged, onNotify }: {
   readonly client: GoodVibesClient;
   readonly cwd: string;
   readonly message: string;
@@ -16,7 +17,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
   readonly onStageAll: (stageAll: boolean | null) => void;
   /** Goes up when the user has decided about a folder. */
   readonly trustChanges: number;
-  readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
+  readonly onDecideTrust?: DecideTrust | undefined;
   /** Something was committed, or a hook may have changed files. */
   readonly onChanged: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -95,8 +96,8 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
       {state && hooksNote && (
         <div className="gv-row-between gv-commit-note">
           <span className="gv-muted">{hooksNote}</span>
-          {onTrustFolder && state.hooks.length > 0 && !state.isTrusted && (
-            <button type="button" className="gv-btn" onClick={() => void onTrustFolder(state.trustFolder)}>Trust Folder</button>
+          {onDecideTrust && state.hooks.length > 0 && !state.isTrusted && (
+            <button type="button" className="gv-btn" onClick={() => void onDecideTrust(state.trustFolder, true)}>Trust Folder</button>
           )}
         </div>
       )}

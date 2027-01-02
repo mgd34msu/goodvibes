@@ -125,7 +125,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
                 </div>
                 <span className="gv-row">
                   {end.id === tree?.activeLeafId
-                    ? <span className="gv-pill gv-pill-accent">shown now</span>
+                    ? <span className="gv-pill gv-pill-ok">shown now</span>
                     : (
                       <button type="button" className="gv-btn" disabled={!canSwitch} title={why} onClick={() => goTo(end, 'The chat goes on with this branch.')}>
                         Go to it

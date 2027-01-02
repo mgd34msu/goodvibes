@@ -12,7 +12,7 @@ import {
 import type { PluginText, SessionRecord } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
-import { lazy } from '../lib/lazy-part.ts';
+import { lazy, useIsServiceAway } from '../lib/lazy-part.ts';
 import { pluginLinesAbove } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -27,6 +27,8 @@ const AssistantInBar = lazy(() => import('../components/AssistantPlace.tsx').the
 
 export interface AppTopbarProps {
   readonly destination: Destination;
+  /** The service is connected, or has answered that it doesn't let this page in. */
+  readonly isReached: boolean;
   readonly activeSession: SessionRecord | undefined;
   /** Its project, or the computer it is on when that is another one. */
   readonly activePlace: { readonly name: string } | undefined;
@@ -44,6 +46,7 @@ export interface AppTopbarProps {
 export function AppTopbar(props: AppTopbarProps) {
   const {
     destination,
+    isReached,
     activeSession,
     activePlace,
     activeFleetCount,
@@ -57,6 +60,9 @@ export function AppTopbar(props: AppTopbarProps) {
     onNotify,
   } = props;
   const pwa = usePwaState();
+  const isAway = useIsServiceAway();
+  /** The service can be on this computer, or in the same network. Then it doesn't need the internet. */
+  const isOffline = isAway || (!pwa.online && !isReached);
   const withKey = useWithKey();
   const title = destination === 'chat'
     ? (activeSession?.title ?? 'GoodVibes')
@@ -98,8 +104,8 @@ export function AppTopbar(props: AppTopbarProps) {
       </div>
 
       <div className="gv-topbar-group">
-        {!pwa.online && (
-          <span className="gv-pill gv-pill-warn" role="status" aria-label="Browser offline">
+        {isOffline && (
+          <span className="gv-pill gv-pill-warn" role="status" aria-label="Offline" title="GoodVibes can't be reached">
             <WifiOff size={12} /> <span className="gv-topbar-word">Offline</span>
           </span>
         )}

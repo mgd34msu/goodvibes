@@ -1,10 +1,10 @@
-import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { lastChat, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { HostCall, HostNotPairedError, sameEndpointUrl } from '@goodvibes/client-runtime/hosts';
 import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import { forgetRemovedHost, keepWhoAnswered, loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
 import { openHost, type OpenHost } from '../host-connection.ts';
-import { lastChat, placeOnHost } from '../session-folder.ts';
+import { placeOnHost } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';

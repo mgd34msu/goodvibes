@@ -6,6 +6,7 @@ import { isFrameSeen } from './frames.ts';
 import { PRESS_BY_SCRIPT_HELPER } from './mouse-press.ts';
 import { PageHeldError } from './page-hold-guard.ts';
 import { PageBoxOpenError } from './page-dialog.ts';
+import { KEY_UP_HELPER } from './rich-text.ts';
 import { FIND_ELEMENT_DEEP_HELPER, NAME_NOW_HELPER, SEEN_HELPER } from './snapshot.ts';
 import { parsePinnedHttpsOrigin } from './url-guard.ts';
 
@@ -66,6 +67,7 @@ const TYPE_HELPER = `function typeText(el, text) {
         box.focus();
         try { way(); } catch { /* A field of numbers can't be selected. */ }
         if (plain(box.value) !== plain(part)) continue;
+        tellKeyUp(box, part);
         tell(box, 'change');
         return true;
       }
@@ -82,7 +84,7 @@ const TYPE_HELPER = `function typeText(el, text) {
     return plain(boxes.map((box) => box.value).join('')) === plain(text);
   }`;
 
-const typing = (text: string): string => `${TYPE_HELPER}
+const typing = (text: string): string => `${KEY_UP_HELPER} ${TYPE_HELPER}
   if (!/^(?:textarea|input)$/i.test(el.tagName) || /^(?:checkbox|radio|submit|button|image|reset|file|hidden|range|color)$/i.test(el.type)) return 'noField';
   return typeText(el, ${JSON.stringify(text)}) ? 'ok' : 'rejected';`;
 

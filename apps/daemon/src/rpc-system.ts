@@ -87,7 +87,7 @@ import { RUN_LOANS_SETTING, RunIdSchema } from './run-loans.ts';
 import { PROJECT_PLACES_SETTING } from './moved-project-folders.ts';
 import { ALLOWED_ORIGINS_SETTING, originOf, parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { LINK_LEVEL_SETTING_PREFIX } from './share-link-level.ts';
-import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
+import { assertProjectFolder, discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './folder-project-lookup.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -358,17 +358,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'project.upsert',
     riskClass: 'admin',
-    description: 'Add or update a workspace project',
+    description: 'Add or update a workspace project. Its folder has to be there, or is made with `createFolder`',
     inputSchema: z.object({
       id: z.string().optional(),
       name: z.string().min(1),
       path: z.string().min(1),
       /** Work starts in this folder: the project there already is for it, or for a folder above it, is used as it is. */
       orProjectAbove: z.boolean().optional(),
+      createFolder: z.boolean().optional(),
     }),
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
+      // The folder of a project there already is can be away for a while, as on a drive.
+      if (!existing && !sink.listProjects().some((project) => project.path === path)) assertProjectFolder(path, p.createFolder === true);
       const { id, name } = existing ?? p;
       const upserted = engine.upsertProject({
         name,

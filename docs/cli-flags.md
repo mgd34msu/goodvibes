@@ -29,7 +29,7 @@ GoodVibes v4.7.1 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics, and show the [unexpected errors](installation.md#health-checks--diagnostics) GoodVibes went on after |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
 | `goodvibes service refresh` | Once the running replies are finished, restart GoodVibes with the installed version |
-| `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a diagnostic support bundle, with passwords, keys and who you are taken out |
+| `goodvibes support-bundle [export <file>\|inspect <file>]` | Show a report for help with a fault or write it to a file, with passwords, keys and who you are taken out, or check whether a file is such a report and which version of GoodVibes wrote it |
 
 ### Providers, Sessions, Fleet, MCP, Plugins & Resources
 

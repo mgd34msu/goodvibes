@@ -1,7 +1,7 @@
 /** The agent programs that GoodVibes talks to through ACP: those that are there, and adding and removing them. */
 import { useEffect, useState, type FormEvent } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { AGENT_REMOVE_NOTE, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { programKey, type ProgramAccountSettings } from '@goodvibes/contracts/programs';
 import { useReadings } from '../lib/use-readings.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
@@ -19,6 +19,8 @@ interface AcpAgent {
   readonly source: 'first-party' | 'registry' | 'custom';
   /** Its program is on the computer of GoodVibes. Older services don't say. */
   readonly installed?: boolean | undefined;
+  /** Something was set or entered for it, which goes when it is removed. */
+  readonly hasSettings?: boolean | undefined;
 }
 
 interface KnownAgent {
@@ -156,6 +158,7 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
                 className="gv-btn gv-btn-danger"
                 disabled={isOff}
                 aria-label={`Remove ${agent.displayName}`}
+                aria-describedby={agent.hasSettings ? `removes-${agent.id}` : undefined}
                 onClick={() => void change(async () => {
                   await call('acp.agents.remove', { id: agent.id });
                   return `Removed ${agent.displayName}.`;
@@ -163,6 +166,9 @@ export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: 
               >
                 <Trash2 size={12} /> Remove
               </button>
+            )}
+            {agent.source !== 'first-party' && agent.hasSettings && (
+              <span id={`removes-${agent.id}`} className="gv-muted" style={{ fontSize: 11 }}>{AGENT_REMOVE_NOTE}</span>
             )}
           </span>
         </div>

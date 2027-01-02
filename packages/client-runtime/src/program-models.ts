@@ -11,6 +11,8 @@ import {
   type ProgramModels,
   type ProgramRef,
 } from '@goodvibes/contracts/programs';
+import type { SessionRecord } from '@goodvibes/contracts';
+import { whyNotDone } from './connection-errors.ts';
 import type { GoodVibesRpcCallOptions } from './rpc-error.ts';
 
 export type ProgramRpcCall = (
@@ -98,4 +100,43 @@ export async function chooseProgramModel(
   const { notice } = await call('session.update', { sessionId, model }) as { readonly notice?: string };
   if (isKept) await call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: modelId ?? null });
   return notice;
+}
+
+/** Whether a list has a model that was typed. True also while there is no list to look in. */
+async function isListedModel(call: ProgramRpcCall, { driverId, acpAgentId }: ProgramRef, model: string): Promise<boolean> {
+  if (driverId !== 'native') {
+    const { models } = await lastProgramModels(call, { driverId, acpAgentId }, true);
+    return models.length === 0 || findProgramModel(models, model) !== undefined;
+  }
+  const { models } = await call('models.catalog', {}) as { readonly models: ReadonlyArray<{ readonly id: string; readonly rawId: string }> };
+  const typed = model.toLowerCase();
+  // `anthropic:name` is the same as `anthropic/name`, and `multi/name` stands for the one that is billed in some way.
+  const names = [typed, typed.replace(':', '/')];
+  return typed === 'auto' || models.length === 0
+    || models.some(({ id, rawId }) => names.includes(id.toLowerCase()) || rawId.toLowerCase() === typed || (typed.startsWith('multi/') && id.startsWith(`${typed}-`)));
+}
+
+/**
+ * Takes a model whose name was typed in a chat. `default` is the one that new chats begin with, which stays as it is; any other
+ * is kept for the program's next chats too, like a picked one. Gives what there is to say about it.
+ */
+export async function takeTypedModel(call: ProgramRpcCall, sessionId: string, typed: string, isKept = true): Promise<string> {
+  const isDefault = typed.toLowerCase() === 'default';
+  const { driverId, model, notice } = await call('session.update', { sessionId, ...(isDefault ? { defaultModel: true } : { model: typed }) }) as
+    Pick<SessionRecord, 'driverId' | 'model'> & { readonly notice?: string };
+  const { acpAgentId, model: name } = driverId === 'acp' ? acpSelection(model) : { model };
+  const lines = [isDefault
+    ? `This chat now uses the model that new chats begin with${name ? `: ${name}` : ''}.`
+    : `"${typed}" answers from now on.`];
+  if (!isDefault && name) {
+    const program = { driverId, acpAgentId };
+    const [notSaved, isKnown] = await Promise.all([
+      isKept ? call('settings.set', { key: modelSettingKey(driverId, acpAgentId), value: name }).then(() => undefined, (err: unknown) => whyNotDone('Only in this chat: it could not be saved for new ones', err)) : undefined,
+      isListedModel(call, program, name).catch(() => true),
+    ]);
+    if (!isKnown) lines.push("GoodVibes doesn't know this model. If no answer comes, check its name.");
+    if (notSaved) lines.push(notSaved);
+  }
+  if (notice) lines.push(notice);
+  return lines.join(' ');
 }

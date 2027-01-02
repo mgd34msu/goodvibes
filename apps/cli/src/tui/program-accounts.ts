@@ -98,9 +98,11 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly path: PageOnPath[];
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
-  /** The programs that were asked how they stand, with what kept each from being used then. */
-  readonly asked: Map<string, string | undefined>;
+  /** The programs that were asked how they stand, as each was set up then. */
+  readonly asked: Map<string, Pick<ProgramAccountSettings, 'problem' | 'revision'> | undefined>;
   readonly limits: Map<string, readonly UsageWindow[]>;
+  /** The last reading of each, which may still go on. */
+  readonly limitReadings: Map<string, object>;
   readonly models: Map<string, ProgramModels>;
   /** What is being installed. */
   readonly installs: Map<string, ProgramSetupJob>;
@@ -152,11 +154,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
-    this.screen.asked.set(keyOf(account), this.accounts.find((known) => sameProgram(known, account))?.problem);
+    const { asked, statuses } = this.screen;
+    const asSetUp = this.accounts.find((known) => sameProgram(known, account));
+    asked.set(keyOf(account), asSetUp);
     const status = await loadProgramAccount(this.call, account, (read) => {
-      this.screen.statuses.set(keyOf(account), read);
+      statuses.set(keyOf(account), read);
       this.actions.renderNow();
-    }, () => this.isOver());
+    }, () => this.isOver() || asked.get(keyOf(account)) !== asSetUp);
     if (status?.signIn && isSigningIn(status)) void this.followSignIn(account, status.signIn).catch(() => {});
   }
 
@@ -166,7 +170,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     if (signIns.has(signIn.id)) return;
     signIns.add(signIn.id);
     await followProgramSignIn(this.call, signIn, () => {}, this.isOver);
-    if (!this.isOver()) await this.readStatus(account);
+    if (!this.isOver()) await this.readAgain(account);
+  }
+
+  /** Another account may be signed in now: its limits count, where the page shows them. */
+  async readAgain(account: ProgramRef): Promise<void> {
+    if (this.screen.limitReadings.has(keyOf(account))) void this.readLimits(account);
+    await this.readStatus(account);
   }
 
   cancelSignIn(account: ProgramRef, id: string): void {
@@ -182,25 +192,39 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
-  /** Asks those that were added, turned on or can be used again. One that was removed is asked anew when it comes back. */
+  /** Asks those that were added, turned on, changed or can be used again. One that was removed is asked anew when it comes back. */
   readNewStatuses(): void {
     const { asked, statuses } = this.screen;
     const { accounts } = this;
     const known = new Map(accounts.map((account) => [keyOf(account), account]));
-    for (const [key, problem] of [...asked]) {
+    for (const [key, before] of [...asked]) {
       const now = known.get(key);
-      if (now && now.problem === problem) continue;
+      const isSame = now !== undefined && now.problem === before?.problem;
+      if (isSame && now.revision === before?.revision) continue;
       asked.delete(key);
-      statuses.delete(key);
+      // After a mere change of its settings the last answer is shown until the next one is there.
+      if (!isSame) statuses.delete(key);
     }
-    for (const account of accounts) if (account.isOn && !asked.has(keyOf(account))) void this.readStatus(account).catch(() => {});
+    for (const account of accounts) if (account.isOn && !asked.has(keyOf(account))) void this.readAgain(account).catch(() => {});
   }
 
   async readLimits({ driverId }: ProgramRef): Promise<void> {
     if (driverId === 'acp') return;
-    const { usage } = await this.call('drivers.usage', { driverId }) as { usage: ReadonlyArray<{ readonly windows: readonly UsageWindow[] }> };
-    this.screen.limits.set(keyOf({ driverId }), usage[0]?.windows ?? []);
-    if (!this.isOver()) this.actions.renderNow();
+    const key = keyOf({ driverId });
+    const { limits, limitReadings } = this.screen;
+    const reading = {};
+    limitReadings.set(key, reading);
+    let windows: readonly UsageWindow[] = [];
+    try {
+      const { usage } = await this.call('drivers.usage', { driverId }) as { usage: ReadonlyArray<{ readonly windows: readonly UsageWindow[] }> };
+      windows = usage[0]?.windows ?? [];
+    } catch {
+      // The line of the account says when the program does not answer.
+    }
+    // Of two readings the one that began last counts.
+    if (this.isOver() || limitReadings.get(key) !== reading) return;
+    limits.set(key, windows);
+    this.actions.renderNow();
   }
 
   async readModels(account: ProgramRef): Promise<void> {
@@ -242,7 +266,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       }
       if (this.accounts.find((account) => sameProgram(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
-        void this.readLimits(page.account).catch(() => {});
+        void this.readLimits(page.account);
         if (canBeInstalled(page.account)) void this.readInstall(page.account).catch(() => {});
       }
     } else if (page.at === 'models') {
@@ -286,7 +310,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       close();
       await this.read();
       if (change.models) await this.readModels(account);
-      else if (change.isOn !== false) void this.readStatus(account).catch(() => {});
+      else this.readNewStatuses();
     }, said ?? (() => accountSavedLine(changed)));
   }
 
@@ -556,7 +580,7 @@ function signOutView(account: ProgramAccountSettings): View {
           const back = visit.backFromHere();
           visit.attempt(async () => {
             await signOutOfProgram(visit.call, account);
-            await visit.readStatus(account);
+            await visit.readAgain(account);
             back();
           }, `Signed out of ${account.name}.`);
         },
@@ -915,6 +939,7 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     statuses: new Map(),
     asked: new Map(),
     limits: new Map(),
+    limitReadings: new Map(),
     installs: new Map(),
     signIns: new Set(),
     models: new Map(),

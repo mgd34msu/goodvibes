@@ -51,6 +51,8 @@ export class DocumentRequests {
   private readonly waiting = new Set<() => void>();
   /** The frames whose address leads to a file, with the host of that. They stay empty. */
   private readonly fileFrames = new Map<string, string>();
+  /** The frames that show a PDF, with its address. */
+  private readonly pdfFrames = new Map<string, string>();
   /** The last document that each frame was to show. */
   private readonly ends = new Map<string, EndOfDocument & { readonly networkId: string }>();
 
@@ -79,9 +81,12 @@ export class DocumentRequests {
       }
     });
     cdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
-      const { id, parentId } = (params['frame'] ?? {}) as { readonly id?: unknown; readonly parentId?: unknown };
+      const { id, parentId, mimeType, url } = (params['frame'] ?? {}) as Readonly<Record<string, unknown>>;
       const isWholePage = cdpSessionId === own.cdpSessionId && !parentId;
       if (isWholePage) this.fileFrames.clear();
+      if (isWholePage) this.pdfFrames.clear();
+      else if (mimeType === 'application/pdf') this.pdfFrames.set(text(id), text(url));
+      else this.pdfFrames.delete(text(id));
       this.end(([, { frameId }]) => isWholePage || frameId === id);
     });
     cdp.onEvent('Network.loadingFailed', (params) => {
@@ -94,6 +99,7 @@ export class DocumentRequests {
     cdp.onEvent('Page.frameDetached', (params) => {
       if (params['reason'] === 'swap') return;
       this.fileFrames.delete(text(params['frameId']));
+      this.pdfFrames.delete(text(params['frameId']));
       this.ends.delete(text(params['frameId']));
       this.end(([, { frameId }]) => frameId === params['frameId']);
     });
@@ -119,10 +125,16 @@ export class DocumentRequests {
     return frameId === undefined ? undefined : this.ends.get(frameId);
   }
 
+  /** The addresses of the PDFs that are shown in the page. */
+  get pdfs(): readonly string[] {
+    return [...new Set(this.pdfFrames.values())];
+  }
+
   /** Of the empty frames of a page, each named by its host, those for which something can still come. */
   stillToCome(hosts: readonly string[]): readonly string[] {
     const left = [...hosts];
-    for (const host of this.fileFrames.values()) {
+    // What shows a PDF lies in a frame of its own in there, which has no site.
+    for (const host of [...this.fileFrames.values(), ...[...this.pdfFrames].map(() => '')]) {
       const at = left.indexOf(host);
       if (at >= 0) left.splice(at, 1);
     }

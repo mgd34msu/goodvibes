@@ -18,7 +18,6 @@ const CARRIED_KEYS = [
   'gv_reduced_motion',
   'gv_pinned_sessions',
   'gv_archived_sessions',
-  'gv_dismissed_untrusted_workspaces',
   'gv_pinned_models',
   'gv_recent_models',
   'gv_show_memory_provenance',

@@ -22,6 +22,8 @@ function toggled(ids: readonly string[] | undefined, id: string): readonly strin
 export function ProgramAccountModels(props: {
   readonly client: GoodVibesClient;
   readonly account: ProgramAccountSettings;
+  /** With another one than before another account may be signed in, with models of its own. */
+  readonly revision: number;
   readonly onChange: (models: AccountModels) => Promise<boolean>;
 }) {
   const { client, account, onChange } = props;
@@ -44,7 +46,7 @@ export function ProgramAccountModels(props: {
       (err: unknown) => { if (asked.current === turn) setProblem(errMsg(err)); },
     );
     return () => { asked.current += 1; };
-  }, [client, account.driverId, account.acpAgentId, wanted]);
+  }, [client, account.driverId, account.acpAgentId, wanted, props.revision]);
 
   const save = async (models: AccountModels): Promise<boolean> => {
     setSaving(true);

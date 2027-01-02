@@ -791,6 +791,8 @@ export interface AgentDriver {
   readonly signInHelp?: string | undefined;
   /** The program was removed from GoodVibes: what is stored for its account goes too. */
   forgetAccount?(account: ProgramAccount): void;
+  /** Whether something the user entered in a sign-in is stored for an account. */
+  hasStoredValues?(account: ProgramAccount): boolean;
   /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
   signInToServer?(name: string, options: ProgramAccount & { readonly remote: boolean; readonly cwd: string }): SignInRun;
   dispose?(): void;

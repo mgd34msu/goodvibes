@@ -237,7 +237,7 @@ export class PaymentVaultStore {
     /** Missing for an amount in a currency without an exchange rate: the limits don't count it. */
     amountUsd: number | undefined,
     now = new Date(),
-    options?: { readonly reservedUsd?: number | undefined },
+    options?: { readonly reservedUsd?: number | undefined; readonly couldRatesNotBeRead?: boolean | undefined },
   ): { readonly allowed: boolean; readonly reason: string; readonly resolvedAmountUsd?: number | undefined } {
     const profile = this.listProfiles().find((p) => p.id === profileId);
     if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
@@ -246,7 +246,8 @@ export class PaymentVaultStore {
       return { allowed: false, reason: `The card ending in ${profile.last4} has expired (${profile.expMonth}/${profile.expYear})` };
     }
     if (amountUsd === undefined) {
-      return { allowed: true, reason: 'There is no exchange rate for this currency, so the amount doesn\'t count toward the limit of the card' };
+      const why = options?.couldRatesNotBeRead ? 'The exchange rates could not be read just now' : 'There is no exchange rate for this currency';
+      return { allowed: true, reason: `${why}, so the amount doesn't count toward the limit of the card` };
     }
     if (amountUsd <= 0 || !Number.isFinite(amountUsd)) {
       return { allowed: false, reason: 'Invalid transaction amount' };
@@ -672,6 +673,7 @@ export function createPaymentsModule(
       windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
         onTransition: (win) => {
           waits?.settle(win);
+          if (win.state === 'approved' || win.state === 'filling') readMissingRate(win);
           if (win.state === 'awaiting_security_code') return;
           const wasAtBank = bankChecks.get(win.id) !== undefined;
           endBankCheck(win.id);
@@ -720,8 +722,15 @@ export function createPaymentsModule(
   /** The rates never come from the agent, which could put an amount below the limits with them. */
   const getExchangeRates = (): ExchangeRates => {
     const s = getStore();
-    exchangeRates ??= new ExchangeRates(db, () => s.startOfToday(), options?.readExchangeRates);
+    exchangeRates ??= new ExchangeRates(db, () => s.startOfToday(), () => {
+      getWindows().addMissingRates((currency) => exchangeRates?.keptToUsd(currency));
+      waits?.limitsCame();
+    }, options?.readExchangeRates);
     return exchangeRates;
+  };
+  /** Once more before it is ordered, without keeping the order waiting: with a rate the limits count it after all. */
+  const readMissingRate = (win: PurchaseWindowRecord): void => {
+    if (isWithoutRate(win)) void getExchangeRates().toUsd(win.currency).catch(() => { /* It is ordered without one. */ });
   };
 
   // Per-window and per-(session, page) in-flight locks to serialize fillCard vs submit and block half-filled checkouts.
@@ -992,8 +1001,12 @@ export function createPaymentsModule(
           shopRule: (merchantDomain, profileId) => s.shopRule(merchantDomain, profileId),
           checkCard,
           cardOf: (profileId) => s.getProfile(profileId),
+          whyNoRate: (currency) => getExchangeRates().couldNotBeRead()
+            ? 'The exchange rates could not be read just now'
+            : `There is no exchange rate for ${currency}`,
         }, options.purchaseHost);
       }
+      for (const win of w.listAgentWaits()) readMissingRate(win);
       const askedAgain = waits?.resume() ?? Promise.resolve();
       options?.onReady?.({
         store: s,
@@ -1047,6 +1060,7 @@ export function createPaymentsModule(
           }
           return getStore().checkSpendCap(p.profileId, amountUsd, new Date(), {
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
+            couldRatesNotBeRead: amountUsd === undefined && getExchangeRates().couldNotBeRead(),
           });
         },
       });
@@ -1943,7 +1957,7 @@ export function createPaymentsModule(
           db.transaction(() => {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit', `Submitting order via ref ${p.submitRef}`);
             getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', ORDER_SENT);
-            getStore().countWindowOrder(win, true);
+            getStore().countWindowOrder(liveWin, true);
           })();
           bankChecks.watch(p.windowId, p.sessionId);
           const canAnswer = [p.pageId, ...driver.pagesLeadingTo(p.pageId, p.sessionId, decision.approvedDomain)];

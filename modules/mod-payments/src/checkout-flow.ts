@@ -10,7 +10,7 @@ import type { CardMaterialStore } from './card-material.ts';
 import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
-import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
+import { convertMinorUnitsToUsd, formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
 import type { SentOrder } from './shared-payments.ts';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 
@@ -352,6 +352,21 @@ export class PurchaseWindowManager {
         ).get(profileId, nowMs);
     const rawTotal = row?.total ?? 0;
     return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
+  }
+
+  /** Gives the purchases that aren't ordered yet and had no exchange rate the one there is now, so the limits count them. */
+  addMissingRates(rateOf: (currency: string) => number | undefined): void {
+    const without = this.db.query<{ id: string; currency: string; total_minor: number }, []>(
+      `SELECT id, currency, total_minor FROM mod_payment_windows
+       WHERE currency <> 'USD' AND fx_rate_to_usd IS NULL AND state IN ('pending_approval', 'approved', 'filling', 'filled')`,
+    ).all();
+    for (const { id, currency, total_minor: totalMinor } of without) {
+      const rate = rateOf(currency);
+      const amountUsd = convertMinorUnitsToUsd(totalMinor, currency, rate);
+      if (rate === undefined || amountUsd === null) continue;
+      this.db.query('UPDATE mod_payment_windows SET amount_usd = ?, fx_rate_to_usd = ? WHERE id = ?').run(amountUsd, rate, id);
+      this.listener?.onChanged();
+    }
   }
 
   private withoutCards(text: string, sessionId?: string): string {

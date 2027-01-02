@@ -19,8 +19,12 @@ export interface MailAccount {
 
 export interface MailAccounts {
   readonly accounts: readonly MailAccount[];
-  /** The mailbox set up in the settings of the service. */
-  readonly configuredSender?: { readonly address?: string | undefined; readonly problem?: string | undefined } | undefined;
+  /** The mailbox set up in the settings of the service. With `canSend` false it only receives. */
+  readonly configuredSender?: {
+    readonly address?: string | undefined;
+    readonly canSend?: boolean | undefined;
+    readonly problem?: string | undefined;
+  } | undefined;
 }
 
 /** What removing a connected mailbox does. */

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reminderText } from '@goodvibes/client-runtime';
@@ -6,9 +7,9 @@ import {
   BANK_ASKS_TITLE,
   CI_WATCH_NODE_PREFIX,
   defineModule,
-  listedProjects,
   notAllowed,
   PermissionModeSchema,
+  projectsToWorkIn,
   RECORDINGS_CHANGED,
   SCHEDULE_NODE_PREFIX,
   type GoodVibesModule,
@@ -115,6 +116,7 @@ import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { isRemoteAccessOn } from './remote-access-state.ts';
+import { chatsIn, goOnInProject } from './removed-worktree-chats.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentCopyRpcs, registerAgentModelRpcs } from './rpc-agent-models.ts';
@@ -224,7 +226,6 @@ export function createContractWorktreeTools(deps: {
   };
 
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
-    findProjectFolder,
     // When Git can't be asked, making the worktree says why.
     whatIsNeeded: (projectPath) =>
       whatWorktreesNeed(projectPath, { requireOsContainment: requireGitOsContainment }).catch(() => undefined),
@@ -277,7 +278,7 @@ export function createContractWorktreeTools(deps: {
             ok: false,
             conflicted: false,
             conflictFiles: [],
-            error: `The branch ${input.branchName} changed after its check. Check it again, then take it.`,
+            error: `The branch ${input.branchName} changed just now. Take the attempt again: it is checked first then.`,
           };
         }
       }
@@ -300,7 +301,8 @@ export function createContractWorktreeTools(deps: {
       await removeManagedWorktree(input.projectPath, input.worktreePath, {
         deleteBranch: true,
         branchName: input.branchName,
-        force: input.force ?? true,
+        force: input.force,
+        forceDeleteBranch: true,
         requireOsContainment: requireGitOsContainment,
       });
       void codeIndexes.removeGone().catch(() => {});
@@ -741,7 +743,18 @@ export function populateOptInCatalog(deps: {
       },
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
-    contractWorktreeProvisioner,
+    contractWorktreeProvisioner: {
+      ...contractWorktreeProvisioner,
+      removeWorktree: async (input) => {
+        const chats = chatsIn(sink, input.worktreePath);
+        try {
+          await contractWorktreeProvisioner.removeWorktree(input);
+        } finally {
+          // The folder can be gone while its branch could not be deleted.
+          if (!existsSync(input.worktreePath)) await goOnInProject(daemonCtx, chats, input.because);
+        }
+      },
+    },
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
@@ -757,12 +770,11 @@ export function populateOptInCatalog(deps: {
       return madeIn !== undefined && sink.getProject(madeIn)?.assistant ? madeIn : resolveProject(from);
     },
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
-    hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;
       eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
-      eng.onRefused = ({ sessionId, note }) => {
+      eng.onNote = (sessionId, note) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
@@ -793,7 +805,7 @@ export function populateOptInCatalog(deps: {
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
       const caller = requestPrincipalStorage.getStore();
-      const projects = listedProjects(sink.listProjects()).filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = projectsToWorkIn(sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id)));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
     getProjectRoots: () => {
@@ -1175,7 +1187,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       return mailNotices.arrived(notice);
     },
-    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onEmailAccounts: (accounts, inSettings) => mailNotices.accountsChanged(accounts, inSettings),
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },

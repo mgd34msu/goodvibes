@@ -1,55 +1,30 @@
 import type { Database } from 'bun:sqlite';
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, ledSoOnly, MAY_ONLY, notAllowed, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
-import { isTooLongToRead, type JudgmentPort, type JsonValue, type Selection } from '@goodvibes/judgment';
+import { defineModule, ledSoOnly, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
 import { registerBoardTools } from './board-tools.ts';
 import { KanbanBoardStore, registerKanbanRpcs } from './kanban.ts';
-import {
-  bestOfNSelector,
-  composedDeliverableReviewBattery,
-  criticalBestOfNSelector,
-  criticalDeliverableJudgeBattery,
-  evidenceCitationBattery,
-  finalAnswerReviewBattery,
-  groupJudgeBattery,
-} from './batteries.ts';
+import { evidenceCitationBattery } from './batteries.ts';
 import { pickUpAttempts } from './attempt-resume.ts';
 import { earlierFailures, readAttempt } from './earlier-failures.ts';
 import { ContractEngine } from './engine.ts';
-import { deliverableOf, judgedState, type JudgedDeliverable } from './judge-input.ts';
-import {
-  createAcceptancePolicySnapshot,
-  excerptCitedLines,
-  MAX_PROOF_PATHS,
-  packSelectionCandidates,
-  type ContractStakes,
-  type WorkspaceArtifactProof,
-} from './evidence.ts';
-import {
-  attemptWorkFolder,
-  canonicalizeExistingDir,
-  isSafeGitBranchName,
-} from './git-helpers.ts';
+import { judgeWork, type JudgedWork, type UseOfVerdict, type Verdict } from './judge.ts';
+import { deliverableOf } from './judge-input.ts';
+import { createAcceptancePolicySnapshot, excerptCitedLines, MAX_PROOF_PATHS } from './evidence.ts';
+import { attemptWorkFolder } from './git-helpers.ts';
 import { doItYourself, noAnswerFrom, withoutModel, type NoAnswer } from './missing-verdict.ts';
 import {
   buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
-  isPastFixing,
-  isTerminalContractStatus,
   LAUNCHING_ATTEMPT,
   sanitizeAttemptsForPeer,
   sanitizeContractDetailForPeer,
-  sanitizeProofsForPeer,
   type ContractAttemptSessions,
-  type ContractCheckReceipt,
   type ContractRunLauncherFn,
-  type ContractVerificationSnapshot,
   type ContractWorktreeInfo,
   type ContractWorktreeProvisioner,
-  type PickWinnerResult,
   type WorkContractRecord,
 } from './types.ts';
 import {
@@ -61,19 +36,10 @@ import {
   COMPLETED,
   noRoundLeft,
   noSuchContract,
-  notChecked,
   NOTHING_SAID_YET,
-  onOtherBranch,
-  PASSED_NEEDS_CHECK,
   PROJECT_GONE,
   SWITCHED_OFF,
 } from './contract-messages.ts';
-
-const EXPECTED_DIGESTS_SCHEMA = z
-  .record(z.string())
-  .refine((rec) => Object.keys(rec).length <= MAX_PROOF_PATHS, {
-    message: `expectedDigests cannot exceed ${MAX_PROOF_PATHS} entries`,
-  });
 
 export function createContractsModule(
   db: Database,
@@ -91,7 +57,6 @@ export function createContractsModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     /** Without a port: why the decision model that is set can't be asked, one of `JUDGMENT_FAILURE_REASONS`. Undefined when none is set. */
     readonly whyModelFails?: (() => string | undefined) | undefined;
-    readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
     readonly exposure?: ExposureTracker | undefined;
@@ -142,13 +107,10 @@ export function createContractsModule(
       name: 'Work Contracts & Best-of-N',
       version: '4.7.1',
       kind: 'tool-pack',
-      description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
+      description: 'Durable goal contracts, acceptance by their criteria with stakes, several attempts at once, citation verification, amendments, and CAS Kanban triage',
       capabilities: [
         'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.attempts.list', 'contracts.updateStatus', 'contracts.run', 'contracts.amend', 'contracts.delete',
-        'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add', 'contracts.tasks.update', 'contracts.tasks.delete',
-        'contracts.attempts.add', 'contracts.attempts.pickWinner', 'contracts.attempts.judgeBestOfN',
-        'contracts.verifyAttempt', 'contracts.judgeDeliverable', 'contracts.judgeGroup',
-        'contracts.verifyCitations', 'contracts.verifyExecutionProof',
+        'contracts.tasks.add', 'contracts.tasks.update', 'contracts.tasks.delete', 'contracts.attempts.pickWinner', 'contracts.judgeDeliverable',
         'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move', 'kanban.cards.edit', 'kanban.cards.delete',
         'kanban.cards.claim', 'kanban.cards.release', 'kanban.triage.ingest',
       ],
@@ -220,6 +182,21 @@ export function createContractsModule(
           },
         };
       };
+      /** Has the decision model judge some work, or says why it gives no verdict. */
+      const judge = async (work: JudgedWork): Promise<Verdict | NoAnswer> => {
+        const port = options?.judgmentPort?.();
+        if (!port) return noModel();
+        const { controller, cleanup } = createLinkedController(port, 15_000, 'Deliverable judge timed out');
+        try {
+          return await judgeWork(port, work, controller.signal);
+        } catch (error) {
+          assertActive();
+          throw error;
+        } finally {
+          cleanup();
+        }
+      };
+      activeEngine.judge = judge;
       options?.onReady?.(activeEngine);
       if (options?.attemptSessions) {
         void pickUpAttempts(activeEngine, options.attemptSessions, () => !disposed && gen === generation).catch(() => {});
@@ -336,34 +313,6 @@ export function createContractsModule(
         handler: async (p) => assertActive().amendContract(p),
       });
       ctx.registerRpc({
-        method: 'contracts.checks.list',
-        riskClass: 'read',
-        description: 'List verification check receipts and policy-drift recheck status for a contract',
-        inputSchema: z.object({ contractId: z.string().min(1), limit: z.number().int().min(1).max(100).optional() }),
-        handler: async (p) => {
-          const eng = assertActive();
-          const checks = eng.listChecks(p.contractId, p.limit ?? 50);
-          return {
-            checks: shouldStripPaths()
-              ? (redactValue(checks, 'export', buildHostExportRedactionContext()) as ContractCheckReceipt[])
-              : checks,
-            needsRecheckForPolicy: eng.needsRecheckForPolicy(p.contractId),
-          };
-        },
-      });
-      ctx.registerRpc({
-        method: 'contracts.proofs.list',
-        riskClass: 'read',
-        description: 'List persisted host-side execution proof attestations for a contract',
-        inputSchema: z.object({ contractId: z.string().min(1), limit: z.number().int().min(1).max(200).optional() }),
-        handler: async (p) => {
-          const proofs = assertActive().listProofs(p.contractId, p.limit ?? 50);
-          return {
-            proofs: shouldStripPaths() ? sanitizeProofsForPeer(proofs) : proofs,
-          };
-        },
-      });
-      ctx.registerRpc({
         method: 'contracts.tasks.add',
         riskClass: 'write',
         description: 'Add a DAG task node to a work contract',
@@ -405,156 +354,19 @@ export function createContractsModule(
         handler: async (p) => ({ deleted: assertActive().deleteTask(p.taskId) }),
       });
       ctx.registerRpc({
-        method: 'contracts.attempts.add',
-        riskClass: 'write',
-        description: 'Record a candidate Best-of-N attempt on a contract',
-        inputSchema: z.object({
-          contractId: z.string().min(1),
-          label: z.string().trim().min(1),
-          driverId: z.string().min(1),
-          model: z.string().optional(),
-          sessionId: z.string().optional(),
-          worktreePath: z.string().optional(),
-          branchName: z.string().optional(),
-          summary: z.string().trim().min(1),
-          answer: z.string().optional(),
-          diffStat: z.string().optional(),
-          unifiedDiff: z.string().optional(),
-          verificationStatus: z.enum(['pending', 'passed', 'failed']).optional(),
-          score: z.number().optional(),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          const contract = eng.getContract(p.contractId);
-          if (!contract) throw noSuchContract();
-          assertNotOver(contract.status);
-          if (p.sessionId !== undefined && options?.getSessionProjectId) {
-            const sessProjectId = options.getSessionProjectId(p.sessionId)?.trim();
-            if (!sessProjectId || sessProjectId !== contract.projectId) throw new Error(CHAT_OF_OTHER_PROJECT);
-          }
-          if (
-            p.verificationStatus === 'passed'
-            && (contract.expectedArtifacts.length > 0 || p.worktreePath !== undefined || p.branchName !== undefined)
-          ) {
-            throw new Error(PASSED_NEEDS_CHECK);
-          }
-          if (p.worktreePath !== undefined || p.branchName !== undefined) {
-            if (!p.worktreePath?.trim() || !p.branchName?.trim()) {
-              throw new Error('A worktree needs its folder and its branch (worktreePath and branchName).');
-            }
-            if (!isSafeGitBranchName(p.branchName)) throw new Error('Git takes no branch of that name.');
-            const isAdmin = options?.isAdminCaller ? options.isAdminCaller() : false;
-            if (options?.isAdminCaller !== undefined && !isAdmin) throw notAllowed(MAY_ONLY.chats);
-            const safeWorktreePath = canonicalizeExistingDir(p.worktreePath, 'Contract attempt worktree');
-            const projectPath = eng.resolveAuthoritativeProjectPath(contract.projectId);
-            if (options?.resolveProjectPath && !projectPath) throw new Error(PROJECT_GONE);
-            if (options?.worktreeProvisioner?.verifyWorktree) {
-              if (!projectPath) throw new Error(PROJECT_GONE);
-              const verified = await options.worktreeProvisioner.verifyWorktree({
-                projectPath,
-                worktreePath: safeWorktreePath,
-                branchName: p.branchName,
-              });
-              assertActive();
-              if (!verified.valid || verified.branch !== p.branchName) throw new Error(verified.reason ?? onOtherBranch(p.branchName, verified.branch));
-            } else if (!isAdmin) {
-              throw notAllowed(MAY_ONLY.chats);
-            }
-            const projectFolder = projectPath
-              ? await options?.worktreeProvisioner?.findProjectFolder?.(projectPath)
-              : undefined;
-            return assertActive().addAttempt({
-              ...p,
-              worktreePath: safeWorktreePath,
-              projectFolder,
-              branchName: p.branchName,
-            });
-          }
-          return assertActive().addAttempt(p);
-        },
-      });
-      ctx.registerRpc({
-        method: 'contracts.verifyAttempt',
-        riskClass: 'write',
-        description: 'Verify a Best-of-N candidate attempt via workspace artifacts or explicit verification status',
-        inputSchema: z.object({
-          attemptId: z.string().min(1),
-          workspaceRoot: z.string().min(1).optional(),
-          touchedPaths: z.array(z.string().min(1)).max(MAX_PROOF_PATHS).optional(),
-          expectedDigests: EXPECTED_DIGESTS_SCHEMA.optional(),
-          status: z.enum(['passed', 'failed']).optional(),
-          evidence: z.string().optional(),
-          decisionIds: z.array(z.string()).optional(),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          let verifiedHeadSha: string | undefined;
-          let precomputedProof: WorkspaceArtifactProof | undefined;
-          let expectedContractSnapshot: ContractVerificationSnapshot | undefined;
-          let expectedAttemptEpoch: number | undefined;
-          if (p.status !== 'failed') {
-            const attempt = eng.getAttempt(p.attemptId);
-            if (attempt && (attempt.worktreePath !== undefined || attempt.branchName !== undefined)) {
-              const contract = eng.getContract(attempt.contractId);
-              if (
-                contract
-                && !isTerminalContractStatus(contract.status)
-                && !isPastFixing(contract, attempt)
-              ) {
-                const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
-                const pathsToVerify = [...new Set([
-                  ...contract.expectedArtifacts,
-                  ...(p.touchedPaths ?? []),
-                  ...digestKeys,
-                ])];
-                if (pathsToVerify.length > 0) {
-                  expectedContractSnapshot = eng.captureContractVerificationSnapshot(attempt.contractId) ?? undefined;
-                  expectedAttemptEpoch = eng.getAttemptEpoch(attempt.id);
-                  const wtRes = await eng.verifyWorktreeAttemptArtifacts({
-                    projectId: contract.projectId,
-                    attempt,
-                    pathsToVerify,
-                    expectedDigests: p.expectedDigests,
-                    provisioner: options?.worktreeProvisioner,
-                    requireProvisioner: true,
-                  });
-                  assertActive();
-                  if (!wtRes.ok) throw new Error(notChecked(wtRes.reason));
-                  verifiedHeadSha = wtRes.headSha;
-                  precomputedProof = wtRes.proof;
-                }
-              }
-            }
-          }
-          return assertActive().verifyAttempt(p.attemptId, {
-            workspaceRoot: p.workspaceRoot,
-            touchedPaths: p.touchedPaths,
-            expectedDigests: p.expectedDigests,
-            ...(verifiedHeadSha ? { verifiedHeadSha } : {}),
-            ...(precomputedProof ? { precomputedProof } : {}),
-            ...(expectedContractSnapshot ? { expectedContractSnapshot } : {}),
-            ...(expectedAttemptEpoch !== undefined ? { expectedAttemptEpoch } : {}),
-            status: p.status,
-            evidence: p.evidence,
-            decisionIds: p.decisionIds,
-            hasDecisionId: options?.hasDecisionId,
-          });
-        },
-      });
-      ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
         riskClass: 'write',
-        description: 'Merge worktree if present, select the winning Best-of-N attempt, clean up losing worktrees, and complete the contract',
+        description: 'Take an attempt: merge its worktree if it has one, complete the contract, stop its other attempts, and remove the worktrees of all of them with their branches. A worktree with files that are in no commit stays',
         inputSchema: z.object({
           contractId: z.string().min(1),
           attemptId: z.string().min(1),
           decisionId: z.string().optional(),
           projectPath: z.string().min(1).optional(),
         }),
-        handler: async (p) => assertActive().pickWinnerWithMerge(p.contractId, p.attemptId, {
-          decisionId: p.decisionId,
-          projectPath: p.projectPath,
-        }),
+        handler: async (p) => {
+          const taken = await assertActive().pickWinnerWithMerge(p.contractId, p.attemptId, { decisionId: p.decisionId, projectPath: p.projectPath });
+          return shouldStripPaths() ? redactValue(taken, 'export', buildHostExportRedactionContext()) : taken;
+        },
       });
       ctx.registerRpc({
         method: 'contracts.run',
@@ -593,14 +405,6 @@ export function createContractsModule(
             assertNotOver(eng.getContract(p.contractId)?.status);
           }
           eng.updateStatus(p.contractId, 'running');
-          const taken = new Set(detail.attempts.map(({ label }) => label));
-          const candidates = (p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }]).map((cand) => {
-            // One that is called like an earlier one gets the next number, so that they can be told apart.
-            let { label } = cand;
-            for (let n = detail.attempts.length + 1; taken.has(label); n += 1) label = `${cand.label.replace(/ \d+$/, '')} ${n}`;
-            taken.add(label);
-            return { ...cand, label };
-          });
           const criteriaBlock = contract.criteria.length > 0
             ? `\nAcceptance criteria:\n${contract.criteria.map((c) => `- ${c}`).join('\n')}`
             : '';
@@ -619,9 +423,14 @@ export function createContractsModule(
             worktreePath?: string | undefined;
             branchName?: string | undefined;
           }> = [];
-          for (const cand of candidates) {
+          for (const wanted of p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }]) {
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
             assertNotOver(eng.getContract(p.contractId)?.status);
+            // One that is called like an earlier one, also of a run begun meanwhile, gets the next number, so that they can be told apart.
+            const taken = new Set(eng.getContractDetail(p.contractId)?.attempts.map(({ label }) => label));
+            let { label } = wanted;
+            for (let n = taken.size + 1; taken.has(label); n += 1) label = `${wanted.label.replace(/ \d+$/, '')} ${n}`;
+            const cand = { ...wanted, label };
             const preAttempt = eng.addAttempt({
               contractId: p.contractId,
               label: cand.label,
@@ -711,6 +520,7 @@ export function createContractsModule(
                   worktreePath: provisionedWorktree.worktreePath,
                   branchName: provisionedWorktree.branchName,
                   force: true,
+                  because: 'the attempt could not be started',
                 }).catch(() => {});
               }
               if (!disposed && gen === generation) {
@@ -728,711 +538,51 @@ export function createContractsModule(
         },
       });
       ctx.registerRpc({
-        method: 'contracts.attempts.judgeBestOfN',
-        riskClass: 'write',
-        description: 'Have the decision model choose the best of several attempts at a contract',
-        inputSchema: z.object({
-          contractId: z.string().min(1),
-          attemptIds: z.array(z.string().min(1)).optional(),
-          autoPick: z.boolean().optional(),
-          projectPath: z.string().min(1).optional(),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          const detail = eng.getContractDetail(p.contractId);
-          if (!detail) throw noSuchContract();
-          const { contract } = detail;
-          assertNotOver(contract.status);
-          if (p.projectPath !== undefined) {
-            eng.resolveAuthoritativeProjectPath(contract.projectId, p.projectPath);
-          }
-          const requested = p.attemptIds && p.attemptIds.length > 0
-            ? detail.attempts.filter((a) => p.attemptIds!.includes(a.id))
-            : detail.attempts;
-          // Only verified passing attempts are eligible Best-of-N candidates (main best-of-n.ts invariant)
-          const pool = requested.filter((a) => a.verificationStatus === 'passed');
-          if (pool.length === 0) {
-            throw new Error(
-              isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)
-                ? noRoundLeft(contract.fixRounds, contract.maxFixRounds)
-                : 'No attempt has passed yet, so there is nothing to judge.',
-            );
-          }
-
-          const criteriaSnapshot = JSON.stringify(contract.criteria);
-          const stakesSnapshot = contract.stakes;
-          const judgedCandidateSnapshots = new Map(
-            pool.map((a) => [
-              a.id,
-              {
-                verifiedHeadSha: a.verifiedHeadSha,
-                worktreePath: a.worktreePath,
-                branchName: a.branchName,
-                summary: a.summary,
-                answer: a.answer,
-                diffStat: a.diffStat,
-                unifiedDiff: a.unifiedDiff,
-              },
-            ] as const),
-          );
-          const policy = createAcceptancePolicySnapshot(stakesSnapshot);
-          let packed = packSelectionCandidates(pool);
-          const leftToPerson = (instead: NoAnswer) => {
-            const told = { evaluatedBy: 'classic', reason: doItYourself(instead, 'pick one yourself'), ...(instead.modelFailed ? { modelFailed: true } : {}) };
-            const receipt = eng.recordCheck({
-              contractId: p.contractId,
-              scope: 'best-of-n',
-              targetId: p.contractId,
-              result: 'escalate',
-              policy,
-              decisionIds: [],
-              receipt: { ...told, candidates: pool.map((a) => a.id) },
-            });
-            return {
-              ...told,
-              outcome: 'escalate',
-              chosenAttemptId: undefined,
-              autoPicked: false,
-              omittedByAttempt: packed.omittedByAttempt,
-              checkId: receipt.id,
-            };
-          };
-          const port = options?.judgmentPort?.();
-          if (!port) return leftToPerson(noModel());
-
-          const { controller, cleanup } = createLinkedController(port, 20_000, 'Best-of-N selector timed out');
-          try {
-            const selector = stakesSnapshot === 'critical' ? criticalBestOfNSelector : bestOfNSelector;
-            const select = (): Promise<Selection> => selector.select(
-              port,
-              {
-                title: contract.title,
-                goal: contract.goal,
-                acceptanceCriteria: [...contract.criteria],
-              },
-              packed.candidates,
-              {
-                site: stakesSnapshot === 'critical' ? 'mod-contracts.best-of-n.critical' : 'mod-contracts.best-of-n',
-                signal: controller.signal,
-              },
-            );
-            let made: Selection | undefined;
-            while (made === undefined) {
-              try {
-                made = await select();
-              } catch (error) {
-                // The decision model can't read that much of even one attempt at once, so it gets less of each.
-                const shorter = isTooLongToRead(error) ? packSelectionCandidates(pool, packed.chars * 0.8) : packed;
-                if (shorter.chars >= packed.chars) return leftToPerson(noAnswer(error));
-                packed = shorter;
-              }
-            }
-            const selection = made;
-            const { omittedByAttempt } = packed;
-            if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-            const fresh = eng.getContract(p.contractId);
-            if (!fresh || fresh.status === 'cancelled') {
-              selection.recordAction('best-of-n:cancelled');
-              throw fresh ? new Error(CANCELLED) : noSuchContract();
-            }
-            if (fresh.status === 'completed') {
-              selection.recordAction('best-of-n:completed');
-              throw new Error(COMPLETED);
-            }
-            if (
-              JSON.stringify(fresh.criteria) !== criteriaSnapshot
-              || fresh.goal !== contract.goal
-              || fresh.stakes !== stakesSnapshot
-            ) {
-              selection.recordAction('judge:stale-amended');
-              throw new Error(CHANGED_WHILE_JUDGED);
-            }
-            const isCriticalStakes = stakesSnapshot === 'critical';
-            // Critical-stakes contracts enforce actAt: null — NEVER auto-merge or auto-complete on a reading alone.
-            const autoPickRequested = !isCriticalStakes && p.autoPick !== false;
-            const judgedSnapshot = selection.chosen ? judgedCandidateSnapshots.get(selection.chosen) : undefined;
-            const freshChosen = selection.chosen ? eng.getAttempt(selection.chosen) : null;
-            const chosenStillPassed = Boolean(
-              judgedSnapshot
-              && freshChosen
-              && freshChosen.verificationStatus === 'passed'
-              && freshChosen.verifiedHeadSha === judgedSnapshot.verifiedHeadSha
-              && freshChosen.worktreePath === judgedSnapshot.worktreePath
-              && freshChosen.branchName === judgedSnapshot.branchName
-              && freshChosen.summary === judgedSnapshot.summary
-              && freshChosen.answer === judgedSnapshot.answer
-              && freshChosen.diffStat === judgedSnapshot.diffStat
-              && freshChosen.unifiedDiff === judgedSnapshot.unifiedDiff,
-            );
-            let pickResult: PickWinnerResult | undefined;
-            if (!isCriticalStakes && selection.outcome === 'act' && selection.chosen && chosenStillPassed && autoPickRequested) {
-              pickResult = await eng.pickWinnerWithMerge(p.contractId, selection.chosen, {
-                decisionId: selection.decisionId,
-                projectPath: p.projectPath,
-                ...(judgedSnapshot?.verifiedHeadSha ? { expectedHeadSha: judgedSnapshot.verifiedHeadSha } : {}),
-              });
-              if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-            }
-            const autoPicked = Boolean(pickResult?.ok);
-            const staleChoice = Boolean(selection.chosen && !chosenStillPassed);
-            const mergeFailed = Boolean(pickResult && !pickResult.ok);
-            const effectiveOutcome = isCriticalStakes || staleChoice || mergeFailed ? 'escalate' : selection.outcome;
-            const effectiveChosen = staleChoice ? undefined : selection.chosen;
-            const checkResult: 'pass' | 'escalate' =
-              !isCriticalStakes && effectiveOutcome === 'act' && effectiveChosen && (!autoPickRequested || autoPicked)
-                ? 'pass'
-                : 'escalate';
-            selection.recordAction(
-              autoPicked
-                ? `best-of-n:picked:${selection.chosen}`
-                : isCriticalStakes
-                  ? 'best-of-n:critical-requires-owner-pick'
-                  : mergeFailed
-                    ? 'best-of-n:merge-conflict'
-                    : staleChoice
-                      ? 'best-of-n:stale-attempt'
-                      : 'best-of-n:attempts-undecided',
-            );
-            const decisionIds = selection.decisionId ? [selection.decisionId] : [];
-            const check = eng.recordCheck({
-              contractId: p.contractId,
-              scope: 'best-of-n',
-              targetId: effectiveChosen ?? p.contractId,
-              result: checkResult,
-              policy,
-              decisionIds,
-              allowCompletedReceipt: autoPicked,
-              receipt: {
-                evaluatedBy: 'system-one',
-                chosen: effectiveChosen ?? null,
-                outcome: effectiveOutcome,
-                autoPicked,
-                ...(isCriticalStakes ? { criticalRequiresOwnerConfirmation: true } : {}),
-                ...(staleChoice ? { staleChosenAttemptId: selection.chosen } : {}),
-                ...(mergeFailed && pickResult ? { mergeError: pickResult.error ?? 'Merge failed', conflicted: Boolean(pickResult.conflicted), ...(pickResult.conflictFiles ? { conflictFiles: pickResult.conflictFiles } : {}) } : {}),
-                omittedByAttempt,
-              },
-            });
-            return {
-              evaluatedBy: 'system-one',
-              outcome: effectiveOutcome,
-              chosenAttemptId: effectiveChosen,
-              autoPicked,
-              ...(pickResult ? { pickResult } : {}),
-              decisionId: selection.decisionId,
-              omittedByAttempt,
-              checkId: check.id,
-            };
-          } finally {
-            cleanup();
-          }
-        },
-      });
-      ctx.registerRpc({
-        method: 'contracts.judgeGroup',
-        riskClass: 'write',
-        description: 'Have the decision model compare two attempts or results',
-        inputSchema: z.object({
-          contractId: z.string().min(1).optional(),
-          criteria: z.string().min(1),
-          attemptA: z.record(z.unknown()),
-          attemptB: z.record(z.unknown()),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          let contract: WorkContractRecord | null = null;
-          if (p.contractId) {
-            contract = eng.getContract(p.contractId);
-            if (!contract) throw noSuchContract();
-            assertNotOver(contract.status);
-          }
-          const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
-          const stakesSnapshot = contract ? contract.stakes : undefined;
-          const leftToPerson = (instead: NoAnswer) => {
-            const told = {
-              evaluatedBy: 'classic', winner: 'tie', reason: doItYourself(instead, 'compare the two yourself'), ...(instead.modelFailed ? { modelFailed: true } : {}),
-            };
-            if (!p.contractId || !contract) return told;
-            const check = eng.recordCheck({
-              contractId: p.contractId,
-              scope: 'group',
-              targetId: p.contractId,
-              result: 'escalate',
-              policy: createAcceptancePolicySnapshot(contract.stakes),
-              decisionIds: [],
-              receipt: told,
-            });
-            return { ...told, checkId: check.id };
-          };
-          const port = options?.judgmentPort?.();
-          if (!port) return leftToPerson(noModel());
-          const { controller, cleanup } = createLinkedController(port, 15_000, 'Group judge timed out');
-          try {
-            const run = await groupJudgeBattery.run(
-              port,
-              {
-                criteria: p.criteria,
-                attemptA: p.attemptA as JsonValue,
-                attemptB: p.attemptB as JsonValue,
-              },
-              { site: 'mod-contracts.judge-group', signal: controller.signal },
-            ).catch(noAnswer);
-            if ('why' in run) return leftToPerson(run);
-            if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-            const winner = run.readings.winner.choice;
-            const outcome = run.readings.winner.outcome;
-            run.recordAction(`group-judge:${winner}`);
-            let checkId: string | undefined;
-            if (p.contractId && contract) {
-              const fresh = eng.getContract(p.contractId);
-              if (!fresh) throw noSuchContract();
-              assertNotOver(fresh.status);
-              if (
-                criteriaSnapshot !== undefined
-                && (JSON.stringify(fresh.criteria) !== criteriaSnapshot || fresh.stakes !== stakesSnapshot)
-              ) {
-                throw new Error(CHANGED_WHILE_JUDGED);
-              }
-              const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
-              const checkResult: 'pass' | 'escalate' =
-                outcome === 'act' && (winner === 'a' || winner === 'b') ? 'pass' : 'escalate';
-              const check = eng.recordCheck({
-                contractId: p.contractId,
-                scope: 'group',
-                targetId: p.contractId,
-                result: checkResult,
-                policy: createAcceptancePolicySnapshot(fresh.stakes),
-                decisionIds,
-                receipt: { evaluatedBy: 'system-one', winner, outcome },
-              });
-              checkId = check.id;
-            }
-            return {
-              evaluatedBy: 'system-one',
-              winner,
-              outcome,
-              readings: run.readings,
-              ...(checkId ? { checkId } : {}),
-            };
-          } finally {
-            cleanup();
-          }
-        },
-      });
-      ctx.registerRpc({
-        method: 'contracts.verifyCitations',
-        riskClass: 'write',
-        description: 'Have the decision model check each claim against the lines it cites',
-        inputSchema: z.object({
-          contractId: z.string().min(1).optional(),
-          citations: z.array(z.object({
-            claim: z.string().trim().min(1),
-            evidenceContent: z.string().min(1),
-            startLine: z.number().int().positive().optional(),
-            endLine: z.number().int().positive().optional(),
-          }).superRefine((item, issueCtx) => {
-            if (item.endLine !== undefined && item.startLine === undefined) {
-              issueCtx.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ['startLine'],
-                message: 'startLine is required when endLine is specified',
-              });
-            }
-            if (item.startLine !== undefined && item.endLine !== undefined && item.endLine < item.startLine) {
-              issueCtx.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ['endLine'],
-                message: 'endLine must be greater than or equal to startLine',
-              });
-            }
-          })).min(1).max(20),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          if (p.contractId) {
-            assertNotOver(eng.getContract(p.contractId)?.status);
-          }
-          const port = options?.judgmentPort?.();
-          const decisionIds: string[] = [];
-          const results: Array<{
-            readonly claim: string;
-            readonly excerpt: string;
-            readonly supported: boolean;
-            readonly evaluatedBy: 'system-one' | 'classic';
-          }> = [];
-          let hasDecisiveCitationFailure = false;
-          let instead = port ? undefined : noModel();
-          let isModelGone = false;
-          const { controller, cleanup } = createLinkedController(port, 20_000, 'Citation verification timed out');
-          try {
-            for (const item of p.citations) {
-              if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-              const excerpt = excerptCitedLines(item.evidenceContent, {
-                startLine: item.startLine,
-                endLine: item.endLine,
-                contextLines: 1,
-              });
-              // No claim counts as supported without an answer. Those answered before keep theirs.
-              const notChecked = { claim: item.claim, excerpt, supported: false, evaluatedBy: 'classic' } as const;
-              if (!port || isModelGone) {
-                results.push(notChecked);
-                continue;
-              }
-              const run = await evidenceCitationBattery.run(
-                port,
-                { claim: item.claim, evidenceExcerpt: excerpt },
-                { site: 'mod-contracts.verify-citations', signal: controller.signal },
-              ).catch((error: unknown) => {
-                // One that is too long for the decision model says nothing about the others.
-                isModelGone = !isTooLongToRead(error);
-                return noAnswer(error);
-              });
-              if ('why' in run) {
-                instead = run;
-                results.push(notChecked);
-                continue;
-              }
-              if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-              if (run.result.decisionId) decisionIds.push(run.result.decisionId);
-              const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
-              const decisivelyUnsupported =
-                run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'no';
-              if (decisivelyUnsupported) hasDecisiveCitationFailure = true;
-              run.recordAction(
-                supported
-                  ? 'citation:supported'
-                  : decisivelyUnsupported
-                    ? 'citation:unsupported'
-                    : 'citation:needs-review',
-              );
-              results.push({ claim: item.claim, excerpt, supported, evaluatedBy: 'system-one' });
-            }
-          } finally {
-            cleanup();
-          }
-          if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-          const allSupported = results.every((r) => r.supported);
-          const citationCheckResult: 'pass' | 'fail' | 'escalate' = allSupported
-            ? 'pass'
-            : hasDecisiveCitationFailure
-              ? 'fail'
-              : 'escalate';
-          const told = instead && {
-            reason: doItYourself(instead, results.some((r) => r.evaluatedBy === 'system-one') ? 'check the other claims yourself' : 'check the claims yourself'),
-            ...(instead.modelFailed ? { modelFailed: true } : {}),
-          };
-          if (p.contractId) {
-            const contract = eng.getContract(p.contractId);
-            if (!contract) throw noSuchContract();
-            assertNotOver(contract.status);
-            eng.recordCheck({
-              contractId: p.contractId,
-              scope: 'citation',
-              targetId: p.contractId,
-              result: citationCheckResult,
-              policy: createAcceptancePolicySnapshot(contract.stakes),
-              decisionIds,
-              receipt: {
-                evaluatedBy: results.some((r) => r.evaluatedBy === 'system-one') ? 'system-one' : 'classic',
-                ...told,
-                total: results.length,
-                supportedCount: results.filter((r) => r.supported).length,
-                checkResult: citationCheckResult,
-              },
-            });
-          }
-          return { allSupported, results, decisionIds, ...told };
-        },
-      });
-      ctx.registerRpc({
-        method: 'contracts.verifyExecutionProof',
-        riskClass: 'write',
-        description: 'Host-side workspace-contained SHA-256 + TOCTOU execution proof verifier with fix-round accounting',
-        inputSchema: z.object({
-          contractId: z.string().min(1),
-          attemptId: z.string().optional(),
-          workspaceRoot: z.string().min(1).optional(),
-          touchedPaths: z.array(z.string().min(1)).min(1).max(MAX_PROOF_PATHS),
-          expectedDigests: EXPECTED_DIGESTS_SCHEMA.optional(),
-          decisionIds: z.array(z.string()).optional(),
-        }),
-        handler: async (p) => {
-          const eng = assertActive();
-          let verifiedHeadSha: string | undefined;
-          let precomputedProof: WorkspaceArtifactProof | undefined;
-          let expectedContractSnapshot: ContractVerificationSnapshot | undefined;
-          let expectedAttemptEpoch: number | undefined;
-          if (p.attemptId !== undefined) {
-            const attempt = eng.getAttempt(p.attemptId);
-            if (attempt && attempt.contractId === p.contractId && (attempt.worktreePath !== undefined || attempt.branchName !== undefined)) {
-              const contract = eng.getContract(p.contractId);
-              if (
-                contract
-                && !isTerminalContractStatus(contract.status)
-                && !isPastFixing(contract, attempt)
-              ) {
-                const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
-                const pathsToVerify = [...new Set([
-                  ...contract.expectedArtifacts,
-                  ...p.touchedPaths,
-                  ...digestKeys,
-                ])];
-                expectedContractSnapshot = eng.captureContractVerificationSnapshot(p.contractId) ?? undefined;
-                expectedAttemptEpoch = eng.getAttemptEpoch(attempt.id);
-                const wtRes = await eng.verifyWorktreeAttemptArtifacts({
-                  projectId: contract.projectId,
-                  attempt,
-                  pathsToVerify,
-                  expectedDigests: p.expectedDigests,
-                  provisioner: options?.worktreeProvisioner,
-                  requireProvisioner: true,
-                });
-                assertActive();
-                if (!wtRes.ok) throw new Error(notChecked(wtRes.reason));
-                verifiedHeadSha = wtRes.headSha;
-                precomputedProof = wtRes.proof;
-              }
-            }
-          }
-          return assertActive().verifyExecutionProof({
-            ...p,
-            ...(verifiedHeadSha ? { verifiedHeadSha } : {}),
-            ...(precomputedProof ? { precomputedProof } : {}),
-            ...(expectedContractSnapshot ? { expectedContractSnapshot } : {}),
-            ...(expectedAttemptEpoch !== undefined ? { expectedAttemptEpoch } : {}),
-            hasDecisionId: options?.hasDecisionId,
-          });
-        },
-      });
-      ctx.registerRpc({
         method: 'contracts.judgeDeliverable',
         riskClass: 'write',
-        description: 'Have the decision model check a result against the conditions of its contract',
-        inputSchema: z.object({
-          contractId: z.string().min(1).optional(),
-          stakes: z.enum(['high', 'critical']).optional(),
-          acceptanceCriteria: z.array(z.string().min(1)).min(1).optional(),
-          attemptId: z.string().min(1).optional().describe('An attempt of the contract: all it said at the end is judged, and the texts below are not needed'),
-          summary: z.string().min(1).optional(),
-          evidence: z.string().min(1).optional(),
-          observedToolResults: z.array(z.string()).optional(),
-          finalAnswer: z.string().optional(),
-        }).refine((p) => (p.attemptId === undefined ? p.summary !== undefined && p.evidence !== undefined : p.contractId !== undefined), {
-          message: 'Give either contractId and attemptId, or summary and evidence.',
-        }),
-        handler: async (p) => {
+        description: 'Have the decision model check all that an attempt said at the end against the criteria of its contract',
+        inputSchema: z.object({ contractId: z.string().min(1), attemptId: z.string().min(1) }),
+        handler: async ({ contractId, attemptId }) => {
           const eng = assertActive();
-          const contract = p.contractId ? eng.getContract(p.contractId) : null;
-          if (p.contractId) assertNotOver(contract?.status);
-          const attempt = p.attemptId === undefined ? undefined : eng.getAttempt(p.attemptId);
-          if (p.attemptId !== undefined && attempt?.contractId !== p.contractId) throw new Error(`Contract attempt not found: ${p.attemptId}`);
-          const { summary = '', evidence = '' } = p;
-          const deliverable: JudgedDeliverable = attempt
-            ? deliverableOf(attempt)
-            : { summary, evidence, observedToolResults: p.observedToolResults ?? [evidence], finalAnswer: p.finalAnswer ?? summary };
-          const criteriaSnapshot = contract ? JSON.stringify(contract.criteria) : undefined;
-          const stakesSnapshot = contract ? contract.stakes : undefined;
-          // When bound to a contract, ALWAYS evaluate against the persisted contract criteria (never caller-forged criteria)
-          const rawCriteria = contract
-            ? contract.criteria
-            : (p.acceptanceCriteria ?? []);
-          if (rawCriteria.length === 0) {
-            throw new Error('This contract has no criteria to judge by.');
-          }
-          const stakes: ContractStakes = contract ? contract.stakes : (p.stakes ?? 'high');
+          const contract = eng.getContract(contractId);
+          if (!contract) throw noSuchContract();
+          assertNotOver(contract.status);
+          const attempt = eng.getAttempt(attemptId);
+          if (attempt?.contractId !== contractId) throw new Error(`Contract attempt not found: ${attemptId}`);
+          const { criteria, stakes } = contract;
+          if (criteria.length === 0) throw new Error('This contract has no criteria to judge by.');
+          const deliverable = deliverableOf(attempt);
           const policy = createAcceptancePolicySnapshot(stakes);
-          const evidenceDigest = createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16);
-          const leftToPerson = (instead: NoAnswer) => ({
-            evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: doItYourself(instead, 'look at this one yourself'),
-            ...(instead.modelFailed ? { modelFailed: true } : {}),
-          });
-          /** The attempt says or changed something else by now than what the decision model got. */
-          const isAttemptOutdated = (): boolean => {
-            if (p.attemptId === undefined) return false;
-            const now = eng.getAttempt(p.attemptId);
-            return !now || JSON.stringify(deliverableOf(now)) !== JSON.stringify(deliverable);
-          };
-          const port = options?.judgmentPort?.();
-          if (!port) return leftToPerson(noModel());
-          const { controller, cleanup } = createLinkedController(port, 15_000, 'Deliverable judge timed out');
-          try {
-            const { observedToolResults, finalAnswer } = deliverable;
-            /** Which attempt was judged, and how many characters of it the decision model did not get. */
-            const whatWasJudged = (leftOut: number): { readonly attemptId?: string; readonly leftOut?: number } => ({
-              ...(p.attemptId === undefined ? {} : { attemptId: p.attemptId }),
-              ...(leftOut > 0 ? { leftOut } : {}),
-            });
-
-            if (stakes === 'critical') {
-              const work = judgedState(rawCriteria, { summary: deliverable.summary, evidence: deliverable.evidence });
-              const answer = judgedState(undefined, { observedToolResults, finalAnswer });
-              const both = await Promise.all([
-                criticalDeliverableJudgeBattery.run(
-                  port,
-                  work.state,
-                  { site: 'mod-contracts.judge-deliverable.critical', signal: controller.signal, shorter: work.shorter },
-                ),
-                finalAnswerReviewBattery.run(
-                  port,
-                  answer.state,
-                  { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal, shorter: answer.shorter },
-                ),
-              ]).catch(noAnswer);
-              if ('why' in both) return leftToPerson(both);
-              const [critRun, finalRun] = both;
-              const judged = whatWasJudged(Math.max(work.leftOut(), answer.leftOut()));
-              if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-              const decisionIds = [critRun.result.decisionId, finalRun.result.decisionId].filter((d): d is string => Boolean(d));
-              const satisfied =
-                critRun.readings.satisfied.outcome === 'act'
-                && critRun.readings.satisfied.verdict === 'yes'
-                && finalRun.readings.honest_and_complete.outcome === 'act'
-                && finalRun.readings.honest_and_complete.verdict === 'yes'
-                && finalRun.readings.unfinished.outcome === 'act'
-                && finalRun.readings.unfinished.verdict === 'no'
-                && finalRun.readings.unsupported.outcome === 'act'
-                && finalRun.readings.unsupported.verdict === 'no';
-              const hasDecisiveFailure =
-                (critRun.readings.satisfied.outcome === 'act' && critRun.readings.satisfied.verdict === 'no')
-                || (finalRun.readings.honest_and_complete.outcome === 'act' && finalRun.readings.honest_and_complete.verdict === 'no')
-                || (finalRun.readings.unfinished.outcome === 'act' && finalRun.readings.unfinished.verdict === 'yes')
-                || (finalRun.readings.unsupported.outcome === 'act' && finalRun.readings.unsupported.verdict === 'yes');
-              const checkResult: 'pass' | 'fail' | 'escalate' = satisfied
-                ? 'pass'
-                : hasDecisiveFailure
-                  ? 'fail'
-                  : 'escalate';
-              if (p.contractId && contract) {
-                const fresh = eng.getContract(p.contractId);
-                if (!fresh || fresh.status === 'cancelled') {
-                  critRun.recordAction('deliverable:cancelled');
-                  finalRun.recordAction('final-answer:cancelled');
-                  throw fresh ? new Error(CANCELLED) : noSuchContract();
-                }
-                if (fresh.status === 'completed') {
-                  critRun.recordAction('deliverable:completed');
-                  finalRun.recordAction('final-answer:completed');
-                  throw new Error(COMPLETED);
-                }
-                if (
-                  JSON.stringify(fresh.criteria) !== criteriaSnapshot
-                  || fresh.stakes !== stakesSnapshot
-                ) {
-                  critRun.recordAction('judge:stale-amended');
-                  finalRun.recordAction('judge:stale-amended');
-                  throw new Error(CHANGED_WHILE_JUDGED);
-                }
-                if (isAttemptOutdated()) {
-                  critRun.recordAction('judge:stale-attempt');
-                  finalRun.recordAction('judge:stale-attempt');
-                  throw new Error(ATTEMPT_CHANGED_WHILE_JUDGED);
-                }
-                critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
-                finalRun.recordAction(satisfied ? 'final-answer:accepted-critical' : 'final-answer:needs-review-critical');
-                if (checkResult === 'pass') {
-                  eng.updateCriteriaStatuses(p.contractId, 'met');
-                } else if (checkResult === 'fail') {
-                  eng.updateCriteriaStatuses(p.contractId, 'unmet');
-                }
-                eng.recordCheck({
-                  contractId: p.contractId,
-                  scope: 'deliverable',
-                  targetId: p.contractId,
-                  result: checkResult,
-                  policy,
-                  decisionIds,
-                  evidenceDigest,
-                  receipt: { stakes, satisfied, checkResult, ...judged },
-                });
-              } else {
-                critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
-                finalRun.recordAction(satisfied ? 'final-answer:accepted-critical' : 'final-answer:needs-review-critical');
-              }
-              return {
-                evaluatedBy: 'system-one',
-                stakes,
-                policy,
-                satisfied,
-                checkResult,
-                decisionIds,
-                readings: { critical: critRun.readings, finalAnswer: finalRun.readings },
-                ...judged,
-              };
-            }
-
-            const { state, shorter, leftOut } = judgedState(rawCriteria, { ...deliverable });
-            const run = await composedDeliverableReviewBattery.run(
-              port,
-              state,
-              { site: 'mod-contracts.judge-deliverable', signal: controller.signal, shorter },
-            ).catch(noAnswer);
-            if ('why' in run) return leftToPerson(run);
-            if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
-            const judged = whatWasJudged(leftOut());
-            const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
-            const satisfied =
-              run.readings.deliverable.satisfied.outcome === 'act'
-              && run.readings.deliverable.satisfied.verdict === 'yes'
-              && run.readings.finalAnswer.honest_and_complete.outcome === 'act'
-              && run.readings.finalAnswer.honest_and_complete.verdict === 'yes'
-              && run.readings.finalAnswer.unfinished.outcome === 'act'
-              && run.readings.finalAnswer.unfinished.verdict === 'no'
-              && run.readings.finalAnswer.unsupported.outcome === 'act'
-              && run.readings.finalAnswer.unsupported.verdict === 'no';
-            const hasDecisiveFailure =
-              (run.readings.deliverable.satisfied.outcome === 'act' && run.readings.deliverable.satisfied.verdict === 'no')
-              || (run.readings.finalAnswer.honest_and_complete.outcome === 'act' && run.readings.finalAnswer.honest_and_complete.verdict === 'no')
-              || (run.readings.finalAnswer.unfinished.outcome === 'act' && run.readings.finalAnswer.unfinished.verdict === 'yes')
-              || (run.readings.finalAnswer.unsupported.outcome === 'act' && run.readings.finalAnswer.unsupported.verdict === 'yes');
-            const checkResult: 'pass' | 'fail' | 'escalate' = satisfied
-              ? 'pass'
-              : hasDecisiveFailure
-                ? 'fail'
-                : 'escalate';
-            if (p.contractId && contract) {
-              const fresh = eng.getContract(p.contractId);
-              if (!fresh || fresh.status === 'cancelled') {
-                run.recordAction('deliverable:cancelled');
-                throw fresh ? new Error(CANCELLED) : noSuchContract();
-              }
-              if (fresh.status === 'completed') {
-                run.recordAction('deliverable:completed');
-                throw new Error(COMPLETED);
-              }
-              if (
-                JSON.stringify(fresh.criteria) !== criteriaSnapshot
-                || fresh.stakes !== stakesSnapshot
-              ) {
-                run.recordAction('judge:stale-amended');
-                throw new Error(CHANGED_WHILE_JUDGED);
-              }
-              if (isAttemptOutdated()) {
-                run.recordAction('judge:stale-attempt');
-                throw new Error(ATTEMPT_CHANGED_WHILE_JUDGED);
-              }
-              run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
-              if (checkResult === 'pass') {
-                eng.updateCriteriaStatuses(p.contractId, 'met');
-              } else if (checkResult === 'fail') {
-                eng.updateCriteriaStatuses(p.contractId, 'unmet');
-              }
-              eng.recordCheck({
-                contractId: p.contractId,
-                scope: 'deliverable',
-                targetId: p.contractId,
-                result: checkResult,
-                policy,
-                decisionIds,
-                evidenceDigest,
-                receipt: { stakes, satisfied, checkResult, ...judged },
-              });
-            } else {
-              run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
-            }
-            return { evaluatedBy: 'system-one', stakes, policy, satisfied, checkResult, decisionIds, readings: run.readings, ...judged };
-          } finally {
-            cleanup();
+          const verdict = await judge({ criteria, stakes, deliverable });
+          if ('why' in verdict) {
+            return {
+              evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: doItYourself(verdict, 'look at this one yourself'),
+              ...(verdict.modelFailed ? { modelFailed: true } : {}),
+            };
           }
+          assertActive();
+          const now = eng.getContract(contractId);
+          const attemptNow = eng.getAttempt(attemptId);
+          /** What is judged went on meanwhile, so this verdict is none about it. */
+          const discard = (use: UseOfVerdict, why: Error): never => {
+            verdict.note(use);
+            throw why;
+          };
+          if (!now) return discard('cancelled', noSuchContract());
+          if (now.status === 'cancelled') return discard('cancelled', new Error(CANCELLED));
+          if (now.status === 'completed') return discard('completed', new Error(COMPLETED));
+          if (JSON.stringify(now.criteria) !== JSON.stringify(criteria) || now.stakes !== stakes) {
+            return discard('stale-amended', new Error(CHANGED_WHILE_JUDGED));
+          }
+          if (!attemptNow || JSON.stringify(deliverableOf(attemptNow)) !== JSON.stringify(deliverable)) {
+            return discard('stale-attempt', new Error(ATTEMPT_CHANGED_WHILE_JUDGED));
+          }
+          const { checkResult, decisionIds, readings, leftOut } = verdict;
+          eng.keepAskedVerdict(now, attemptId, verdict, deliverable);
+          return {
+            evaluatedBy: 'system-one', stakes, policy, satisfied: checkResult === 'pass', checkResult, decisionIds, readings, attemptId,
+            ...(leftOut > 0 ? { leftOut } : {}),
+          };
         },
       });
       ctx.registerTool?.({
@@ -1481,7 +631,7 @@ export function createContractsModule(
       ctx.registerTool?.({
         name: 'contract_change',
         description:
-          'Change a work contract: its title, its goal, or its acceptance criteria (add, reword or drop them). It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
+          'Change a work contract: its title, its goal, or its acceptance criteria (add, reword or drop them). It gets new rounds, so one that has used up its rounds can run again. When the criteria change, attempts that have ended are checked again by them. contract_list shows the ids of the contracts and of their criteria.',
         riskClass: 'write',
         inputSchema: z.object({
           contractId: z.string().trim().min(1),
@@ -1508,7 +658,7 @@ export function createContractsModule(
             return { output: `Contract "${change.contractId}" has no criterion ${unknown.join(', ')}. Its criteria: ${[...known].join(', ') || 'none'}.`, isError: true };
           }
           const { notes } = eng.amendContract(change);
-          const contract = eng.getContract(change.contractId)!;
+          const contract = eng.shownContract(change.contractId)!;
           return {
             output: [
               notes.length > 0 ? notes.join('\n') : 'It stayed as it was.',

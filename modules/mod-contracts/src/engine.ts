@@ -1,36 +1,32 @@
 import type { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { canGoOn } from './attempt-resume.ts';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
-  changedFinalAcceptancePolicy,
   createAcceptancePolicySnapshot,
   type AcceptancePolicySnapshot,
   type ContractStakes,
   type WorkspaceArtifactProof,
 } from './evidence.ts';
-import {
-  attemptWorkFolder,
-  canonicalizeExistingDir,
-  resolveRequireOsContainment,
-} from './git-helpers.ts';
+import { canonicalizeExistingDir, resolveRequireOsContainment } from './git-helpers.ts';
 import { ContractAttemptStore } from './engine-attempts.ts';
 import { settleContract } from './budget.ts';
 import { refusedResult, type RefusedResult } from './refusal.ts';
+import { CHECK_AFTER, useOf, type JudgeWork, type Verdict } from './judge.ts';
+import type { JudgedDeliverable } from './judge-input.ts';
 import {
   isFixRoundBudgetExhausted,
   isPastFixing,
   isTerminalContractStatus,
+  LAUNCHING_ATTEMPT,
   rowToContract,
   safeParseJson,
-  StaleVerificationError,
   toStructuredCriteria,
   type AttemptPatch,
   type BufferedPostTurn,
-  type BufferedSessionPatch,
   type ContractAmendmentRecord,
   type ContractAttemptRecord,
   type ContractAttemptSessions,
@@ -45,35 +41,28 @@ import {
   type ContractVerificationSnapshot,
   type ContractWorktreeProvisioner,
   type OpenAttempt,
-  type PendingSessionAttemptPatch,
   type PickWinnerResult,
   type RawContractRow,
   type StructuredCriterion,
-  type VerifyAttemptOptions,
-  type VerifyAttemptResult,
   type WorkContractRecord,
 } from './types.ts';
-import {
-  onPostTurnImpl,
-  pickWinnerImpl,
-  pickWinnerWithMergeImpl,
-  verifyAttemptImpl,
-  verifyExecutionProofImpl,
-  verifyManagedWorktreeStateImpl,
-  verifyWorktreeAttemptArtifactsImpl,
-  type ContractVerificationHost,
-} from './verification.ts';
+import { checkAgainImpl, onPostTurnImpl, pickWinnerWithMergeImpl, type ContractVerificationHost } from './verification.ts';
 import { assertInOrder } from './task-order.ts';
-import { assertNotOver, CHANGED_WHILE_CHECKED, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
+import { assertNotOver, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
+
+/** A check reads a whole worktree and asks the decision model. */
+const CHECKED_AT_ONCE = 4;
 
 export class ContractEngine {
-  private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
   private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
   private readonly attempts: ContractAttemptStore;
   private generation = 0;
   private readonly inFlightWinnerPicks = new Map<string, Promise<void>>();
   private readonly attemptMutationEpoch = new Map<string, number>();
+  /** The checks of each attempt, one after the other. */
   private readonly attemptWorkQueues = new Map<string, Promise<unknown>>();
+  /** The attempts that wait to be checked again. */
+  private readonly toCheck = new Set<string>();
   private readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   private readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   private readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
@@ -85,8 +74,11 @@ export class ContractEngine {
   onChanged: ((contractId: string) => void) | undefined;
   private readonly changedContracts = new Set<string>();
 
-  /** The result of an attempt was refused. */
-  onRefused: ((refused: RefusedResult) => void) | undefined;
+  /** Something to say in the chat of an attempt: its result was refused, or could not be judged. */
+  onNote: ((sessionId: string, note: string) => void) | undefined;
+
+  /** Has the decision model judge some work. */
+  judge: JudgeWork | undefined;
 
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
     this.attemptSessions = options?.attemptSessions;
@@ -101,7 +93,6 @@ export class ContractEngine {
       this.db,
       this.getSessionProjectId,
       (input) => this.onPostTurn(input),
-      this.pendingSessionPatches,
       this.pendingPostTurns,
     );
   }
@@ -182,7 +173,8 @@ export class ContractEngine {
 
   /** The contracts from the one changed last on, page by page. */
   listContracts(wanted: Parameters<typeof contractsPage>[1]): ListPage<WorkContractRecord> {
-    return contractsPage(this.db, wanted);
+    const { items, nextCursor } = contractsPage(this.db, wanted);
+    return { items: items.map((contract) => this.withChecks(contract)), nextCursor };
   }
 
   /** A contract by itself, for whoever doesn't need its tasks, attempts and checks. */
@@ -194,15 +186,31 @@ export class ContractEngine {
   /** The attempts of a contract from the oldest on, page by page. */
   listAttempts(contractId: string, cursor: string): ListPage<ContractAttemptRecord> {
     const { items, nextCursor } = attemptsPage(this.db, contractId, cursor);
-    return { items: this.withPauses(items), nextCursor };
+    return { items: this.asTheyStand(items), nextCursor };
   }
 
-  private withPauses(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
-    return attempts.map((attempt) => (
-      attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId)
-        ? { ...attempt, isPaused: true as const }
-        : attempt
-    ));
+  /** What is only known while GoodVibes runs: whether one without a verdict is paused, or is being checked. */
+  private asTheyStand(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
+    return attempts.map((attempt) => {
+      if (attempt.verificationStatus !== 'pending') return attempt;
+      if (this.isBeingChecked(attempt.id)) return { ...attempt, isChecking: true as const };
+      return attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId) ? { ...attempt, isPaused: true as const } : attempt;
+    });
+  }
+
+  /** A contract is called running only while an attempt is at work, not when all that are open are being checked. */
+  private withChecks(contract: WorkContractRecord): WorkContractRecord {
+    if (contract.status !== 'running' || (this.toCheck.size === 0 && this.attemptWorkQueues.size === 0)) return contract;
+    const open = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM mod_contract_attempts WHERE contract_id = ? AND verification_status = 'pending' AND (session_id IS NOT NULL OR summary = ?)",
+    ).all(contract.id, LAUNCHING_ATTEMPT);
+    return open.length > 0 && open.every(({ id }) => this.isBeingChecked(id)) ? { ...contract, status: 'verifying' } : contract;
+  }
+
+  /** A contract as it is shown. */
+  shownContract(contractId: string): WorkContractRecord | null {
+    const contract = this.getContract(contractId);
+    return contract && this.withChecks(contract);
   }
 
   private listTasks(contractId: string): ContractTaskRecord[] {
@@ -228,7 +236,7 @@ export class ContractEngine {
   /** A contract and all that belongs to it: every attempt with its answer and its changes. */
   getContractDetail(contractId: string): ContractDetailRecord | null {
     const about = this.aboutContract(contractId);
-    return about && { ...about, attempts: this.withPauses(allAttempts(this.db, contractId)) };
+    return about && { ...about, attempts: this.asTheyStand(allAttempts(this.db, contractId)) };
   }
 
   /** The same with the first page of its attempts. `listAttempts` has the others. */
@@ -240,7 +248,7 @@ export class ContractEngine {
   }
 
   private aboutContract(contractId: string): Omit<ContractDetailRecord, 'attempts'> | null {
-    const contract = this.getContract(contractId);
+    const contract = this.shownContract(contractId);
     return contract && {
       contract,
       tasks: this.listTasks(contractId),
@@ -337,8 +345,9 @@ export class ContractEngine {
     const dropSet = new Set(input.dropIds ?? []);
     const amendmentId = `amd_${randomUUID().slice(0, 10)}`;
     const instruction = input.instruction.trim();
+    const again: string[] = [];
 
-    return this.db.transaction(() => {
+    const amendment = this.db.transaction(() => {
       const currentRow = this.db.query<RawContractRow, [string]>(
         'SELECT * FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
@@ -407,17 +416,8 @@ export class ContractEngine {
             updated_at = ?
         WHERE id = ? AND status NOT IN ('cancelled', 'completed')
       `).run(title, goal, JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
-      if (criteriaAddedOrReworded || stakesChanged) {
-        this.db.query(
-          "UPDATE mod_contract_attempts SET verification_status = 'pending', verified_head_sha = NULL WHERE contract_id = ? AND verification_status = 'passed'",
-        ).run(input.contractId);
-        const affectedAttempts = this.db.query<{ id: string }, [string]>(
-          'SELECT id FROM mod_contract_attempts WHERE contract_id = ?',
-        ).all(input.contractId);
-        for (const att of affectedAttempts) {
-          this.bumpAttemptEpoch(att.id);
-        }
-      }
+      const isMeasuredAnew = criteriaAddedOrReworded || stakesChanged;
+      if (isMeasuredAnew || after.length < before.length) again.push(...this.reopenAttempts(input.contractId, isMeasuredAnew));
       settleContract(this.db, input.contractId);
       this.db.query(`
         INSERT INTO mod_contract_amendments (
@@ -445,6 +445,49 @@ export class ContractEngine {
         createdAt: now,
       };
     }).immediate();
+    void this.checkAgain(again);
+    return amendment;
+  }
+
+  /**
+   * Takes back what was found about the attempts that are measured by other criteria now, and says which of them are to be
+   * checked again. One that is at work is checked at its end.
+   */
+  private reopenAttempts(contractId: string, isMeasuredAnew: boolean): string[] {
+    const again = this.db.query<{ id: string; session_id: string | null; verification_status: string; criteria_check: string | null }, [string]>(
+      'SELECT id, session_id, verification_status, criteria_check FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at, rowid',
+    ).all(contractId).filter(({ id, verification_status: status, criteria_check: check }) => (
+      status === 'pending'
+        ? this.isBeingChecked(id)
+        : (status === 'passed' || check === 'unmet') && (isMeasuredAnew || check !== 'met')
+    ));
+    for (const { id } of again) this.updateAttempt(id, { verificationStatus: 'pending' });
+    return again.flatMap(({ id, session_id: sessionId }) => (this.isSessionAtWork(sessionId) ? [] : [id]));
+  }
+
+  private isSessionAtWork(sessionId: string | null | undefined): boolean {
+    return Boolean(sessionId && this.attemptSessions?.state(sessionId).at === 'work');
+  }
+
+  /**
+   * Checks once more what attempts made, when they are measured by other criteria now or went on since. Each tells its
+   * verdict by itself, so nothing is thrown.
+   */
+  async checkAgain(attemptIds: readonly string[]): Promise<void> {
+    const { generation } = this;
+    const left = attemptIds.filter((id) => !this.toCheck.has(id));
+    for (const id of left) this.toCheck.add(id);
+    await Promise.all(Array.from({ length: Math.min(CHECKED_AT_ONCE, left.length) }, async () => {
+      for (let id = left.shift(); id !== undefined && this.generation === generation; id = left.shift()) {
+        const checking = checkAgainImpl(this.getVerificationHost(), id).catch(() => null);
+        this.toCheck.delete(id);
+        await checking;
+      }
+    }));
+  }
+
+  private isBeingChecked(attemptId: string): boolean {
+    return this.toCheck.has(attemptId) || this.attemptWorkQueues.has(attemptId);
   }
 
   listAmendments(contractId: string, limit = 50): ContractAmendmentRecord[] {
@@ -476,13 +519,8 @@ export class ContractEngine {
     readonly decisionIds: readonly string[];
     readonly evidenceDigest?: string | undefined;
     readonly receipt: Record<string, unknown>;
-    readonly allowCompletedReceipt?: boolean | undefined;
   }): ContractCheckReceipt {
-    const contractRow = this.db.query<{ status: string }, [string]>(
-      'SELECT status FROM mod_contracts WHERE id = ?',
-    ).get(input.contractId);
-    if (!contractRow) throw noSuchContract();
-    if (contractRow.status !== 'completed' || input.allowCompletedReceipt !== true) assertNotOver(contractRow.status);
+    assertNotOver(this.getContract(input.contractId)?.status);
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
     this.db.query(`
@@ -506,7 +544,7 @@ export class ContractEngine {
     return { ...input, id, createdAt };
   }
 
-  listChecks(contractId: string, limit = 50, scope?: ContractCheckReceipt['scope']): ContractCheckReceipt[] {
+  listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
     return this.db.query<
       {
         id: string;
@@ -520,11 +558,8 @@ export class ContractEngine {
         receipt_json: string;
         created_at: number;
       },
-      [string, string | null, string | null, number]
-    >(`
-      SELECT * FROM mod_contract_checks WHERE contract_id = ? AND (? IS NULL OR scope = ?)
-      ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `).all(contractId, scope ?? null, scope ?? null, limit).map((r) => {
+      [string, number]
+    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
       const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
       const receiptRaw = safeParseJson<unknown>(r.receipt_json, {});
       return {
@@ -578,16 +613,6 @@ export class ContractEngine {
         createdAt: r.created_at,
       };
     });
-  }
-
-  needsRecheckForPolicy(contractId: string): boolean {
-    const contract = this.getContract(contractId);
-    if (!contract) return false;
-    const [latestDeliverable] = this.listChecks(contractId, 1, 'deliverable');
-    return changedFinalAcceptancePolicy(
-      latestDeliverable?.policy,
-      createAcceptancePolicySnapshot(contract.stakes),
-    );
   }
 
   /** Those of `ids` that are tasks of the contract. One can have been deleted meanwhile. */
@@ -719,16 +744,11 @@ export class ContractEngine {
     return this.attempts.updateAttempt(attemptId, patch);
   }
 
-  updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {
-    this.noteSessionChange(sessionId);
-    return this.attempts.updateAttemptBySession(sessionId, patch);
-  }
-
   private isOsContainmentRequired(): boolean {
     return resolveRequireOsContainment(this.requireOsContainment);
   }
 
-  getAttemptEpoch(attemptId: string): number {
+  private getAttemptEpoch(attemptId: string): number {
     return this.attemptMutationEpoch.get(attemptId) ?? 0;
   }
 
@@ -739,7 +759,7 @@ export class ContractEngine {
     return next;
   }
 
-  captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null {
+  private captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null {
     const row = this.db.query<{
       criteria_json: string;
       stakes: string | null;
@@ -771,16 +791,6 @@ export class ContractEngine {
     );
   }
 
-  private assertContractVerificationSnapshotUnchanged(
-    contractId: string,
-    snapshot: ContractVerificationSnapshot | undefined,
-  ): void {
-    if (!snapshot) return;
-    if (!this.matchesContractVerificationSnapshot(contractId, snapshot)) {
-      throw this.getContract(contractId) ? new StaleVerificationError(CHANGED_WHILE_CHECKED) : noSuchContract();
-    }
-  }
-
   private enqueueAttemptWork<T>(attemptId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.attemptWorkQueues.get(attemptId);
     const run = prev
@@ -808,7 +818,7 @@ export class ContractEngine {
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
       readonly unifiedDiff?: string | undefined;
-      readonly isStopped?: boolean | undefined;
+      readonly usesNoRound?: boolean | undefined;
     },
     guards?: {
       readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
@@ -832,6 +842,8 @@ export class ContractEngine {
             unified_diff = COALESCE(?, unified_diff),
             verification_status = 'failed',
             failure_reason = ?,
+            criteria_check = NULL,
+            criteria_error = NULL,
             verified_head_sha = NULL
         WHERE id = ? AND contract_id = ?
       `).run(
@@ -843,7 +855,7 @@ export class ContractEngine {
         attemptId,
         contractId,
       );
-      settleContract(this.db, contractId, patch?.isStopped ? undefined : 'failed');
+      settleContract(this.db, contractId, patch?.usesNoRound ? undefined : 'failed');
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
@@ -859,9 +871,43 @@ export class ContractEngine {
   }
 
   private tellRefused(attempt: ContractAttemptRecord | null): void {
-    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onRefused) return;
+    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onNote) return;
     const refused = this.refusedResultOf(attempt.sessionId);
-    if (refused) this.onRefused(refused);
+    if (refused) this.onNote(attempt.sessionId, refused.note);
+  }
+
+  /** Writes down for its contract what the decision model said about an attempt. */
+  private keepVerdict({ id: contractId, stakes }: WorkContractRecord, attemptId: string, { checkResult, decisionIds, leftOut }: Verdict, { evidence }: JudgedDeliverable): void {
+    const isMetByAnother = this.db.query("SELECT 1 FROM mod_contract_attempts WHERE contract_id = ? AND id != ? AND criteria_check = 'met'").get(contractId, attemptId);
+    if (checkResult === 'pass') this.updateCriteriaStatuses(contractId, 'met');
+    else if (checkResult === 'fail' && !isMetByAnother) this.updateCriteriaStatuses(contractId, 'unmet');
+    this.recordCheck({
+      contractId,
+      scope: 'deliverable',
+      targetId: contractId,
+      result: checkResult,
+      policy: createAcceptancePolicySnapshot(stakes),
+      decisionIds,
+      evidenceDigest: createHash('sha256').update(evidence).digest('hex').slice(0, 16),
+      receipt: { stakes, satisfied: checkResult === 'pass', checkResult, attemptId, ...(leftOut > 0 ? { leftOut } : {}) },
+    });
+  }
+
+  /** The user asked the decision model about an attempt. Its clear no uses up no round, and lets one pass that it refused before. */
+  keepAskedVerdict(contract: WorkContractRecord, attemptId: string, verdict: Verdict, deliverable: JudgedDeliverable): void {
+    verdict.note(useOf(verdict));
+    this.db.transaction(() => {
+      this.keepVerdict(contract, attemptId, verdict, deliverable);
+      const check = CHECK_AFTER[verdict.checkResult];
+      const isJudged = this.db.query(`
+        UPDATE mod_contract_attempts
+        SET criteria_check = ?, criteria_error = NULL,
+            verification_status = CASE WHEN ? THEN verification_status ELSE 'passed' END,
+            failure_reason = CASE WHEN ? THEN failure_reason ELSE NULL END
+        WHERE id = ? AND (verification_status = 'passed' OR (verification_status = 'failed' AND criteria_check = 'unmet'))
+      `).run(check, check === 'unmet', check === 'unmet', attemptId).changes > 0;
+      if (isJudged) settleContract(this.db, contract.id, 'passed');
+    }).immediate();
   }
 
   /** Attempts of contracts that are not over, which began and have no verdict yet. */
@@ -946,34 +992,6 @@ export class ContractEngine {
     return safeAuthoritative;
   }
 
-  /**
-   * Resolve the authoritative workspace root for verification/proofs:
-   * - The project's folder in the bound attempt's worktree takes precedence when present.
-   * - Otherwise the contract's registered project path (`resolveProjectPath(contract.projectId)`).
-   * - Rejects any caller-supplied `suppliedWorkspaceRoot` that does not canonicalize equal to that root.
-   */
-  resolveAuthoritativeWorkspaceRoot(
-    projectId: string,
-    attempt: ContractAttemptRecord | null | undefined,
-    suppliedWorkspaceRoot?: string,
-  ): string {
-    let folder: string;
-    if (attempt?.worktreePath) {
-      folder = canonicalizeExistingDir(attemptWorkFolder(attempt.worktreePath, attempt.projectFolder), 'Contract attempt worktree');
-    } else if (this.resolveProjectPath) {
-      const registered = this.resolveProjectPath(projectId);
-      if (!registered) throw new Error(PROJECT_GONE);
-      folder = canonicalizeExistingDir(registered, 'Contract registered project workspace');
-    } else {
-      if (!suppliedWorkspaceRoot) throw new Error('Say which folder is checked (workspaceRoot).');
-      return suppliedWorkspaceRoot;
-    }
-    if (suppliedWorkspaceRoot !== undefined && canonicalizeExistingDir(suppliedWorkspaceRoot, 'Supplied workspaceRoot') !== folder) {
-      throw new Error(OTHER_FOLDER);
-    }
-    return folder;
-  }
-
   private getVerificationHost(): ContractVerificationHost {
     return {
       db: this.db,
@@ -987,49 +1005,33 @@ export class ContractEngine {
       getAttempt: (attemptId) => this.getAttempt(attemptId),
       getAttemptBySession: (sessionId) => this.getAttemptBySession(sessionId),
       updateAttempt: (attemptId, patch) => this.updateAttempt(attemptId, patch),
+      judge: this.judge,
+      keepVerdict: (contract, attemptId, verdict, deliverable) => this.keepVerdict(contract, attemptId, verdict, deliverable),
+      tellRefused: (attempt) => this.tellRefused(attempt),
+      tell: (sessionId, note) => this.onNote?.(sessionId, note),
       isExpectedLaunchSession: (sessionId, now) => this.attempts.isExpectedLaunchSession(sessionId, now),
       isOsContainmentRequired: () => this.isOsContainmentRequired(),
       getAttemptEpoch: (attemptId) => this.getAttemptEpoch(attemptId),
       bumpAttemptEpoch: (attemptId) => this.bumpAttemptEpoch(attemptId),
       captureContractVerificationSnapshot: (contractId) => this.captureContractVerificationSnapshot(contractId),
       matchesContractVerificationSnapshot: (contractId, snapshot) => this.matchesContractVerificationSnapshot(contractId, snapshot),
-      assertContractVerificationSnapshotUnchanged: (contractId, snapshot) =>
-        this.assertContractVerificationSnapshotUnchanged(contractId, snapshot),
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
+      isSessionAtWork: (sessionId) => this.isSessionAtWork(sessionId),
+      checkAgain: ({ id, sessionId }) => {
+        if (this.isSessionAtWork(sessionId)) return false;
+        void this.checkAgain([id]);
+        return true;
+      },
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
-      tellRefused: (attempt) => this.tellRefused(attempt),
       stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
       resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
         this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),
-      resolveAuthoritativeWorkspaceRoot: (projectId, attempt, suppliedWorkspaceRoot) =>
-        this.resolveAuthoritativeWorkspaceRoot(projectId, attempt, suppliedWorkspaceRoot),
     };
-  }
-
-  verifyManagedWorktreeState(
-    input: Parameters<typeof verifyManagedWorktreeStateImpl>[1],
-  ): ReturnType<typeof verifyManagedWorktreeStateImpl> {
-    return verifyManagedWorktreeStateImpl(this.getVerificationHost(), input);
-  }
-
-  verifyWorktreeAttemptArtifacts(
-    input: Parameters<typeof verifyWorktreeAttemptArtifactsImpl>[1],
-  ): ReturnType<typeof verifyWorktreeAttemptArtifactsImpl> {
-    return verifyWorktreeAttemptArtifactsImpl(this.getVerificationHost(), input);
-  }
-
-  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): Promise<VerifyAttemptResult> {
-    return verifyAttemptImpl(this.getVerificationHost(), attemptId, opts);
   }
 
   onPostTurn(input: ContractPostTurnInput): Promise<ContractAttemptRecord | null> {
     return onPostTurnImpl(this.getVerificationHost(), input);
-  }
-
-  pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
-    this.noteChange(contractId);
-    return pickWinnerImpl(this.getVerificationHost(), contractId, attemptId, decisionId);
   }
 
   pickWinnerWithMerge(
@@ -1040,17 +1042,12 @@ export class ContractEngine {
     return pickWinnerWithMergeImpl(this.getVerificationHost(), contractId, attemptId, opts).finally(() => this.noteChange(contractId));
   }
 
-  verifyExecutionProof(
-    input: Parameters<typeof verifyExecutionProofImpl>[1],
-  ): ReturnType<typeof verifyExecutionProofImpl> {
-    return verifyExecutionProofImpl(this.getVerificationHost(), input).finally(() => this.noteChange(input.contractId));
-  }
-
   dispose(): void {
     this.generation += 1;
     this.inFlightWinnerPicks.clear();
     this.attemptMutationEpoch.clear();
     this.attemptWorkQueues.clear();
+    this.toCheck.clear();
     this.attempts.dispose();
   }
 }

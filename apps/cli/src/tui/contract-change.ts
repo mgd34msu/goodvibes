@@ -1,5 +1,6 @@
 /** A work contract in the terminal app: its criteria as rows to reword, drop and add, running it, its tasks, ending it, and its attempts. It opens from the list of contracts. */
 import {
+  AFTER_OTHER_CRITERIA,
   attemptState,
   CANDIDATE_COUNTS,
   CANDIDATE_DRIVERS,
@@ -150,7 +151,7 @@ export function contractChangeOnScreen({ client }: Pick<TuiSessionState, 'client
         ? [
             { text: contract.goal },
             { text: `Status: ${contract.status}, ${contractRounds(contract)}.`, isWarning: !reason && contract.fixRounds >= contract.maxFixRounds },
-            { text: reason ?? 'Attempts that passed are judged again by criteria that are new or reworded.' },
+            { text: reason ?? AFTER_OTHER_CRITERIA },
           ]
         : [problem === undefined ? { text: 'Loading…' } : { text: whyNotDone('The contract could not be loaded', problem), isWarning: true }],
       rows: rowsOf(screen, client.getState().drivers),

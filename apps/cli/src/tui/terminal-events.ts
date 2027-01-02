@@ -20,7 +20,7 @@ import { typedInLine } from './text-input-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, joinDrafts, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -1729,10 +1729,14 @@ export function handleDaemonEvent(
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
+      const written = tui.composer.getDraft();
+      /** What was being written in the deleted chat goes along into the next one, behind what is being written there. */
+      const takeAlong = (): void => tui.composer.setDraft(joinDrafts([tui.composer.getDraft(), tui.drafts.get(deletedId) ?? written]));
       const fallback = listedChats(tui.client.getState())
         .find((s) => s.id !== deletedId && !s.archived && (!tui.deps.sshActive || s.driverId === 'native'));
       if (fallback) {
         actions.setSessionId(fallback.id);
+        takeAlong();
         actions.setTransientStatus('The chat you were in was deleted. This is another one');
         // Said once: what comes meanwhile, such as why the files of the deleted chat didn't go back, would be written over.
         actions.resyncActiveSession();
@@ -1751,6 +1755,15 @@ export function handleDaemonEvent(
         actions.setTransientStatus('This chat was deleted');
         actions.syncSpinner();
         actions.renderNow();
+        // Nothing can be written there any more. Who deleted it with `/delete` gets a new one from that.
+        if (tui.sayingItself === 0) {
+          void actions.executeSlashLine('/new').then(() => {
+            if (tui.activeSessionId === deletedId || tui.closed) return;
+            takeAlong();
+            actions.setTransientStatus('The chat you were in was deleted. This is a new one');
+            void forgetDraft(tui, deletedId);
+          }, () => {});
+        }
       }
     }
     void forgetDraft(tui, deletedId);

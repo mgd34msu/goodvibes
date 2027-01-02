@@ -715,7 +715,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const targetId = targetIdArg === undefined ? ctx.sessionId : chatIdOf(ctx, targetIdArg);
         const title = ctx.client.getState().sessions.find(({ id }) => id === targetId)?.title;
-        const delRes = await ctx.client.call<{
+        const deleteIt = () => ctx.client.call<{
           ok?: boolean;
           worktreePreserved?: boolean;
           worktreePath?: string;
@@ -727,12 +727,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: targetId,
           ...(forceDeleteWorktree ? { forceDeleteWorktree: true } : {}),
         });
-        if (targetId === ctx.sessionId) {
+        const isOpen = targetId === ctx.sessionId;
+        const delRes = !isOpen ? await deleteIt() : await sayingItself(ctx, async () => {
+          const deleted = await deleteIt();
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
             ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
           ctx.setSessionId(fresh.id);
+          return deleted;
+        });
+        if (isOpen) {
           ctx.refreshStatus?.();
           ctx.write('The chat is deleted, and you are in a new one.\n');
         } else {
@@ -1153,7 +1158,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'work',
       category: 'fleet',
-      summary: 'Work contracts: tasks the agent works on until its criteria are met',
+      summary: 'Work contracts: goals with criteria that the work of each attempt is checked against',
       usage: '/work [list|create <title> :: <goal>]',
       complete: (a) => (a.length <= 1 ? ['list', 'create'] : []),
       async run(args, ctx) {

@@ -15,6 +15,8 @@ goodvibes --ssh user@host    # Work in a folder on another computer over SSH
 goodvibes --standalone       # Apart from everything else: nothing is taken along, nothing is kept
 ```
 
+With `--inline` and `--accessible`, a chat you go on in begins with its last message and the answer to it, so that you see where it stands.
+
 The folder you start in becomes a project. In a folder below a project you already have, GoodVibes uses that project (the nearest one above) and works in the folder you are in. A project in your home folder counts only for the home folder itself.
 
 ---
@@ -84,7 +86,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Board**: What is to be done, being done and finished. Put a card on it, or a pull request or an issue, move it to another column, change its text, take one or give it back, and delete it. What the agent puts there or changes shows up by itself.
 - **Check-ins**: A journal of your days. Write how you are, read what you wrote before, back to the first entry, and delete what you don't want to keep. It is also in the settings, under Workspace.
 - **Saved Links**: Web pages you or the agent saved, each with a note and tags. They are the bookmarks in the **Library** of the web app; the **Bookmarks** of the terminal app are the parts of chats you kept. Type to search them, open one in the browser, copy its address, change or delete it, and add a new one. It is also in the settings, under Workspace.
-- **About You**: Your name, email address and time zone, and the notes about you. Add a note, choose whether the agent is told, and delete one. It is also in the settings, under Workspace.
+- **About You**: Your name, email address and time zone, and the notes about you. Add a note, choose whether the agent is told, delete one, and undo your last change. It is also in the settings, under Workspace.
 - **Profile**: Your name, a few words about you and your links, a calendar of the tokens you used in the past year, your streaks, and the skills and plugins your agents used most ([more](providers-and-models.md#your-profile)). Your picture is chosen in the web app. It is also in the settings, under Workspace.
 - **Proposed Skills**: What GoodVibes would like to keep as a skill. Read it, take it or turn it down.
 - **Triggers**: What starts by itself when something happens. Make a new one that asks the agent for something or runs a command of yours, see which commands run for a trigger and stop one, take out what waits, read what it did and why something failed, let it do something else, or delete it. The commands that triggers can run are here too.

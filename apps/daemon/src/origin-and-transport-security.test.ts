@@ -5729,10 +5729,8 @@ describe('origin and transport security', () => {
       const deviceToken = ((await redeemRes.json()) as { bearerToken: string }).bearerToken;
 
       const adminRpcCases: Array<[string, Record<string, unknown>]> = [
-        // P1-3: hooks.list, hooks.traces, hooks.dispatch
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
-        ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
         // host-mic capture voice.capture.{start,stop,cancel,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],

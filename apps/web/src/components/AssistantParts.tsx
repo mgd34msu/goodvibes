@@ -74,6 +74,8 @@ export function Briefing({ time, title, onChange }: { readonly time: string | nu
   /** Switched on again, it comes when it came before. */
   const last = useRef(time ?? BRIEFING_TIME);
   if (time !== null) last.current = time;
+  // Switched off on another device while a time was being typed here, it stays off when the page is left.
+  else if (typed !== undefined) setTyped(undefined);
   const store = useStableCallback((): void => {
     setTyped(undefined);
     if (typed && typed !== time) onChange(typed);

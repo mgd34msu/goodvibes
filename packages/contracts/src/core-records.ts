@@ -96,7 +96,7 @@ export const ProjectRecordSchema = z.object({
   path: z.string().min(1),
   /** The folder of the assistant. It is no project of the user's: no list shows it, and no chat begins in it by itself. */
   assistant: z.literal(true).optional(),
-  /** The user took it off the list. Its chats and what runs in it go on; nothing new goes there unless it is named. */
+  /** The user took it off the list. Its chats and what runs in it go on; something new only goes there when it is named, or when no project is on the list. */
   unlisted: z.literal(true).optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),

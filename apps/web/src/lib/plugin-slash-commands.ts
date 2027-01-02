@@ -29,7 +29,7 @@ export const PAGE_TEXTS = {
 /** The answer to what works with the open chat, when there is none. */
 export const NO_CHAT_YET = 'No chat is open yet. One begins with your first message.';
 
-const builtinSuggestions =(reach: Reach): readonly SlashCommandSuggestion[] => [
+const builtinSuggestions = (reach: Reach): readonly SlashCommandSuggestion[] => [
   { command: '/new', description: 'New chat' },
   { command: '/autonomy ', description: 'How much the agent does without asking (off, low, medium, high, max, yolo)' },
   { command: '/model ', description: 'The model of this chat, such as anthropic/claude-sonnet-4' },

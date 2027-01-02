@@ -740,6 +740,8 @@ export interface DaemonContext {
   }) => Promise<{
     readonly allowed: boolean;
     readonly prompt: string;
+    /** A hook asks the user before the reply, which takes a turn of its own. */
+    readonly asks?: true | undefined;
     readonly reason?: string | undefined;
   }>;
   /** Aborted when the running reply of this session is stopped or paused. */

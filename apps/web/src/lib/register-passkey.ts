@@ -52,7 +52,7 @@ export async function registerPasskey(input: {
   }).catch((err: unknown) => {
     // The question of the browser was closed, or nobody answered it
     if (err instanceof DOMException && err.name === 'NotAllowedError') return null;
-    throw err instanceof DOMException && err.name === 'InvalidStateError' ? new Error('This device already has one.') : err;
+    throw err;
   });
   if (made?.type !== 'public-key') throw new Error('No passkey was made.');
 

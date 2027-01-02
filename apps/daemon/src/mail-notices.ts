@@ -15,7 +15,7 @@ interface ExpectedMail extends ArrivedMessage {
 }
 
 export class MailNotices implements MessageTaker {
-  /** The address of each connected account, by the account's id. */
+  /** The address of each connected account, by the account's id. `default` is the mailbox set up in the settings. */
   private addresses = new Map<string, string>();
 
   constructor(
@@ -24,8 +24,11 @@ export class MailNotices implements MessageTaker {
     private readonly getSharing: () => MessageSharing | undefined,
   ) {}
 
-  accountsChanged(accounts: readonly EmailAccountRecord[]): void {
-    this.addresses = new Map(accounts.map(({ id, emailAddress }) => [id, emailAddress.trim().toLowerCase()]));
+  accountsChanged(accounts: readonly EmailAccountRecord[], inSettings: string | undefined): void {
+    this.addresses = new Map([
+      ...(inSettings === undefined ? [] : [['default', inSettings] as const]),
+      ...accounts.map(({ id, emailAddress }) => [id, emailAddress.trim().toLowerCase()] as const),
+    ]);
     this.getSharing()?.placesChanged();
   }
 

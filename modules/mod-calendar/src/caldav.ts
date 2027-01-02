@@ -857,7 +857,7 @@ function foldIcsContentLine(line: string): string {
   return out.join('\r\n');
 }
 
-function findUnquotedColonInIcsLine(line: string): number {
+export function findUnquotedColonInIcsLine(line: string): number {
   let inQuotes = false;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
@@ -867,7 +867,7 @@ function findUnquotedColonInIcsLine(line: string): number {
   return -1;
 }
 
-function parseIcsLineHeader(headerLeft: string): { readonly name: string; readonly tzid?: string | undefined } {
+export function parseIcsLineHeader(headerLeft: string): { readonly name: string; readonly tzid?: string | undefined } {
   const segments: string[] = [];
   let segStart = 0;
   let inQuotes = false;
@@ -896,8 +896,8 @@ function parseIcsLineHeader(headerLeft: string): { readonly name: string; readon
 }
 
 /**
- * Update a specific attendee's `PARTSTAT` inside a target VEVENT ICS block cleanly (without duplicating lines
- * or clobbering unrelated master/override VEVENTs in a recurring CalDAV resource).
+ * Sets the answer of one of those invited: with `recurrenceId` at the event of that date alone, else at the event with this
+ * UID, for a series also at the dates that are events of their own and to which the address is invited.
  */
 export function patchAttendeePartstatInIcs(
   icsData: string,
@@ -1000,24 +1000,13 @@ export function patchAttendeePartstatInIcs(
         `Refused RSVPing to CalDAV RECURRENCE-ID override "${options.recurrenceId}": matching VEVENT override not found in remote ICS resource.`,
       );
     }
-  } else if (blocks.length > 0) {
-    const masterBlocks = blocks.filter(
-      (b) => b.recurrenceMs === null && (!options?.remoteUid || !b.uid || b.uid === options.remoteUid),
-    );
-    if (masterBlocks.length > 0) {
-      targetBlocks = masterBlocks;
-    } else if (options?.remoteUid) {
-      const uidBlocks = blocks.filter((b) => !b.uid || b.uid === options.remoteUid);
-      if (uidBlocks.length === 0) {
-        throw new Error(`Refused RSVPing to CalDAV event: matching VEVENT for UID "${options.remoteUid}" not found in remote ICS resource.`);
-      }
-      targetBlocks = uidBlocks;
-    } else {
-      targetBlocks = blocks;
-    }
   } else {
-    targetBlocks = [];
+    targetBlocks = blocks.filter((b) => !options?.remoteUid || !b.uid || b.uid === options.remoteUid);
+    if (blocks.length > 0 && targetBlocks.length === 0) {
+      throw new Error(`Refused RSVPing to CalDAV event: matching VEVENT for UID "${options?.remoteUid}" not found in remote ICS resource.`);
+    }
   }
+  const hasSeries = targetBlocks.some((b) => b.recurrenceMs === null);
 
   const updated = [...lines];
   const insertions: Array<{ readonly beforeIdx: number; readonly line: string }> = [];
@@ -1077,7 +1066,7 @@ export function patchAttendeePartstatInIcs(
       }
       updated[i] = `${nextSegments.join(';')}${value}`;
     }
-    if (!foundInBlock) {
+    if (!foundInBlock && !(hasSeries && blk.recurrenceMs !== null)) {
       insertions.push({ beforeIdx: blk.endIdx, line: `ATTENDEE;PARTSTAT=${status}:mailto:${target}` });
     }
   }

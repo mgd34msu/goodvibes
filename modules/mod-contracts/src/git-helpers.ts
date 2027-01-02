@@ -22,17 +22,13 @@ import {
 } from './evidence.ts';
 import {
   gitFailed,
-  hashWithoutFile,
   NO_FILES,
   NO_REPOSITORY,
-  noHash,
   noPlainFile,
   NOT_COMMITTED,
   onOtherBranch,
-  otherContent,
   outsideOfFolder,
   tooManyFiles,
-  twoHashes,
 } from './contract-messages.ts';
 
 const noCommit = ({ stderr, stdout }: { readonly stderr: string; readonly stdout: string }): string =>
@@ -167,14 +163,13 @@ export function pathFromProject(projectFolder: string | undefined, path: string)
 }
 
 /**
- * `relPaths` and `expectedDigests` start at the project's folder. `changedPaths` start at the top of the worktree and
- * may lie outside the project's folder: they are merged as well. The proof names all files from the project's folder.
+ * `relPaths` start at the project's folder. `changedPaths` start at the top of the worktree and may lie outside the
+ * project's folder: they are merged as well. The proof names all files from the project's folder.
  */
 export async function verifyGitHeadArtifacts(
   safeWorktreePath: string,
   headSha: string,
   relPaths: readonly string[],
-  expectedDigests?: Readonly<Record<string, string>>,
   requireOsContainment?: boolean,
   projectFolder?: string,
   changedPaths: readonly string[] = [],
@@ -202,47 +197,6 @@ export async function verifyGitHeadArtifacts(
       failureCode: 'too-many-paths',
       reason: tooManyFiles(MAX_PROOF_PATHS),
     };
-  }
-  if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
-    return {
-      verified: false,
-      artifacts: [],
-      failureCode: 'too-many-paths',
-      reason: tooManyFiles(MAX_PROOF_PATHS),
-    };
-  }
-
-  const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
-  if (expectedDigests !== undefined) {
-    for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
-      const canonicalRelKey = toGitPath(rawKey);
-      if (!canonicalRelKey) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'path-escape',
-          reason: outsideOfFolder(rawKey),
-        };
-      }
-      if (typeof expectedValue !== 'string' || expectedValue.trim().length === 0) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'digest-mismatch',
-          reason: noHash(rawKey),
-        };
-      }
-      const existing = canonicalExpectedDigests.get(canonicalRelKey);
-      if (existing && existing.digest.toLowerCase() !== expectedValue.toLowerCase()) {
-        return {
-          verified: false,
-          artifacts: [],
-          failureCode: 'digest-mismatch',
-          reason: twoHashes(pathFromProject(projectFolder, canonicalRelKey)),
-        };
-      }
-      canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
-    }
   }
 
   const artifacts: AttestedArtifact[] = [];
@@ -274,30 +228,12 @@ export async function verifyGitHeadArtifacts(
     let next = 0;
     for (const gitPath of files.keys()) {
       const { sha256, sizeBytes } = hashes[next++]!;
-      const path = pathFromProject(projectFolder, gitPath);
-      const expected = canonicalExpectedDigests.get(gitPath);
-      if (expected !== undefined && expected.digest.toLowerCase() !== sha256) {
-        return fail('digest-mismatch', otherContent(path, expected.digest, sha256));
-      }
-      artifacts.push({ path, sha256, sizeBytes, mtimeMs: 0 });
+      artifacts.push({ path: pathFromProject(projectFolder, gitPath), sha256, sizeBytes, mtimeMs: 0 });
     }
   } catch (err) {
     return fail('read-error', err instanceof Error ? err.message : String(err));
   }
-  if (failed) return failed;
-
-  for (const [canonicalRelKey, entry] of canonicalExpectedDigests) {
-    if (!files.has(canonicalRelKey)) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'missing-expected-digest-artifact',
-        reason: hashWithoutFile(entry.rawKey),
-      };
-    }
-  }
-
-  return { verified: true, artifacts };
+  return failed ?? { verified: true, artifacts };
 }
 
 /** Of its submodules, Git compares only the commits: it would run what the settings of a submodule say to look at its files. */

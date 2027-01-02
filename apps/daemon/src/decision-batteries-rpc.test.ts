@@ -104,7 +104,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       'engine.knowledge.entity-alias',
       'engine.knowledge.content-rank',
       'engine.contracts.deliverable-judge',
-      'engine.contracts.group-judge',
       'engine.browser.control-identity',
     ]) {
       expect(names.has(required)).toBe(true);
@@ -128,14 +127,6 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       }
 
       // Live System One domain RPCs (proving domain batteries are wired into live runtime paths!)
-      const judged = await client.call<{ evaluatedBy: string; satisfied: boolean }>('contracts.judgeDeliverable', {
-        acceptanceCriteria: ['All tests pass'],
-        summary: 'Implemented feature and verified tests',
-        evidence: 'bun run test: 12 passed',
-      });
-      expect(judged.evaluatedBy).toBe('system-one');
-      expect(judged.satisfied).toBe(true);
-
       const curated = await client.call<{ evaluatedBy: string; promote: boolean; kind: string }>('memory.curate', {
         text: 'Spine packages must never import upward from modules or apps.',
       });
@@ -153,7 +144,7 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
 
       // Decision log captured every live System One call
       const drift = await client.call<{ total: number; answered: number; failed: number }>('decision.drift', {});
-      expect(drift.answered).toBeGreaterThanOrEqual(5);
+      expect(drift.answered).toBeGreaterThanOrEqual(4);
       expect(drift.failed).toBe(0);
 
       // Autonomy slider RPCs

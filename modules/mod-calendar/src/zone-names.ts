@@ -169,3 +169,12 @@ export function resolveTimeZoneName(rawName: string | undefined): string | undef
   }
   return undefined;
 }
+
+/** The IANA zone the agent or a program gives for an event. Undefined when it gives none; a name that says nothing is refused. */
+export function readGivenTimeZone(given: string | undefined): string | undefined {
+  const name = given?.trim();
+  if (!name) return undefined;
+  const zone = isValidIanaTimeZone(name) ? name : resolveTimeZoneName(name);
+  if (zone === undefined) throw new Error(`Unknown time zone "${name}". Give its IANA name, such as America/New_York.`);
+  return zone;
+}

@@ -59,7 +59,8 @@ const MAX_PUT_IN_CHARS = 200_000;
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
 const REDEFINES: ReadonlySet<string> = new Set(['alias', 'enable', 'eval', 'exec']);
 /** Without a variable, a here-document, a comment or one of these programs nothing in a command is replaced, so it isn't parsed for it. */
-const canReplace = (command: string): boolean => command.includes('$') || command.includes('<<') || REPLACEABLE_RE.test(command);
+const canReplace = (command: string): boolean =>
+  command.includes('$') || command.includes('<<') || /["'\\]~/.test(command) || REPLACEABLE_RE.test(command);
 const REPLACEABLE_RE = /(?<![^\s;&|()])[#[]|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+test|[efp]?grep|pkill|rg|ag|echo|printf|xargs|test|case|curl|wget|jq|notify-send|logger|(?:ba|da|z|s)?sh|which|whereis|whatis|type|command|hash|man|apropos|mkfs)\b/;
 
 export function plainCommand(command: string, cwd: string | undefined): string {
@@ -467,9 +468,14 @@ function setNamesAside(words: readonly ShellWord[], options: RegExp, r: Reading)
   });
 }
 
+/** `"~"`, `\~` and `'$HOME'` are names of files like any other. */
+const NAMED_LIKE_HOME_RE = /^(?:["'\\]~|(?:'|"?\\)\$(?:HOME\b|\{HOME\}))/;
+
 /** What these programs are given and never run: something to compare, to send, to show or to look for. */
 function readOthersArguments(program: string, words: readonly ShellWord[], r: Reading): void {
-  if (program === '[' || program === 'test' || program === 'notify-send' || program === 'logger') {
+  if (/^(?:rm|rmdir|unlink|shred|chmod|find)$/.test(program)) {
+    for (const word of words.slice(1)) if (NAMED_LIKE_HOME_RE.test(now(word, r))) put(word, `./${now(word, r)}`, r);
+  } else if (program === '[' || program === 'test' || program === 'notify-send' || program === 'logger') {
     setSentencesAside(words.slice(1), r);
   } else if (program === 'curl' || program === 'wget') {
     setTextAside(words, 1, r,

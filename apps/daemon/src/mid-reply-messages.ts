@@ -30,7 +30,8 @@ export interface MessageIntoReply {
 }
 
 /**
- * What became of it: it is in the reply under this id. Or that reply is just ending, so that the message comes after it.
+ * What became of it: it is in the reply under this id. Or that reply is just ending, or a hook asks the user before the
+ * reply to it, so that the message comes after it.
  * Or the program can't take anything in now.
  */
 export type IntoReply = { readonly messageId: string } | 'ends' | 'not-possible';
@@ -168,6 +169,8 @@ export class IntoReplies {
     if (happened && !isNative) return 'not-possible';
     const hook = await runPreTurnHooksForSteer({ sessionId, cwd: resolveSessionCwd(sessionId), prompt: content });
     assertNotStopped();
+    // You are asked before the reply to it, which comes after this one.
+    if (hook.asks) return 'ends';
     if (!hook.allowed) throw new Error(hook.reason ?? 'Steer blocked by pre-turn hook');
     const written = hook.prompt;
     const ofReply = getActiveTurnSignal(sessionId);

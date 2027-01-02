@@ -11,13 +11,13 @@ import {
   isSpeechSetting,
   isSwitchOn,
   keyHoldReason,
-  listedProjects,
   LOOK_FOR_UPDATES,
   MAY_ONLY,
   notAllowed,
   PLUGIN_LOGGED,
   PLUGIN_STATUS,
   PROGRAM_NAMES,
+  projectsToWorkIn,
   RefusedError,
   SCHEDULES_AND_WATCHERS,
   unrefTimer,
@@ -1049,7 +1049,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       const caller = requestPrincipalStorage.getStore();
       const allProjects = sink.listProjects();
       const allowed = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
-      const projects = listedProjects(allowed);
+      const projects = projectsToWorkIn(allowed);
       if (explicitProjectId && explicitProjectId.trim()) {
         // Also the folder of the assistant, which nothing picks by itself
         const found = sink.getProject(explicitProjectId.trim());
@@ -1072,7 +1072,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return projects[0]!;
       }
       if (projects.length === 0) {
-        throw listedProjects(allProjects).length > 0
+        throw allProjects.length > 0
           ? notAllowed(MAY_ONLY.projects)
           : new RefusedError('NO_PROJECT', 'There is no project in GoodVibes yet. Add one first, then try again.');
       }
@@ -1103,7 +1103,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return process.cwd();
       }
       try {
-        const projects = listedProjects(sink.listProjects());
+        const projects = projectsToWorkIn(sink.listProjects());
         if (projects.length === 1) {
           return projects[0]!.path;
         }
@@ -1254,7 +1254,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly sessionId: string;
       readonly cwd?: string | undefined;
       readonly prompt: string;
-    }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+    }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly asks?: true | undefined; readonly reason?: string | undefined }> => {
       const ofReply = getActiveTurnSignalRef(input.sessionId);
       const signal = ofReply ? AbortSignal.any([daemonShutdownAbort.signal, ofReply]) : daemonShutdownAbort.signal;
       const res = live.hooksEngine
@@ -1271,6 +1271,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
+          ...(res.decision === 'ask' ? { asks: true as const } : {}),
           reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }

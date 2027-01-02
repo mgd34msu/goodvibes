@@ -110,8 +110,88 @@ export interface HookDraft {
 export const HOOK_STAGES = {
   'pre-tool': 'Before a tool', 'post-tool': 'After a tool', 'pre-turn': 'Before a reply', 'post-turn': 'After a reply',
 } as const;
-export const HOOK_ACTIONS = { warn: 'Warns', deny: 'Refuses', allow: 'Allows', ask: 'Asks you' } as const;
+const HOOK_ACTIONS = { warn: 'Warns', deny: 'Refuses', allow: 'Skips the hooks after it', ask: 'Asks you' } as const;
 export const HOOK_RUNNERS = { pattern: 'Always', command: 'As a command says', http: 'As a web address says' } as const;
+
+export const HOOK_HELP = 'It runs by itself before or after a tool or a reply. Beforehand it can warn, refuse, ask you, or skip the hooks after it. '
+  + 'Afterwards there is nothing left to refuse. No hook spares you an approval card: your autonomy level decides on those.';
+
+/** How the command or the address of a hook says no. */
+export const HOOK_NO_HELP = {
+  command: 'It says no when it ends with another code than 0.',
+  http: 'It says no with {"allow":false} in its answer.',
+} as const;
+
+/** False for a hook that comes when there is nothing left to refuse. */
+export const isBeforehand = (stage: string): boolean => stage.startsWith('pre-');
+
+export const isAboutTools = (stage: string): boolean => stage.endsWith('-tool');
+
+/** A command or an address decides, and the action is what the hook does when that says no. */
+export const isToldNo = (runner: string | undefined): boolean => runner === 'command' || runner === 'http';
+
+/** The actions that do something at this time, as a person reads them. */
+export function hookActionsFor({ stage, runner }: Pick<HookDraft, 'stage' | 'runner'>): Partial<Record<HookDraft['action'], string>> {
+  const { warn, deny, ask } = HOOK_ACTIONS;
+  const allow = isToldNo(runner) ? 'Only notes it' : HOOK_ACTIONS.allow;
+  return isBeforehand(stage) ? { warn, deny, ask, allow } : { warn, allow };
+}
+
+/** What is chosen, or the first choice when that one does nothing at this time. */
+export const hookActionOf = (draft: Pick<HookDraft, 'stage' | 'runner' | 'action'>): HookDraft['action'] => (hookActionsFor(draft)[draft.action] ? draft.action : 'warn');
+
+/** `*` in the pattern stands for any text. It takes no longer than the two are long. */
+function matchesGlob(pattern: string, target: string): boolean {
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return pattern === target;
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (ti < target.length) {
+    if (pi < pattern.length && pattern[pi] === target[ti]) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') pi += 1;
+  return pi === pattern.length;
+}
+
+/** Whether a hook is for this tool or event: by its name, by `effect:<risk class>`, or by a path such as `pre:tool:exec`. */
+export function matchesHookPattern(
+  pattern: string,
+  target: string,
+  meta?: { readonly effectClass?: string | undefined; readonly eventPath?: string | undefined },
+): boolean {
+  const p = pattern.trim();
+  if (p.toLowerCase().startsWith('effect:')) {
+    const want = p.slice('effect:'.length).trim().toLowerCase();
+    return Boolean(meta?.effectClass && matchesGlob(want, meta.effectClass.toLowerCase()));
+  }
+  if (p.includes(':') && meta?.eventPath && matchesGlob(p.toLowerCase(), meta.eventPath.toLowerCase())) return true;
+  return matchesGlob(p, target);
+}
+
+/** What a hook before or after a reply is called for. */
+const OF_REPLIES: Readonly<Record<string, readonly (readonly [target: string, eventPath: string])[]>> = {
+  'pre-turn': [['turn', 'pre:turn:start'], ['turn', 'pre:turn:steer']],
+  'post-turn': ['completed', 'failed', 'cancelled'].map((status) => [status, `post:turn:${status}`] as const),
+};
+
+/** It is for a tool, and comes when there is none. */
+const isNeverCalled = (stage: string, pattern: string): boolean =>
+  OF_REPLIES[stage]?.some(([target, eventPath]) => matchesHookPattern(pattern, target, { eventPath })) === false;
 
 const WHEN: Readonly<Record<string, string>> = {
   ...HOOK_STAGES,
@@ -122,16 +202,29 @@ const WHEN: Readonly<Record<string, string>> = {
 /** When a hook runs, such as `Before a tool`. */
 export const hookStageText = (stage: string): string => WHEN[stage] ?? stage;
 
-/** What a hook does and when, such as `Refuses · before a tool: exec`. */
+const HOW: Readonly<Record<string, string>> = { command: 'as a command says', http: 'as a web address says', prompt: 'as the decision model says' };
+
+/** What a hook does and when, such as `Refuses · before a tool: exec`, and for one whose choice does nothing at its time that it doesn't. */
 export function hookText({ stage, toolPattern, action, runner = 'pattern' }: ListedHook): string {
-  const actions: Readonly<Record<string, string>> = HOOK_ACTIONS;
-  const runners: Readonly<Record<string, string>> = HOOK_RUNNERS;
+  const isLate = !isBeforehand(stage);
+  const does: Readonly<Record<string, string>> = {
+    ...HOOK_ACTIONS,
+    ...(isToldNo(runner) ? { allow: 'Only notes it' } : {}),
+    ...(isLate ? { deny: 'Can no longer refuse anything', ask: 'Can no longer ask anything' } : {}),
+  };
+  const forWhich = isAboutTools(stage) ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}`
+    : toolPattern === '*' ? ''
+      : isNeverCalled(stage, toolPattern) ? `, but never runs, as it is only for tools: ${toolPattern}` : `, only for ${toolPattern}`;
   return [
-    actions[action] ?? action,
-    `${hookStageText(stage).toLowerCase()}${stage.endsWith('-tool') ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}` : ''}`,
-    ...(runner === 'pattern' ? [] : [(runners[runner] ?? runner).toLowerCase()]),
+    does[action] ?? action,
+    `${hookStageText(stage).toLowerCase()}${forWhich}`,
+    ...(runner === 'pattern' ? [] : [HOW[runner] ?? runner]),
   ].join(' · ');
 }
+
+/** Whether something is refused only as long as this hook is there. */
+export const refusesSomething = ({ stage, toolPattern, action }: ListedHook): boolean =>
+  action === 'deny' && isBeforehand(stage) && !isNeverCalled(stage, toolPattern);
 
 /** One run of a hook, as `hooks.traces` lists it. */
 export interface PastHookRun {
@@ -147,12 +240,22 @@ export interface PastHookRun {
 }
 
 const DID: Readonly<Record<string, string>> = {
-  allow: 'allowed it', deny: 'refused it', ask: 'asked you', warn: 'warned', skip: 'did not run', background: 'went on in the background',
+  allow: 'had no objection', deny: 'refused it', ask: 'asked for your approval', warn: 'warned', noted: 'said no, which is only noted here',
+  skip: 'did not run', background: 'went on in the background',
 };
 
+const TOO_LATE = 'changed nothing, as it was over by then';
+
 /** What a hook did in a run, such as `Before a tool: exec · refused it · 12 ms`. */
-export const pastHookRunText = ({ stage, target, decision, durationMs }: PastHookRun): string =>
-  `${hookStageText(stage)}${stage.endsWith('-tool') ? `: ${target}` : ''} · ${DID[decision] ?? decision}${durationMs > 0 ? ` · ${durationMs < 1_000 ? `${durationMs} ms` : `${(durationMs / 1_000).toFixed(1)} s`}` : ''}`;
+export function pastHookRunText({ stage, target, decision, durationMs }: PastHookRun): string {
+  const isLate = !isBeforehand(stage) && (decision === 'deny' || decision === 'ask');
+  const took = durationMs < 1_000 ? `${durationMs} ms` : `${(durationMs / 1_000).toFixed(1)} s`;
+  return [
+    `${hookStageText(stage)}${isAboutTools(stage) ? `: ${target}` : ''}`,
+    isLate ? TOO_LATE : DID[decision] ?? decision,
+    ...(durationMs > 0 ? [took] : []),
+  ].join(' · ');
+}
 
 export const EMPTY_HOOK: HookDraft = {
   name: '', stage: 'pre-tool', toolPattern: '*', action: 'warn', runner: 'pattern', command: '', url: '', message: '', timeout: '',
@@ -160,8 +263,10 @@ export const EMPTY_HOOK: HookDraft = {
 
 /** What `hooks.register` is called with, or what is still missing or wrong. */
 export function newHookOf(draft: HookDraft): { readonly problem: string; readonly input?: undefined } | { readonly input: Record<string, unknown>; readonly problem?: undefined } {
-  const { runner, stage, action } = draft;
-  const [name, toolPattern, message, command, url] = [draft.name, draft.toolPattern, draft.message, draft.command, draft.url].map((text) => text.trim());
+  const { runner, stage } = draft;
+  const [name, tools, message, command, url] = [draft.name, draft.toolPattern, draft.message, draft.command, draft.url].map((text) => text.trim());
+  const action = hookActionOf(draft);
+  const toolPattern = isAboutTools(stage) ? tools : '*';
   const timeout = takesTime(draft) ? hookTimeoutOf(draft.timeout) : null;
   if (!name) return { problem: 'It needs a name.' };
   if (!toolPattern) return { problem: 'Write for which tools it is, such as * or exec.' };

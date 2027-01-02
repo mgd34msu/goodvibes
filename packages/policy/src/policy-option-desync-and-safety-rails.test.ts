@@ -44,11 +44,11 @@ describe('Policy option-parser desync, dynamic safety rails, sandbox wrappers, a
 
       const catastrophicCommands = [
         'A="-rf /"; rm $A',
-        'A="-rf ~"; rm $A',
+        'A="-rf $HOME"; rm $A',
         'R=-rf; rm "$R" /',
         'rm "$UNKNOWN_FLAG" /',
         'A="-R 000 /"; chmod $A',
-        'A="-R 777 ~"; chmod $A',
+        'A="-R 777 $HOME"; chmod $A',
         'R=-R; chmod "$R" 000 /',
         'chmod "$UNKNOWN_FLAG" 000 /',
         'chmod "$UNKNOWN_FLAG" --reference=/tmp/zero /',

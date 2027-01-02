@@ -18,6 +18,10 @@ export interface Occasion {
   readonly year?: number | undefined;
   readonly notes?: string | undefined;
   readonly actionKind: OccasionReminders;
+  /** False while `actionKind` is only what fits its kind and name. */
+  readonly isReminderChosen: boolean;
+  /** The person's own birthday or anniversary. */
+  readonly isOwn: boolean;
 }
 
 export interface OccasionGift {
@@ -57,6 +61,12 @@ export const OCCASION_REMINDERS: Readonly<Record<OccasionReminders, string>> = {
 };
 /** For a new date nobody has chosen that for. */
 export const REMINDERS_BY_ITSELF = 'As fits its kind and name';
+
+/** What the page of the dates says about that. */
+export const broughtUpText = ({ actionKind, isReminderChosen, isOwn }: Occasion): string =>
+  isOwn && !isReminderChosen && actionKind !== 'neither'
+    ? "GoodVibes doesn't bring it up: it is your own date, and you chose no reminder for it"
+    : `GoodVibes brings it up: ${OCCASION_REMINDERS[actionKind].toLowerCase()}`;
 
 /** It comes on the same day of the Gregorian calendar each year, which is another day of another calendar in some years. */
 const DAY = monthFormat({ month: 'long', day: 'numeric', timeZone: 'UTC' });
@@ -139,8 +149,8 @@ export interface OccasionDraft {
 
 export const NEW_OCCASION: OccasionDraft = { title: '', kind: 'birthday', month: '', day: '', notes: '' };
 
-export const occasionDraft = ({ title, kind, month, day, actionKind, notes = '' }: Occasion): OccasionDraft =>
-  ({ title, kind, month: String(month), day: String(day), actionKind, notes });
+export const occasionDraft = ({ title, kind, month, day, actionKind, isReminderChosen, notes = '' }: Occasion): OccasionDraft =>
+  ({ title, kind, month: String(month), day: String(day), ...(isReminderChosen ? { actionKind } : {}), notes });
 
 export function occasionProblem({ title, month, day }: OccasionDraft): string | undefined {
   if (!title.trim()) return 'Enter what it is';

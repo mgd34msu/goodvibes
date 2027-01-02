@@ -847,7 +847,7 @@ export function buildLandlockWrappedCommand(
         GIT_CONFIG_GLOBAL: globalGitSettings, ...forBrowsers(), ...options.gitCommand?.env,
         ...(beside ? { GV_BESIDE: beside.text } : {}), ...(bun && takesLibrary ? { GV_BUN: bun.place } : {}),
       },
-      ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
+      ...(options.gitCommand ? { first: options.gitCommand.first ?? options.gitCommand.folder } : {}),
       ...(libraries.length > 0 ? { preload: libraries.join(':') } : {}),
       ...(bun && !takesLibrary ? { beforeBun: join(bun.place, BUN_SCRIPTS) } : {}),
     });

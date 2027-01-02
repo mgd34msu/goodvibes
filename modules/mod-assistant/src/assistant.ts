@@ -609,7 +609,7 @@ export class Assistant {
     this.store.together(() => {
       this.store.put(ITEM, id, kept);
       // Whoever puts it there with a moment that has passed, or opens it again after that, knows of it.
-      if (due !== undefined && hasMoment(due) && Date.parse(due) <= kept.updatedAt && !(before && before.due === due && isOpenItem(before))) {
+      if (due !== undefined && momentOfDue(due, this.host.timeZone()) <= kept.updatedAt && !(before && before.due === due && isOpenItem(before))) {
         this.store.put(BROUGHT, id, { due } satisfies Brought);
       }
       also?.();
@@ -1097,7 +1097,15 @@ export class Assistant {
     if (look.isBriefing) {
       this.store.drop(AGAIN, `briefing:${look.day ?? ONE}`);
       // The next one tells what has been since. What this one had to do without is still to be told.
-      if (look.hasSpoken && !look.without?.day) this.store.put(LAST, 'briefed', { at: look.beganAt } satisfies Moment);
+      if (look.hasSpoken && !look.without?.day) {
+        this.store.put(LAST, 'briefed', { at: look.beganAt } satisfies Moment);
+        // When the user switches the briefing off later, these aren't brought up once more.
+        const { year, month, day } = calendarDayIn(this.host.timeZone(), new Date(look.beganAt));
+        const today = dayText(year, month, day);
+        for (const { id: item, due } of this.openItems()) {
+          if (due !== undefined && !hasMoment(due) && due <= today) this.store.put(BROUGHT, item, { due } satisfies Brought);
+        }
+      }
       const left = (look.without?.things ?? []).filter((key) => this.store.get<Thing>(THING, key) !== undefined);
       for (const key of left) this.setThing(key, 'look');
       this.failed.leftOut(left.map(asThing));
@@ -1262,9 +1270,10 @@ export class Assistant {
     return this.store.list<Look>(LOOK);
   }
 
-  /** The moment that stands at an entry, until it is brought up then. */
+  /** When an entry is brought up by its `due`, until it was. With a briefing, one with only a day is in that of the day. */
   private momentOf({ id, due }: AssistantItem): number | undefined {
-    return due !== undefined && hasMoment(due) && this.store.get<Brought>(BROUGHT, id)?.due !== due ? Date.parse(due) : undefined;
+    if (due === undefined || (!hasMoment(due) && this.settings.briefingTime !== null)) return undefined;
+    return this.store.get<Brought>(BROUGHT, id)?.due === due ? undefined : momentOfDue(due, this.host.timeZone());
   }
 
   private dueItems(now: number): AssistantItem[] {
@@ -1467,9 +1476,18 @@ function dueOf(written: string, zone: string): string {
   return /^\d{4}-\d\d-\d\d$/.test(text) ? text : new Date(at).toISOString();
 }
 
-/** The moment a `due` is over: the end of its day, or the moment itself. */
-export function dueAt(due: string, zone: string): number {
+/** The moment of a `due`, or a time on its day. */
+function dueFrom(due: string, zone: string, hour: number, minute = 0): number {
   if (hasMoment(due)) return Date.parse(due);
   const [year = 0, month = 1, day = 1] = due.split('-').map(Number);
-  return momentIn(zone, Date.UTC(year, month - 1, day + 1));
+  return momentIn(zone, Date.UTC(year, month - 1, day, hour, minute));
+}
+
+/** The moment a `due` is over: the end of its day, or the moment itself. */
+export const dueAt = (due: string, zone: string): number => dueFrom(due, zone, 24);
+
+/** The moment a `due` has come: the time at which a briefing comes when no other is chosen, or the moment itself. */
+function momentOfDue(due: string, zone: string): number {
+  const [hour = 0, minute = 0] = BRIEFING_TIME.split(':').map(Number);
+  return dueFrom(due, zone, hour, minute);
 }

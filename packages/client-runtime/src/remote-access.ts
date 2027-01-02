@@ -187,7 +187,9 @@ export async function makeRelayCode(call: ProgramRpcCall, relayUrl: string, devi
     svg: qr?.svg ?? '',
     ascii: qr?.ascii ?? '',
     pairingCode: pairing?.code,
-    about: `On that device, open GoodVibes in the browser${device ? ' it is paired in' : ''}, choose "Relay", and scan this or paste the text.`,
+    about: device
+      ? 'On that device, open GoodVibes in the browser it is paired in, choose "Relay", and scan this or paste the text. In the desktop app or the terminal app, paste the text under "Hosts", as the address of a relay for this computer.'
+      : 'On that device, open GoodVibes in the browser, choose "Relay", and scan this or paste the text.',
     said: `The code for ${device?.name ?? 'the new device'} is shown for five minutes.`,
     gone: device ? 'The code is no longer shown. It works until you end it in the list.' : 'The code no longer works. Go back and make a new one.',
   };

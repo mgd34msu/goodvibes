@@ -25,11 +25,26 @@ export const GONE_DRAFTS_MIGRATION: SchemaMigrationSpec = {
   },
 };
 
+/** A draft can go over to another account here. Its copy stays in Gmail, in the one it was fetched from. */
+export const DRAFT_ORIGIN_MIGRATION: SchemaMigrationSpec = {
+  version: 18,
+  name: 'mod_email_v18_first_account_of_drafts',
+  checksumSource: '-- additive-v18:mod_emails.came_from,mod_email_gone_drafts.came_from',
+  up(db: Database): void {
+    for (const table of ['mod_emails', 'mod_email_gone_drafts']) {
+      const cols = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+      if (!cols.some((c) => c.name === 'came_from')) db.exec(`ALTER TABLE ${table} ADD COLUMN came_from TEXT`);
+    }
+  },
+};
+
 export interface GoneDraft {
   /** The id it had here. */
   readonly id: string;
-  /** The account it was in last; it can have gone over to another one before it was sent. */
+  /** The account it was in last. */
   readonly accountId: string;
+  /** The one it was fetched from, when it has gone over to another one since. Before 4.7.2 that was not written down. */
+  readonly cameFrom?: string | undefined;
   readonly messageId?: string | undefined;
 }
 
@@ -47,14 +62,15 @@ export class GoneDrafts {
     return this.db.query('SELECT 1 FROM mod_email_gone_drafts WHERE id = ?').get(id) !== null;
   }
 
-  add({ id, accountId, messageId }: GoneDraft): void {
-    this.db.query('INSERT OR REPLACE INTO mod_email_gone_drafts (id, account_id, message_id) VALUES (?, ?, ?)').run(id, accountId, messageId ?? null);
+  add({ id, accountId, cameFrom, messageId }: GoneDraft): void {
+    this.db.query('INSERT OR REPLACE INTO mod_email_gone_drafts (id, account_id, came_from, message_id) VALUES (?, ?, ?, ?)')
+      .run(id, accountId, cameFrom ?? null, messageId ?? null);
   }
 
   private inGmail(): GoneDraft[] {
-    return this.db.query<{ id: string; accountId: string; messageId: string | null }, []>(
-      'SELECT id, account_id AS accountId, message_id AS messageId FROM mod_email_gone_drafts WHERE is_in_gmail = 1',
-    ).all().map(({ messageId, ...draft }) => ({ ...draft, ...(messageId ? { messageId } : {}) }));
+    return this.db.query<{ id: string; accountId: string; cameFrom: string | null; messageId: string | null }, []>(
+      'SELECT id, account_id AS accountId, came_from AS cameFrom, message_id AS messageId FROM mod_email_gone_drafts WHERE is_in_gmail = 1',
+    ).all().map(({ cameFrom, messageId, ...draft }) => ({ ...draft, ...(cameFrom ? { cameFrom } : {}), ...(messageId ? { messageId } : {}) }));
   }
 
   /** Whether Gmail still has a draft that is gone here. While it is being asked to delete it, this waits for the answer. */

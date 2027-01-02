@@ -143,12 +143,17 @@
 }
 
 .gv-autonomy-slider.is-yolo .gv-autonomy-badge {
-  background: linear-gradient(90deg, #fbbf24, #f43f5e, #d946ef, #00f5d4);
+  background: linear-gradient(90deg, #fbbf24, #fda4af, #f0abfc, #00f5d4);
   background-size: 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
   animation: gv-yolo-shimmer 1.8s linear infinite;
+}
+
+/* The same colors, dark enough to be read on a light ground. */
+:root:is([data-theme='light'], [data-theme='solarized-light']) .gv-autonomy-slider.is-yolo .gv-autonomy-badge {
+  background-image: linear-gradient(90deg, #92400e, #be123c, #a21caf, #115e59);
 }
 
 @keyframes gv-yolo-shimmer {

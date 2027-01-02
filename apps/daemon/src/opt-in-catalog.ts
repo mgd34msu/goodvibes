@@ -438,7 +438,6 @@ export function createDefaultOptInCatalog(deps: {
   readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
-  readonly hasDecisionId?: ((id: string) => boolean) | undefined;
   readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
   readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
@@ -544,7 +543,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
-  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
+  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[], inSettings?: string) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
   readonly onMailCameIn?: ((mail: import('@goodvibes/mod-email').MailThatCameIn) => void) | undefined;
   readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
@@ -1950,7 +1949,6 @@ export function createDefaultOptInCatalog(deps: {
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
         whyModelFails: deps.whyModelFails,
-        hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         exposure: deps.exposure,

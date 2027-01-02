@@ -146,6 +146,8 @@ export class RemoteAccessService {
   private readonly secretStore?: RelaySecretStorePort | undefined;
   private readonly notifier: PushNotifier;
   private relayCodeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** What each device was told last of the way over the relay. */
+  private readonly lastWays = new Map<string, { readonly id: string; readonly pairing: string }>();
   private cachedVapidKeys: { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } | null = null;
 
   constructor(
@@ -878,11 +880,16 @@ export class RemoteAccessService {
     const identity = await this.relayIdentity.getOrCreate();
     // The one it has leads to where the relay was before. Where that isn't known, one that was used may be in use right now.
     if (known && (known.relayUrl !== undefined || known.lastSeenAt === undefined)) this.relayCodes.revoke(known.id);
+    // A new code would end the one that another page of the device has got just now.
+    const last = this.lastWays.get(deviceId);
+    if (this.relayCodes.list().some((one) => one.id === last?.id && one.relayUrl === relayUrl && one.lastSeenAt === undefined)) return last;
     const { record, code } = this.relayCodes.mint({ deviceId, name: device.name, relayUrl, isByItself: true });
-    return {
+    const way = {
       id: record.id,
       pairing: encodeNamedPairing({ p: 1, u: relayUrl, r: identity.rendezvousId, k: identity.publicKeyBase64Url, c: code }, undefined, { allowLoopback: true }),
     };
+    this.lastWays.set(deviceId, way);
+    return way;
   }
 
   /** One try, for whoever waits to hear how it went. */

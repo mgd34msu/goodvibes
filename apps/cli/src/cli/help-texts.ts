@@ -135,7 +135,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes auth [status]',
           'goodvibes auth set <provider> [--stdin]     Store the key of a provider. You are asked for it, or it is read from standard input',
           'goodvibes auth set <KEY> [--stdin]          The same for a key by its name, such as OPENAI_API_KEY',
-          'goodvibes auth delete <KEY> [--yes]',
+          'goodvibes auth delete <provider> [--yes]    Delete the key of a provider, or any key by its name',
           'goodvibes auth login github-copilot         Sign in to GitHub Copilot',
           'goodvibes auth poll github-copilot <id>     Finish that sign-in, once the code is entered',
         ],

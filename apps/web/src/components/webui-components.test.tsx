@@ -1,16 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { collectBranchLineage, createInitialClientState, parseContractCriteria, SignInRefusedError } from '@goodvibes/client-runtime';
+import { collectBranchLineage, createInitialClientState, parseContractCriteria, SignInRefusedError, type ContractAttemptState } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
-import {
-  AttemptComparison,
-  isAttemptFailed,
-  isAttemptPassed,
-  resolveInitialWinnerId,
-  type ContractAttemptView,
-} from './AttemptComparison.tsx';
+import { AttemptComparison, resolveInitialWinnerId } from './AttemptComparison.tsx';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
 import { ChatView } from './ChatView.tsx';
@@ -172,11 +166,10 @@ describe('MarkdownMessage security guards & highlight auto-detect', () => {
 });
 
 describe('component parity & defect regression proofs', () => {
-  test('AttemptComparison supports live mod-contracts ContractAttemptRecord fields (unifiedDiff, verificationStatus) and guards failed winners', () => {
-    const attempts: ContractAttemptView[] = [
+  test('AttemptComparison shows the winner first, why an attempt failed and what was not checked', () => {
+    const attempts: ContractAttemptState[] = [
       {
         id: 'att_1',
-        contractId: 'c_1',
         label: 'Attempt 1',
         driverId: 'native',
         model: 'gpt-5',
@@ -187,7 +180,6 @@ describe('component parity & defect regression proofs', () => {
       },
       {
         id: 'att_2',
-        contractId: 'c_1',
         label: 'Attempt 2',
         driverId: 'claude-code',
         summary: 'All tests green',
@@ -197,10 +189,6 @@ describe('component parity & defect regression proofs', () => {
       },
     ];
 
-    expect(isAttemptFailed(attempts[0]!)).toBe(true);
-    expect(isAttemptPassed(attempts[0]!)).toBe(false);
-    expect(isAttemptFailed(attempts[1]!)).toBe(false);
-    expect(isAttemptPassed(attempts[1]!)).toBe(true);
     expect(resolveInitialWinnerId([], '')).toBe('');
     expect(resolveInitialWinnerId(attempts, '')).toBe('att_2');
 
@@ -219,7 +207,7 @@ describe('component parity & defect regression proofs', () => {
     expect(html).toContain('gv-pill-danger');
     expect(html).toContain('failed');
     expect(html).toContain('gv-pill-ok');
-    expect(html).toContain('passed');
+    expect(html).toContain('ended, criteria not checked');
     expect(html).toContain('Show Changes (1 file)');
     expect(html).toContain('Taken');
 

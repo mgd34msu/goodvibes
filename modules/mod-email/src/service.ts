@@ -127,7 +127,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION, RETURNED_MAILS_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION, RETURNED_MAILS_MIGRATION, DRAFT_ORIGIN_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -176,7 +176,7 @@ import {
   type GmailRequest,
 } from './gmail.ts';
 import { syncGmail, walkGmail } from './gmail-sync.ts';
-import { GONE_DRAFTS_MIGRATION, GoneDrafts, type GoneDraft } from './deleted-drafts.ts';
+import { DRAFT_ORIGIN_MIGRATION, GONE_DRAFTS_MIGRATION, GoneDrafts, type GoneDraft } from './deleted-drafts.ts';
 import { GrowingPauses } from './backoff.ts';
 import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
@@ -315,6 +315,8 @@ interface MailRow extends StoredText {
   readonly uid?: number | null;
   readonly flags_json?: string | null;
   readonly triage_status?: string | null;
+  /** The account a draft was fetched from, when it has gone over to another one since. */
+  readonly came_from?: string | null;
   readonly reply_to?: string | null;
 }
 
@@ -1556,6 +1558,7 @@ export class EmailService {
          text_rest = excluded.text_rest,
          received_at = MAX(excluded.received_at, mod_emails.received_at + 1),
          account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
+         came_from = COALESCE(mod_emails.came_from, CASE WHEN ? = 1 AND excluded.account_id <> mod_emails.account_id THEN mod_emails.account_id END),
          in_reply_to = CASE WHEN ? = 1 THEN excluded.in_reply_to ELSE mod_emails.in_reply_to END,
          references_hdr = CASE WHEN ? = 1 THEN excluded.references_hdr ELSE mod_emails.references_hdr END,
          flags_json = excluded.flags_json
@@ -1574,6 +1577,7 @@ export class EmailService {
       JSON.stringify(['\\Draft']),
       hasExplicitFromAddr ? 1 : 0,
       hasExplicitAccountId ? 1 : 0,
+      hasExplicitAccountId && isDraftOfGmail(id) ? 1 : 0,
       givenInReplyTo !== undefined ? 1 : 0,
       givenInReplyTo !== undefined || givenReferences !== undefined ? 1 : 0,
     );
@@ -1857,7 +1861,7 @@ export class EmailService {
   /** Takes a draft out that was sent or isn't wanted any more. One that came from Gmail is deleted there too, with `letGoOfDraft`. */
   private takeDraftOut({ id, accountId = 'default', messageId }: MailHead): LeftOfMail | undefined {
     return this.db.transaction(() => {
-      if (isDraftOfGmail(id)) this.goneDrafts.add({ id, accountId, messageId });
+      if (isDraftOfGmail(id)) this.goneDrafts.add({ id, accountId, cameFrom: this.rowOf(id)?.came_from ?? undefined, messageId });
       return this.takeOut(id, 'drafts');
     })();
   }
@@ -1882,12 +1886,16 @@ export class EmailService {
     return await this.goneDrafts.isStillInGmail(id) ? { stillIn: 'Gmail' } : {};
   }
 
-  private async deleteDraftInGmail({ id, accountId, messageId }: GoneDraft): Promise<void> {
+  private async deleteDraftInGmail({ id, accountId, cameFrom, messageId }: GoneDraft): Promise<void> {
     const { signal } = this.disposeController;
-    const others = this.accounts.listAccounts().filter((account) => account.provider === 'gmail-oauth' && account.id !== accountId);
+    const inGmail = this.accounts.listAccounts().filter((account) => account.provider === 'gmail-oauth').map((account) => account.id);
+    const others = inGmail.filter((account) => account !== accountId);
+    // A mailbox that doesn't answer counts when it can have the draft. Any of them can when nobody knows where it came from
+    const isKnown = cameFrom !== undefined || accountId === 'default' || inGmail.includes(accountId);
+    const canHaveIt = (asked: string): boolean => !isKnown || asked === accountId || (cameFrom !== undefined && this.namesOf(asked).includes(cameFrom));
     let fault: unknown;
     // It is in another account when it went over to this one before it was sent
-    for (const asked of new Set([accountId, ...others.map((account) => account.id), 'default'])) {
+    for (const asked of new Set([accountId, ...others, 'default'])) {
       try {
         if (asked !== 'default' && !this.accounts.getAccount(asked)) throw new Error('This mailbox is not connected any more');
         const request = await this.apiRequestOf(asked, 'gmail-oauth', signal);
@@ -1895,7 +1903,7 @@ export class EmailService {
         const isItsMail = (gmailId: string): boolean => names.some((name) => id === externalMailId(gmailExternalId(name, gmailId)));
         if (request && await deleteGmailDraft(request, { messageId, isItsMail }, signal)) return;
       } catch (err) {
-        fault ??= err;
+        if (canHaveIt(asked)) fault ??= err;
       }
     }
     if (fault !== undefined) throw fault;

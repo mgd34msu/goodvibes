@@ -30,6 +30,7 @@ import {
   setupJobLine,
   stateWords,
   versionLine,
+  whyModelCant,
   withNewestVersion,
   type PairingCode,
   type ProgramRpcCall,
@@ -674,9 +675,10 @@ export async function handleDaemonManagementCommand(input: {
       const program = defaultDriver !== before
         ? ` begin with GoodVibes itself, no longer with ${nameOfProgram(before)}, and`
         : defaultDriver === 'native' ? '' : ` with ${nameOfProgram(defaultDriver)}`;
+      const note = defaultDriver === 'native' ? await whyModelCant((method, params) => client.call(method, params), model) : undefined;
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, defaultModel: model, defaultDriver })}\n`
-        : `New chats${program} use ${sanitizeDisplayText(model)} from now on.\n`);
+        ? `${JSON.stringify({ ok: true, defaultModel: model, defaultDriver, ...(note ? { note } : {}) })}\n`
+        : `New chats${program} use ${sanitizeDisplayText(model)} from now on.${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`);
       return 0;
     }
     if (sub === 'discover') {

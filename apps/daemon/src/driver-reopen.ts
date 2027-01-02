@@ -146,7 +146,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof headId === 'string' ? { headId } : {}),
         ...(typeof title === 'string' ? { title } : {}),
         ...(typeof mode === 'string' ? { mode } : {}),
-        ...(resume?.['hasModel'] === true ? { hasModel: true } : {}),
+        ...(typeof resume?.['hasModel'] === 'boolean' ? { hasModel: resume['hasModel'] } : {}),
         ...(attached ? { attached } : {}),
         ...(known ? { known } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
@@ -265,9 +265,19 @@ export class DriverConversations {
       isNonOwner: false,
       // It has none of GoodVibes' instructions yet; they go to it with the first message.
       instructionsHash: '',
-      resume: { sessionId: nativeId, title, known },
+      resume: { sessionId: nativeId, title, known, hasModel: false },
       lastMessageId: lastMessageId ?? NOT_TOLD,
     }, undefined);
+  }
+
+  /** The session had a model until now. A conversation kept by 4.7.1 does not say whether one was set in it. */
+  hadModel(sessionId: string, program: string): void {
+    this.sink.db
+      .query(
+        `UPDATE daemon_driver_conversations SET conversation_json = json_set(conversation_json, '$.resume.hasModel', json('true'))
+         WHERE session_id = ? AND program = ? AND json_type(conversation_json, '$.resume.hasModel') IS NULL`,
+      )
+      .run(sessionId, program);
   }
 
   get(sessionId: string, program: string): ReopenableConversation | undefined {

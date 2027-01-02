@@ -653,6 +653,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
       });
+      if (existing.model !== undefined && updated.model !== existing.model) {
+        idleDriverSessions.conversations.hadModel(p.sessionId, programKey(before.driverId, before.acpAgentId));
+      }
       const chosen = p.model?.trim();
       // A sign-in for one chat doesn't see which models were chosen, so what it chooses doesn't count either.
       if (chosen && chosen.toLowerCase() !== 'auto' && nextDriverId === 'native' && !isSessionScopedPrincipal(caller)) noteChosenModel(daemon, chosen);

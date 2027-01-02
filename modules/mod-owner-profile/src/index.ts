@@ -686,14 +686,14 @@ export class OwnerProfileStore {
     readonly disclosure?: OwnerDisclosurePolicy | undefined;
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
-  }, hasAddress = isPostalAddressText(input.text)): OwnerProfileNote {
+  }, hasAddress?: boolean): OwnerProfileNote {
     this.chats.ofCall(input.sessionId);
     const id = `onote_${randomUUID().slice(0, 10)}`;
     const text = input.text.trim();
     if (!text) throw new Error('Owner note text cannot be empty');
-    const defaultDisclosure: OwnerDisclosurePolicy = input.section === 'preferences' ? 'open' : 'closed';
-    // The agent is never told an address. Of the others it is told those about what the person likes, unless they chose otherwise.
-    const disclosure: OwnerDisclosurePolicy = input.section === 'addresses' || hasAddress ? 'closed' : (input.disclosure ?? defaultDisclosure);
+    // What the person chose counts. Without that the agent is told what they like, but no address.
+    const disclosure: OwnerDisclosurePolicy = input.disclosure
+      ?? (input.section === 'preferences' && !(hasAddress ?? isPostalAddressText(text)) ? 'open' : 'closed');
     const provenance = input.provenance?.trim();
     const createdAt = Date.now();
     this.db.query(
@@ -941,7 +941,10 @@ export class OwnerProfileStore {
     });
   }
 
-  /** Adds a note. Whether there is an address in it, which the agent is never told, says the decision model when one is set. */
+  /**
+   * Adds a note. Where it depends on that whether the agent is told it, the decision model says whether there is an address in
+   * it, when one is set.
+   */
   async addNoteClassified(input: {
     readonly section: OwnerNoteSection;
     readonly text: string;
@@ -950,10 +953,9 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): Promise<OwnerProfileNote & { readonly classification?: { readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
     this.chats.ofCall(input.sessionId);
-    const classification = this.options?.judgmentPort?.()
-      ? await this.classifyNoteCandidate(input.text)
-      : undefined;
-    if (!classification) return this.addNote(input);
+    const isSettled = input.disclosure !== undefined || input.section !== 'preferences';
+    if (isSettled || !this.options?.judgmentPort?.()) return this.addNote(input);
+    const classification = await this.classifyNoteCandidate(input.text);
     return { ...this.addNote(input, classification.isPostalAddress || classification.postalAddressUncertain === true), classification };
   }
 
@@ -967,20 +969,22 @@ export class OwnerProfileStore {
       postalAddressBattery.run(port, { text }, { site: 'mod-owner-profile.postal-address', signal })).catch(() => undefined);
     const reading = address?.readings.is_postal_address;
     if (reading?.outcome === 'act') return { isPostalAddress: reading.verdict === 'yes' };
-    // Without a sure answer it counts as one, so that no address is told.
+    // Without a sure answer it counts as one, so that no address is told by itself.
     return { isPostalAddress: isPostalAddressText(text), postalAddressUncertain: true };
   }
 
   exportMaskValues(): string[] {
     const p = this.get();
     const base = p ? [...(p.displayName ? [p.displayName] : []), ...(p.email ? [p.email] : []), ...(p.phone ? [p.phone] : []), ...p.aliases] : [];
-    const closedNotes = this.db
-      .query<{ text: string }, []>(
-        "SELECT text FROM mod_owner_profile_notes WHERE deleted_at IS NULL AND disclosure = 'closed'",
+    // An address is hidden also when the agent is told it
+    const notes = this.db
+      .query<{ text: string; isHidden: number }, []>(
+        "SELECT text, disclosure = 'closed' OR section = 'addresses' AS isHidden FROM mod_owner_profile_notes WHERE deleted_at IS NULL",
       )
       .all()
-      .map((r) => r.text);
-    return [...new Set([...base, ...closedNotes])].filter((v) => v.length >= 2);
+      .filter(({ text, isHidden }) => isHidden === 1 || isPostalAddressText(text))
+      .map(({ text }) => text);
+    return [...new Set([...base, ...notes])].filter((v) => v.length >= 2);
   }
 
   anonymizeForExport(text: string): string {
@@ -1117,7 +1121,7 @@ export function createOwnerProfileModule(
       ctx.registerRpc({
         method: 'owner.notes.add',
         riskClass: 'admin',
-        description: 'Add a sectioned owner profile note (postal addresses auto-classified as closed disclosure)',
+        description: 'Add a note about the user. disclosure says whether the agent is told it; without it, it is told what the user likes, but no postal address',
         inputSchema: z.object({
           section: z.enum(['preferences', 'relationships', 'routines', 'work', 'addresses', 'general']).default('general'),
           text: z.string().min(1),

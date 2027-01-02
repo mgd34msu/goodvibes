@@ -573,6 +573,34 @@ describe('MCP OAuth 2.1, Elicitation, Tool Pinning & Transports', () => {
     expect(r1.accessToken).toBe(r2.accessToken);
   });
 
+  test('a client secret is looked up in the password manager only when the user entered it, and not when the service gave it', async () => {
+    const given: string[] = [];
+    const fetchImpl = (async (_input: string, init?: RequestInit): Promise<Response> => {
+      const [, pair = ''] = (new Headers(init?.headers).get('authorization') ?? '').split(' ');
+      given.push(decodeURIComponent(atob(pair)));
+      return Response.json({ access_token: 'access', token_type: 'Bearer', refresh_token: 'renews' });
+    }) as typeof fetch;
+    const opts = {
+      allowHttp: true,
+      approvedPrivateHosts: new Set(['127.0.0.1']),
+      fetchImpl,
+      readClientSecret: async (kept: string) => `what is at ${kept}`,
+    };
+    const at = 'http://127.0.0.1:9999';
+    for (const isSecretEntered of [true, undefined]) {
+      const token = await exchangeMcpOAuthCode({
+        asMetadata: { issuer: at, authorization_endpoint: `${at}/authorize`, token_endpoint: `${at}/token`, pkceSupported: true },
+        registration: { clientId: 'app', clientSecret: 'op://a/b', isSecretEntered, tokenEndpointAuthMethod: 'client_secret_basic', redirectUris: [] },
+        code: 'code',
+        codeVerifier: 'verifier',
+        redirectUri: 'http://127.0.0.1:4321/cb',
+        resourceUrl: `${at}/mcp`,
+      }, opts);
+      await refreshMcpOAuthTokens(token, `${at}/mcp`, opts);
+    }
+    expect(given).toEqual(['app:what is at op://a/b', 'app:what is at op://a/b', 'app:op://a/b', 'app:op://a/b']);
+  });
+
   test('MCP elicitation strict schema validation, 3-tier resolution & tool pinning drift detection', async () => {
     const req = parseElicitationParams(1, 'srv', {
       message: 'Confirm email',

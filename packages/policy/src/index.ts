@@ -85,6 +85,7 @@ export {
 export {
   CREDENTIAL_SCOPE_DECLARATIONS,
   classifyCredentialScope,
+  isKeyOfDaemon,
   isBlockedInternalSecretRefKey,
   resolveEffectiveCredentialScope,
   serverKeyPart,

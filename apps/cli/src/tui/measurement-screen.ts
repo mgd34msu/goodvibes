@@ -1,26 +1,33 @@
-/** Sending what GoodVibes measures to a program of the person's own, or saving it as a file, as pages of the terminal app. */
-import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+/** Sending what GoodVibes measures to a program of the person's own, saving it as a file, and adding use that it did not see, as pages of the terminal app. */
+import { isUnknownMethod, listedChats, nameOfProgram, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
+  addUse,
+  isTokenCount,
   lastTryLine,
   MEASURED_TIMES,
   MEASUREMENT_WORDS as WORDS,
   measurementsFileName,
   MEASURING_MODULE,
+  NO_USE,
   saveSending,
   sendNow,
   sentLine,
+  typedUseOf,
+  USE_BY_HAND_WORDS,
   type SendingStatus,
   type TypedSending,
+  type TypedUse,
 } from '@goodvibes/client-runtime/measurements';
-import { typedSecret, unrefTimer } from '@goodvibes/contracts';
+import { typedSecret, unrefTimer, type SessionRecord } from '@goodvibes/contracts';
+import { DRIVER_IDS } from '@goodvibes/contracts/programs';
 import { failedNotice } from './modals/notice.ts';
-import { switchedOff } from './page-components.ts';
+import { foundRows, switchedOff } from './page-components.ts';
 import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
-import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
-type Page = { readonly at: 'start' | 'file' };
+type Page = { readonly at: 'start' | 'file' | 'use' | 'chat' | 'program' };
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
@@ -33,9 +40,13 @@ class MeasurementScreen extends PagesScreen<Page> {
   private turn = 0;
   /** The notice of the last sending that did not get everything through. */
   private notSent: string | undefined;
+  /** Use that is added by hand, and its chat: the open one until another is chosen. */
+  private use = NO_USE;
+  private chatId: string;
 
   constructor(tui: TuiSessionState, private readonly actions: Actions) {
     super(tui, actions.renderNow, { at: 'start' });
+    this.chatId = getActiveSession(tui).id;
   }
 
   begin(): void {
@@ -90,8 +101,23 @@ class MeasurementScreen extends PagesScreen<Page> {
     }
   }
 
+  protected override isFilledIn({ at }: Page): boolean {
+    const { program, model, sent, received } = this.use;
+    return at === 'use' && Boolean(program ?? model ?? (sent || received));
+  }
+
+  protected override drop(): void {
+    this.use = NO_USE;
+  }
+
   protected view({ at }: Page): View {
-    return at === 'start' ? this.startView() : this.fileView();
+    switch (at) {
+      case 'start': return this.startView();
+      case 'file': return this.fileView();
+      case 'use': return this.useView();
+      case 'chat': return this.chatView();
+      case 'program': return this.programView();
+    }
   }
 
   private startView(): View {
@@ -110,6 +136,7 @@ class MeasurementScreen extends PagesScreen<Page> {
         ...(problem ? [{ id: 'again', label: 'Try again', run: () => void this.load() }] : []),
         ...(status ? this.sendingRows(status) : []),
         { id: 'file', label: 'Save as a file…', run: () => this.open({ at: 'file' }) },
+        { id: 'use', label: `${USE_BY_HAND_WORDS.title}…`, run: () => this.open({ at: 'use' }) },
       ],
     };
   }
@@ -185,6 +212,77 @@ class MeasurementScreen extends PagesScreen<Page> {
         }),
       })),
     };
+  }
+
+  private get chats(): readonly SessionRecord[] {
+    return listedChats(this.client.getState());
+  }
+
+  private useView(): View {
+    const { use } = this;
+    const chat = this.chats.find(({ id }) => id === this.chatId);
+    const { program, model } = typedUseOf(use, chat);
+    const count = (id: 'sent' | 'received'): View['rows'][number] => this.field({
+      id, label: USE_BY_HAND_WORDS[id], value: use[id], problemOf: (text) => (text.trim() === '' || isTokenCount(text) ? undefined : 'Not a whole number'),
+    }, (text) => { this.use = { ...this.use, [id]: text }; });
+    return {
+      title: USE_BY_HAND_WORDS.title,
+      lines: [],
+      rows: [
+        { id: 'chat', label: 'Chat', detail: chat?.title ?? 'missing', run: () => this.open({ at: 'chat' }, Math.max(0, this.chats.findIndex(({ id }) => id === this.chatId))) },
+        { id: 'program', label: 'Program', detail: nameOfProgram(program), run: () => this.open({ at: 'program' }, DRIVER_IDS.indexOf(program)) },
+        this.field({ id: 'model', label: 'Model', value: model }, (text) => { this.use = { ...this.use, model: text || undefined }; }),
+        count('sent'),
+        count('received'),
+        { id: 'add', label: USE_BY_HAND_WORDS.add, decides: true, run: () => this.add(use, chat) },
+      ],
+    };
+  }
+
+  private chatView(): View {
+    const { search } = this.screen;
+    return {
+      title: 'Chat it belongs to',
+      lines: [],
+      search,
+      rows: foundRows(this.chats.map(({ id, title }) => ({
+        id,
+        label: title,
+        run: () => {
+          this.chatId = id;
+          // They are those of the chat again.
+          this.use = { ...this.use, program: undefined, model: undefined };
+          this.back();
+        },
+      })), search),
+    };
+  }
+
+  private programView(): View {
+    return {
+      title: 'Program that was used',
+      lines: [],
+      rows: DRIVER_IDS.map((program) => ({
+        id: program,
+        label: nameOfProgram(program),
+        run: () => {
+          this.use = { ...this.use, program };
+          this.back();
+        },
+      })),
+    };
+  }
+
+  private add(use: TypedUse, chat: SessionRecord | undefined): void {
+    if (!chat || !typedUseOf(use, chat).isComplete) {
+      this.say('It needs a chat, a model, and how many tokens were sent and received.');
+      return;
+    }
+    this.work('Adding it', async () => {
+      const said = await addUse(this.call, use, chat);
+      if (this.use === use) this.use = NO_USE;
+      return said;
+    });
   }
 
   private switchOn(): void {

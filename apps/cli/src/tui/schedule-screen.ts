@@ -205,11 +205,17 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     const { name, prompt, enabled } = schedule;
     const { desc, detailLines = [] } = this.list.items.find(({ id }) => id === schedule.id) ?? {};
     const areOff = detailLines.find((line) => line.startsWith(SCHEDULES_AND_WATCHERS.whenOff));
+    const { mayDoEverything } = this;
+    const isOver = isScheduleOver(schedule);
     return {
       title: name,
-      lines: [...(desc ? [{ text: desc }] : []), ...(areOff ? [{ text: areOff, isWarning: true }] : [])],
+      lines: [
+        ...(desc ? [{ text: desc }] : []),
+        ...(mayDoEverything || isOver ? [] : [{ text: enabled ? 'It is on.' : 'It is off.' }]),
+        ...(areOff ? [{ text: areOff, isWarning: true }] : []),
+      ],
       rows: [
-        ...(isScheduleOver(schedule) ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', decides: true, run: () => this.toggle(schedule) }]),
+        ...(mayDoEverything && !isOver ? [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', decides: true, run: () => this.toggle(schedule) }] : []),
         { id: 'prompt', label: 'What it does', detail: firstChars(prompt, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
         {
           id: 'history',
@@ -219,7 +225,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
             void this.history.reload();
           },
         },
-        { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete' }) },
+        ...(mayDoEverything ? [{ id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.open({ at: 'delete' }) }] : []),
       ],
     };
   }

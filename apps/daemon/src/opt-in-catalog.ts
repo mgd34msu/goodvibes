@@ -70,7 +70,7 @@ import type {
   WorkflowStepRunner,
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
-import { classifyCredentialScope, isBlockedInternalSecretRefKey, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
+import { classifyCredentialScope, isBlockedInternalSecretRefKey, isKeyOfDaemon, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import { canBeStoredAs } from '@goodvibes/secrets';
@@ -278,11 +278,7 @@ function isBlockedInternalVaultIndirection(raw: string): boolean {
   ) {
     return true;
   }
-  return (
-    classifyCredentialScope(targetKey)?.scope === 'daemon-needed'
-    || classifyCredentialScope(targetKey.toUpperCase())?.scope === 'daemon-needed'
-    || classifyCredentialScope(lower)?.scope === 'daemon-needed'
-  );
+  return isKeyOfDaemon(targetKey);
 }
 
 export function createSecretBackedEnv(

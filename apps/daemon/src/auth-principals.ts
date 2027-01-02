@@ -2304,6 +2304,10 @@ function isNonFilesystemParam(method: string, key: string): boolean {
   return NON_FILESYSTEM_PARAM_EXCLUSIONS.some((rule) => rule.keys.has(key) && rule.match(method));
 }
 
+/** A folder of whichever project the command of a trigger runs in. It is looked for when the command runs. */
+const isFolderOfLaterProject = (method: string, key: string, folder: string): boolean =>
+  method === 'triggers.grants.register' && key === 'cwd' && !isAbsolute(folder) && !/^~(?:\/|$)/.test(folder);
+
 export const NOT_IN_ITS_PROJECTS = 'That folder is in none of the projects this connection may use.';
 const NOT_IN_THAT_FOLDER = 'That file is outside the folder of the project.';
 
@@ -2417,7 +2421,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                 for (const key of WORKSPACE_ROOT_PARAM_KEYS) {
                   if (isNonFilesystemParam(reg.method, key)) continue;
                   const val = rec[key];
-                  if (typeof val === 'string') {
+                  if (typeof val === 'string' && !isFolderOfLaterProject(reg.method, key, val)) {
                     const contained = assertContainedInRegisteredProject(val);
                     rec[key] = contained;
                     changed = true;

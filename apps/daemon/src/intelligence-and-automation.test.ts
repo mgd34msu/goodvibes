@@ -32,9 +32,11 @@ describe('#15: Daemon integration for Memory, Knowledge, Triggers, Schedules, Wo
           sessionId: opts.sessionId,
           async sendTurn(prompt, callbacks) {
             seenPrompts.push(prompt);
+            const content = prompt.includes('Say that the build is fine') ? 'The build is fine.'
+              : prompt.includes('Say that the build is broken') ? 'The BUILD is broken.' : 'ack-ok';
             callbacks.onUsage?.({ inputTokens: 120, outputTokens: 40 });
-            callbacks.onDelta('ack-ok');
-            return { content: 'ack-ok', cancelled: false, usage: { inputTokens: 120, outputTokens: 40 } };
+            callbacks.onDelta(content);
+            return { content, cancelled: false, usage: { inputTokens: 120, outputTokens: 40 } };
           },
           async interrupt() {},
           async stop() {},
@@ -174,23 +176,12 @@ describe('#15: Daemon integration for Memory, Knowledge, Triggers, Schedules, Wo
       expect(cleanCtx.block).toContain('private-owner@example.test');
       expect(taintedCtx.block).toBe(cleanCtx.block);
 
-      // 2. Prompt trigger rule filters properly with real schema fields (non-matching does NOT fire; matching DOES fire)
-      await client.call('triggers.create', {
-        name: 'Build Failure Alert',
-        eventType: 'ci.failed',
-        operator: 'contains',
-        targetValue: 'ERR_BUILD',
-        actionPrompt: 'Investigate ERR_BUILD immediately',
-      });
-      const promptCountBeforeNonMatch = seenPrompts.length;
-      const nonMatchRes = await client.call<{ fired: unknown[] }>('triggers.evaluate', {
-        eventType: 'ci.failed',
-        payloadText: 'WARN_LINT minor formatting note',
-      });
-      expect(nonMatchRes.fired.length).toBe(0);
-      expect(seenPrompts.length).toBe(promptCountBeforeNonMatch);
-
-      const promptCountBefore = seenPrompts.length;
+      // 2. A trigger begins a chat only when its words occur in the answer, whatever their capitals are. The names in
+      // the record of the event are not what was said.
+      const waitingFor = async (word: string): Promise<string> => (await client.call<{ id: string }>('triggers.create', {
+        name: `Waits for ${word}`, eventType: 'turn.completed', contains: word, actionPrompt: `Look into what is ${word}`,
+      })).id;
+      const [broken, content] = [await waitingFor('build is Broken'), await waitingFor('content')];
       const trigDone = new Promise<void>((resolve) => {
         const unsub = client.subscribeEvents((env) => {
           if (env.sessionId !== sess.id && env.sessionId !== taintedSess.id && env.event.type === 'turn.completed') {
@@ -199,21 +190,13 @@ describe('#15: Daemon integration for Memory, Knowledge, Triggers, Schedules, Wo
           }
         });
       });
-      await client.call('triggers.evaluate', { eventType: 'ci.failed', payloadText: 'ERR_BUILD in step 3' });
+      for (const state of ['fine', 'broken']) await client.call('turn.send', { sessionId: sess.id, content: `Say that the build is ${state}` });
       await trigDone;
-      expect(seenPrompts.length).toBeGreaterThan(promptCountBefore);
-      expect(seenPrompts.some((p) => p.includes('Investigate ERR_BUILD immediately'))).toBe(true);
+      const firings = async (triggerId: string): Promise<number> => (await client.call<{ total: number }>('triggers.firings', { triggerId })).total;
+      expect([await firings(broken), await firings(content)]).toEqual([1, 0]);
+      expect(seenPrompts.some((p) => p.includes('Look into what is build is Broken'))).toBe(true);
 
-      // 3. Schedule created & evaluated cleanly via schedules.due
-      const createdSched = await client.call<{ id: string }>('schedules.create', {
-        name: 'Periodic Check Job',
-        cron: '* * * * *',
-        prompt: 'Run check',
-      });
-      const dueRes = await client.call<{ due: Array<{ id: string }> }>('schedules.due', {});
-      expect(dueRes.due.some((s) => s.id === createdSched.id)).toBe(true);
-
-      // 4. Workflow step executes inside daemon and persists run history with hydrated steps
+      // 3. Workflow step executes inside daemon and persists run history with hydrated steps
       await client.call('workflows.define', {
         id: 'wf_mh_echo',
         name: 'Echo WF',

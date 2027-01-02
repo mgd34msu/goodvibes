@@ -3286,7 +3286,6 @@ describe('Shell AST, System One Batteries, Local Logprobs & Autonomy', () => {
       let askedQuestionNames: string[] = [];
       const capturePort: JudgmentPort = {
         model: 'mock-jev',
-        health: () => [],
         async ask(request) {
           askedQuestionNames = Object.keys(request.questions);
           const answers = Object.fromEntries(

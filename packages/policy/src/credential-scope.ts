@@ -24,7 +24,7 @@ export interface CredentialScopeDeclaration {
    * this high-privilege daemon-internal secret.
    */
   readonly blockInternalSecretRef?: boolean | undefined;
-  /** No secret, but a word such as `global`: it is stored beside a key and stays readable in every text. */
+  /** No secret, but a word such as `global` or an email address: it is stored beside a key and stays readable in every text. */
   readonly isOpen?: true | undefined;
 }
 
@@ -121,6 +121,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'forgejo.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon verifies Forgejo webhook HMAC signatures (dotted alias).' },
   { key: 'LINEAR_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-linear manages Linear issues.' },
   { key: 'JIRA_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon tracker-jira manages Jira issues.' },
+  { key: 'JIRA_EMAIL', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'Email address of the Jira account whose token tracker-jira uses.' },
 
   // Channels & personal ops
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds the Slack socket.' },
@@ -139,6 +140,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
   { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
   { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
+  { key: 'CALDAV_USERNAME', match: 'exact', scope: 'daemon-needed', isOpen: true, why: 'User name mod-calendar signs in to the CalDAV server with.' },
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
   { key: 'homeassistant.address', match: 'exact', scope: 'daemon-needed', why: 'Address that mod-homeassistant sends its token to, saved in one write with it.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
@@ -306,6 +308,12 @@ export function classifyCredentialScope(key: string): CredentialScopeDeclaration
     if (decl.match === 'exact' && lower === declLower) return decl;
   }
   return undefined;
+}
+
+/** Whether GoodVibes itself uses the key stored under this name. What is open beside a key is none. */
+export function isKeyOfDaemon(name: string): boolean {
+  const decl = classifyCredentialScope(name);
+  return decl?.scope === 'daemon-needed' && !decl.isOpen;
 }
 
 export function resolveEffectiveCredentialScope(

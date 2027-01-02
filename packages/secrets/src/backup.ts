@@ -113,7 +113,7 @@ export function isCloneModeExcludedVaultKey(key: string): boolean {
 
 /** What an import replaces as a whole: the old one goes even when the backup has none. Other files stay unless the backup has them. */
 const REPLACED_HOME_FILES: readonly string[] = [
-  'goodvibes.db', 'decisions.db', 'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
+  'goodvibes.db', 'decisions.db', 'secrets.enc', 'secrets.key', 'secrets.key.meta',
 ];
 
 /** With a backup that comes from the service: how large it is at most, as nobody knows before how small it gets packed. */

@@ -783,7 +783,7 @@ describe('Daemon integration wiring regressions', () => {
     }
   });
 
-  test('onPromptTrigger acquires only a single slot (works with maxConcurrentTriggerRuns === 1), mod-cluster bridges config bidirectionally, MCP op:// fails closed, WhatsApp async op:// works, and multi-project skills autoDiscover preserves workspace precedence', async () => {
+  test('mod-cluster bridges config bidirectionally, MCP op:// fails closed, WhatsApp async op:// works, and multi-project skills autoDiscover preserves workspace precedence', async () => {
     const dataDir = makeTempDir('gv-triggers-cluster-');
     const proj1Dir = makeTempDir('gv-proj1-');
     const proj2Dir = makeTempDir('gv-proj2-');
@@ -863,42 +863,7 @@ describe('Daemon integration wiring regressions', () => {
       expect(sharedSkill?.sourceTier).toBe('workspace');
       expect(skillsList.result?.skills.some((s) => s.name === 'proj2-only')).toBe(true);
 
-      // 2. Single trigger run slot acquisition with maxConcurrentTriggerRuns === 1
-      // Create a session in Proj1 so `resolveTargetProject` unambiguously resolves the most-recently-active project
-      const anchorSess = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
-        projectId: p1.result!.id,
-        title: 'Anchor Session',
-      });
-      expect(anchorSess.ok).toBe(true);
-      expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-triggers', enabled: true })).ok).toBe(true);
-      const ruleRes = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'triggers.create', {
-        name: 'OneSlotRule',
-        eventType: 'stream.alert',
-        operator: 'contains',
-        contains: 'FIRE_NOW',
-        actionPrompt: 'Handle stream alert',
-        cooldownMs: 0,
-      });
-      expect(ruleRes.ok).toBe(true);
-
-      // Configure maxConcurrentTriggerRuns = 1 and evaluate stream prompt trigger
-      const triggerCompleted = new Promise<string>((resolveDone) => {
-        const unsub = daemon.sink.subscribe((env) => {
-          if (env.event.type === 'turn.completed' && env.event.content.includes('Handle stream alert')) {
-            unsub();
-            resolveDone(env.sessionId ?? '');
-          }
-        });
-      });
-      const evalRes = await rpc(daemon.url, daemon.token, 'triggers.evaluate', {
-        eventType: 'stream.alert',
-        payloadText: 'FIRE_NOW',
-      });
-      expect(evalRes.ok).toBe(true);
-      const trigSessId = await triggerCompleted;
-      expect(trigSessId.length).toBeGreaterThan(0);
-
-      // 3. mod-cluster live bidirectional config bridge
+      // 2. mod-cluster live bidirectional config bridge
       expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true })).ok).toBe(true);
       const grp = await rpc(daemon.url, daemon.token, 'cluster.group.create', { name: 'BridgeGroup' });
       expect(grp.ok).toBe(true);
@@ -925,7 +890,7 @@ describe('Daemon integration wiring regressions', () => {
       expect(localAfterCluster.ok).toBe(true);
       expect(localAfterCluster.result?.value).toBe('elevenlabs');
 
-      // 4. MCP server op:// fails closed when unresolved (never sends literal "op://...")
+      // 3. MCP server op:// fails closed when unresolved (never sends literal "op://...")
       const mcpUnresolved = await rpc(daemon.url, daemon.token, 'mcp.servers.add', {
         id: 'fail-closed-mcp',
         transport: 'http',
@@ -936,7 +901,7 @@ describe('Daemon integration wiring regressions', () => {
       expect(mcpUnresolved.ok).toBe(false);
       expect(mcpUnresolved.message ?? '').toMatch(/"authorization" comes from 1Password/);
 
-      // 5. WhatsApp webhook with op:// stored under `whatsapp.appSecret` works via ingestWhatsAppWebhookAsync
+      // 4. WhatsApp webhook with op:// stored under `whatsapp.appSecret` works via ingestWhatsAppWebhookAsync
       daemon.secrets.registerExternalRefResolver('op', async (ref) =>
         ref === 'op://Vault/WhatsApp/app-secret' ? 'wa-resolved-hmac-secret-test' : undefined,
       );

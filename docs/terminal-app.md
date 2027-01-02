@@ -94,7 +94,7 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 - **Tailscale**: Open GoodVibes to the devices of your Tailscale network, see everything on this computer that is open to them, and close one address at a time.
 - **Cloudflare**: Reach GoodVibes under a name of your own domain: give it a key for Cloudflare, set up the name and the email addresses that get in, open and close the tunnel, and switch it all off.
 - **Linked Computers**: Other computers with GoodVibes that chats can move to. Link one, enter its token, or end the link.
-- **Measurements**: Send how long replies and tools took and how many tokens they used to a program of yours that takes OpenTelemetry, with its address and key, or save them as a file.
+- **Measurements**: Send how long replies and tools took and how many tokens they used to a program of yours that takes OpenTelemetry, with its address and key, or save them as a file. Use of a model that GoodVibes did not see is added to the history here.
 - **Cut Off or Not Delivered**: Replies, messages, notifications and other things that a restart cut off, or that failed at every try. Read what happened, have it done again, or leave it.
 - **Copied Installation**: Only in a copy of an installation that goes on (`goodvibes backup import --mode clone`). Stop the assistant, schedules, watches and chat listeners that came with the copy on this computer, or let them run on both.
 - **Keys and Passwords**: The names of what GoodVibes keeps encrypted. Store a key, with the address of the server it is for when that service can run on a server of your own, enter another one in its place, or delete it. Typing finds one by its name.

@@ -976,7 +976,7 @@ export function handleInspectorModalKey(
       return;
     }
     const { rights } = tui.client.getState();
-    if (rights && (wm.resourceKind === 'worktrees' || wm.resourceKind === 'checkpoints')) {
+    if (rights && ['worktrees', 'checkpoints', 'workflows', 'schedules'].includes(wm.resourceKind)) {
       wm.statusNotice = failedNotice(limitedLine(rights));
       actions.renderNow();
       return;

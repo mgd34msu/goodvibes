@@ -1,8 +1,8 @@
 /** The notes about the person: a new one, and all there are, page by page. */
 import { memo } from 'react';
 import {
-  addOwnerNote, deleteOwnerNote, NOTE_ABOUT, NOTE_TOLD, undoOwnerNoteChange, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft,
-  type ProgramRpcCall,
+  addOwnerNote, deleteOwnerNote, NOTE_ABOUT, NOTE_TOLD, noteTold, noteToldChoices, undoOwnerNoteChange,
+  type GoodVibesClient, type OwnerNote, type OwnerNoteDraft, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import type { OwnChanges } from '../lib/optimistic-changes.ts';
@@ -51,7 +51,6 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
   const [typed, setTyped] = usePlaceState('typed.personal.note', NEW_NOTE);
   const { run } = useClientCalls(client, onNotify, () => change({ text: '' }));
   const change = (changed: Partial<OwnerNoteDraft>): void => setTyped((now) => ({ ...now, ...changed }));
-  const isAddress = typed.section === 'addresses';
 
   const add = async (): Promise<void> => {
     const emptied = emptiedSince();
@@ -101,11 +100,10 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
           <select
             className="gv-select"
             aria-label="Whether the agent is told"
-            disabled={isAddress}
-            value={isAddress ? 'closed' : typed.disclosure}
+            value={noteTold(typed)}
             onChange={(e) => change({ disclosure: e.target.value as OwnerNoteDraft['disclosure'] })}
           >
-            {Object.entries(NOTE_TOLD).map(([id, when]) => <option key={id} value={id}>{when}</option>)}
+            {noteToldChoices(typed.section).map((id) => <option key={id} value={id}>{NOTE_TOLD[id]}</option>)}
           </select>
         </Field>
       </div>

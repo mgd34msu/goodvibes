@@ -5,6 +5,7 @@ import {
   firstChars,
   PURCHASE_TOOL,
   shortTitle,
+  type ApprovalRecord,
   type AssistantMachines,
   type DriverId,
   type EventEnvelope,
@@ -72,6 +73,11 @@ const PUSH_BODY_CHARS = 180;
 const PUSH_READ_CHARS = 4_000;
 /** What the history of a trigger says about an event. All of it stands in its chat. */
 const TRIGGER_ABOUT_CHARS = 300;
+/** What a card asks, for a trigger that waits for words in it. */
+const askedInCard = ({ toolName, summary, detail, change, deletes = [], reason, askedBy, folder, questions = [] }: ApprovalRecord): string => [
+  summary, detail, change?.path, change?.text, ...deletes, reason, askedBy, folder, toolName,
+  ...questions.flatMap(({ question, options }) => [question, ...options.map(({ label }) => label)]),
+].filter(Boolean).join('\n');
 
 /** What keeps a text from outside from agents. */
 const SOMETHING_PRIVATE = 'a password, a key or something else private';
@@ -876,6 +882,7 @@ export function createDaemonChannelBridge(deps: {
       const about = [sourceSession && `in "${sourceSession.title}"`, what].filter(Boolean).join(', ');
       live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, {
         source: { projectId: eventProject?.id, about: about ? firstChars(about, TRIGGER_ABOUT_CHARS) : undefined },
+        said: ev.type === 'turn.completed' ? ev.content : ev.type === 'approval.requested' ? askedInCard(ev.approval) : what,
       }).catch(() => {});
     }
   };
@@ -1132,6 +1139,7 @@ export function createDaemonChannelBridge(deps: {
       });
       live.triggersEngine.evaluateAndExecute('watcher.changed', payload, undefined, {
         source: { projectId: eventProject?.id, about: resolvedChangePath, watcher: { id: ch.watcherId, path: resolvedChangePath } },
+        said: [ch.label, ch.path, resolvedChangePath, ch.eventKind].join('\n'),
       }).catch(() => {});
     }
   };

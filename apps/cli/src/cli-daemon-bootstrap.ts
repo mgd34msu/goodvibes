@@ -1119,7 +1119,6 @@ const SSH_CLIENT_READONLY_FILES = [
   'secrets.enc',
   'secrets.key',
   'secrets.key.meta',
-  'secrets.key.dpapi',
   'mcp-tool-pins.json',
   'managed-policy.json',
   'calibration.json',

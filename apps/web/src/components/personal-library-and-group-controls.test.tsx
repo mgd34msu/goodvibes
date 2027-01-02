@@ -647,7 +647,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         const status = String(params?.['status']) as 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
         const email = String(params?.['attendeeEmail']);
         events[0] = { ...events[0]!, attendees: [{ email, status }] };
-        return { ...events[0], ...shown() };
+        return { ...events[0], isSent: true, ...shown() };
       },
       'calendar.importIcs': () => {
         events.push({

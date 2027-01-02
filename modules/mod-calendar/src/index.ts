@@ -766,12 +766,15 @@ interface Invitation {
   readonly seriesUid?: string | undefined;
 }
 
-const isInvited = ({ attendees = [] }: CalendarEventRecord, email: string): boolean =>
+const isInvited = (attendees: readonly CalendarAttendee[] = [], email: string): boolean =>
   attendees.some((one) => one.email.toLowerCase() === email.toLowerCase());
 
-const withAnswer = (event: CalendarEventRecord, email: string, status: RsvpStatus): CalendarAttendee[] => (isInvited(event, email)
-  ? event.attendees!.map((one) => (one.email.toLowerCase() === email.toLowerCase() ? { ...one, status } : one))
-  : [...(event.attendees ?? []), { email, status }]);
+const answerIn = (attendees: readonly CalendarAttendee[] = [], email: string): RsvpStatus | null =>
+  attendees.find((one) => one.email.toLowerCase() === email.toLowerCase())?.status ?? null;
+
+const withAnswer = (attendees: readonly CalendarAttendee[] = [], email: string, status: RsvpStatus): readonly CalendarAttendee[] => (isInvited(attendees, email)
+  ? attendees.map((one) => (one.email.toLowerCase() === email.toLowerCase() ? { ...one, status } : one))
+  : [...attendees, { email, status }]);
 
 interface CaldavSyncInput {
   readonly url?: string | undefined;
@@ -1704,8 +1707,9 @@ export class CalendarStore {
     const recurrenceId = input.recurrenceId !== undefined
       ? parseStrictIso(input.recurrenceId, 'recurrenceId').canonical
       : undefined;
-    const attendees = input.attendees && input.attendees.length > 0
-      ? input.attendees.map((att) => ({
+    const invited = CalendarStore.isReadAgain({ ...input, id }) ? this.withAnswersHere({ ...input, id, calendarId }) : input.attendees;
+    const attendees = invited && invited.length > 0
+      ? invited.map((att) => ({
           ...att,
           email: assertSafeAttendeeEmail(att.email),
           ...(att.name !== undefined ? { name: att.name.trim() } : {}),
@@ -1959,13 +1963,63 @@ export class CalendarStore {
   /** Notes an answer here only. */
   rsvp(eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series'): CalendarEventRecord {
     const email = assertSafeAttendeeEmail(attendeeEmail);
-    const { event, dates } = this.invitationOf(eventId, scope);
+    const { event, dates, seriesUid } = this.invitationOf(eventId, scope);
+    const remember = (answered: CalendarEventRecord, id = answered.id): void => {
+      if (!CalendarStore.isReadAgain(answered)) return;
+      const shown = answerIn(answered.attendees, email);
+      const ofSeries = this.db.query<{ was: string | null }, [string, string, string | null]>(
+        'SELECT was FROM mod_calendar_answers WHERE event_id = ? AND email = ? AND status = ?',
+      ).get(CalendarStore.wholeId(answered, answered.seriesUid), email.toLowerCase(), shown);
+      this.db.query(
+        `INSERT INTO mod_calendar_answers (event_id, calendar_id, email, status, was) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(event_id, email) DO UPDATE SET status = excluded.status`,
+      ).run(id, answered.calendarId, email.toLowerCase(), status, ofSeries ? ofSeries.was : shown);
+    };
+    const store = (answered: CalendarEventRecord): CalendarEventRecord => {
+      remember(answered);
+      return this.upsert({ ...answered, attendees: withAnswer(answered.attendees, email, status) });
+    };
     return this.db.transaction(() => {
+      // Of a Google series, later dates come in time as events of their own.
+      if (seriesUid) remember(event, CalendarStore.wholeId(event, seriesUid));
       for (const date of dates) {
-        if (isInvited(date, email)) this.upsert({ ...date, attendees: withAnswer(date, email, status) });
+        if (isInvited(date.attendees, email)) store(date);
       }
-      return this.upsert({ ...event, attendees: withAnswer(event, email, status) });
+      return store(event);
     })();
+  }
+
+  /**
+   * Those invited, with the answers that were only noted here: the calendar the event comes from doesn't have them. Once it says
+   * something else of an address than it did then, that counts.
+   */
+  private withAnswersHere(ev: Pick<CalendarEventRecord, 'id' | 'calendarId' | 'seriesUid' | 'attendees'>): readonly CalendarAttendee[] | undefined {
+    return this.db.query<{ email: string; status: RsvpStatus; was: string | null }, [string, string]>(
+      `SELECT email, status, was FROM mod_calendar_answers
+        WHERE event_id = ?1 OR (event_id = ?2 AND email NOT IN (SELECT email FROM mod_calendar_answers WHERE event_id = ?1))`,
+    ).all(ev.id, ev.seriesUid ? CalendarStore.wholeId(ev, ev.seriesUid) : ev.id)
+      .reduce((attendees, { email, status, was }) => (answerIn(attendees, email) === was ? withAnswer(attendees, email, status) : attendees), ev.attendees);
+  }
+
+  /**
+   * After a calendar that doesn't learn of the answers was read: each date of a series that was answered alone stays an event of
+   * its own, which that calendar doesn't have.
+   */
+  private keepAnsweredDates(calendarId: string, storedIds: Set<string>): void {
+    const answers = this.db.query<{ event_id: string; email: string; status: RsvpStatus }, [string]>(
+      "SELECT event_id, email, status FROM mod_calendar_answers WHERE calendar_id = ? AND event_id LIKE '%@%'",
+    ).all(calendarId);
+    const kept = new Map<string, CalendarEventRecord>();
+    for (const { event_id: id, email, status } of answers) {
+      const mark = id.lastIndexOf('@');
+      if (storedIds.has(id) || !storedIds.has(id.slice(0, mark))) continue;
+      const series = this.get(id.slice(0, mark));
+      const dateMs = Number(id.slice(mark + 1));
+      if (!series || startsOfSeries(series, dateMs, dateMs, 1).starts.length === 0) continue;
+      const date = kept.get(id) ?? CalendarStore.ownDate(series, dateMs);
+      kept.set(id, { ...date, attendees: withAnswer(date.attendees, email, status) });
+    }
+    for (const date of kept.values()) storedIds.add(this.upsert(date).id);
   }
 
   /** A part of the CalDAV server in the settings. */
@@ -2033,11 +2087,14 @@ export class CalendarStore {
     ).run(etag, accountId, remoteHref);
   }
 
-  /** Answers an invitation at the account its event comes from, and here. */
-  async rsvpWithSync(eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series'): Promise<CalendarEventRecord> {
+  /** Answers an invitation at the account its event comes from, and here. `isSent` is false when it has none: nobody else learns of the answer then. */
+  async rsvpWithSync(
+    eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series',
+  ): Promise<CalendarEventRecord & { readonly isSent: boolean }> {
     this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const { event: existing, dateIso, seriesUid } = this.invitationOf(eventId, scope);
+    let isSent = false;
     let updatedEtag = existing.etag;
     let caldavEtagUpdated = false;
     let caldavAccountId: string | undefined;
@@ -2051,10 +2108,12 @@ export class CalendarStore {
           status,
           existing.calendarId || 'primary',
         );
+        isSent = true;
       } else if (acc?.provider === 'msgraph-oauth' && existing.id.startsWith('msgraph_')) {
         await this.accounts.rsvpMicrosoftGraphEvent(
           acc.id, seriesUid ?? CalendarStore.extractMsGraphRemoteEventId(existing), status, existing.calendarId,
         );
+        isSent = true;
       } else if (acc?.provider === 'caldav' && existing.remoteHref) {
         caldavAccountId = acc.id;
         const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc, existing);
@@ -2088,6 +2147,7 @@ export class CalendarStore {
         }
         updatedEtag = nextEtag;
         caldavEtagUpdated = true;
+        isSent = true;
       }
     }
     this.assertNotDisposed();
@@ -2107,7 +2167,7 @@ export class CalendarStore {
     if (caldavAccountId && existing.remoteHref && caldavEtagUpdated) {
       this.syncSiblingEtagsForRemoteHref(caldavAccountId, existing.remoteHref, updatedEtag ?? null);
     }
-    return finalRecord;
+    return { ...finalRecord, isSent };
   }
 
   /** Store the events of a file. `timeZone` is the clock for times it gives without a zone (default: the owner's). */
@@ -2132,7 +2192,7 @@ export class CalendarStore {
     readonly untrustedExternal: boolean;
     readonly timeZone?: string | undefined;
     readonly subscriptionId?: string | undefined;
-  }): Promise<{ readonly imported: number; readonly storedIds: ReadonlySet<string> }> {
+  }): Promise<{ readonly imported: number; readonly storedIds: Set<string> }> {
     const { calendarId, untrustedExternal, subscriptionId } = into;
     const times = createIcsTimeReader(survey.zoneLines, into.timeZone ?? this.localTimeZone());
     const read = createIcsEventReader(calendarId, undefined, times);
@@ -2176,23 +2236,28 @@ export class CalendarStore {
   }
 
   /** Whether an event comes from Google or a CalDAV server without an account here: with the values in the environment. */
-  private static isFromEnvironment(ev: CalendarEventRecord): boolean {
+  private static isFromEnvironment(ev: Pick<CalendarEventRecord, 'id' | 'accountId' | 'subscriptionId' | 'remoteHref'>): boolean {
     return !ev.accountId && !ev.subscriptionId && (Boolean(ev.remoteHref) || ev.id.startsWith('gcal_'));
   }
 
-  /** The id a deleted event is remembered by. The dates of a Google series are events of their own; `seriesUid` stands for all of them. */
-  private static deletedId(ev: CalendarEventRecord, seriesUid?: string): string {
+  /** Whether an event comes from a calendar that is read again and again, but doesn't learn of what is changed here. */
+  private static isReadAgain(ev: Parameters<typeof CalendarStore.isFromEnvironment>[0]): boolean {
+    return Boolean(ev.subscriptionId) || CalendarStore.isFromEnvironment(ev);
+  }
+
+  /** The id that stands for an event with all its dates. Those of a Google series are events of their own; `seriesUid` stands for all of them. */
+  private static wholeId(ev: Pick<CalendarEventRecord, 'id' | 'calendarId' | 'recurrenceId'>, seriesUid?: string): string {
     return seriesUid ? gcalEventId(ev.calendarId, seriesUid) : CalendarStore.seriesIdOf(ev);
   }
 
   /** Remember that the user deleted an event, or with `dateIso` one date of it, that was only deleted here: its calendar still has it. */
   private rememberDeleted(ev: CalendarEventRecord, what: { readonly dateIso?: string; readonly seriesUid?: string | undefined } = {}): void {
-    if (!ev.subscriptionId && !CalendarStore.isFromEnvironment(ev)) return;
+    if (!CalendarStore.isReadAgain(ev)) return;
     this.db.query(
       `INSERT INTO mod_calendar_deleted (event_id, calendar_id, dates_json) VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE json_array(?3) END)
        ON CONFLICT(event_id) DO UPDATE SET
          dates_json = CASE WHEN ?3 IS NULL OR dates_json IS NULL THEN NULL ELSE json_insert(dates_json, '$[#]', ?3) END`,
-    ).run(CalendarStore.deletedId(ev, what.seriesUid), ev.calendarId, what.dateIso ?? null);
+    ).run(CalendarStore.wholeId(ev, what.seriesUid), ev.calendarId, what.dateIso ?? null);
   }
 
   /**
@@ -2455,6 +2520,7 @@ export class CalendarStore {
         subscriptionId,
       });
       const slice = this.storing(subscriptionId);
+      await slice(() => this.keepAnsweredDates(res.calendarId, storedIds));
       if (!survey.whole) {
         await slice(() => this.accounts.commitPartOfFeed(subscriptionId, res.movedTo));
         throw new CalendarSyncError('other', 'What the server of this feed gives is not a whole calendar, so some of its events can be missing.');
@@ -2660,6 +2726,7 @@ export class CalendarStore {
       { fromIso: input.fromIso, toIso: input.toIso },
     )));
     assertStillWanted();
+    if (!acc) await slice(() => this.keepAnsweredDates(calendarId, storedIds));
     const isWhole = complete && !input.fromIso && !input.toIso;
     if (isWhole) {
       const folderOf = (href: string): string => href.slice(0, href.lastIndexOf('/') + 1);
@@ -3620,6 +3687,7 @@ export function createCalendarModule(
         'mod_calendar_accounts',
         'mod_calendar_subscriptions',
         'mod_calendar_deleted',
+        'mod_calendar_answers',
         'mod_calendar_sync_marks',
         'mod_calendar_calendars',
         'mod_calendar_lists',

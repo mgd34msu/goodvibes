@@ -135,14 +135,18 @@ export const hasDatesToAnswer = (ev: CalendarEvent): boolean => eventRepeats(ev)
 export const ANSWERED_DATES = [['date', 'Only this date'], ['series', 'The whole series']] as const;
 type AnsweredDates = (typeof ANSWERED_DATES)[number][0];
 
-/** Answers an invitation, and says so. Of a repeating event `scope` is what the answer is for. */
+/** Answers an invitation, and says whether the organizer hears of it. Of a repeating event `scope` is what the answer is for. */
 export async function answerInvitation(
   client: Caller, ev: CalendarEvent, address: string, [status, label]: (typeof EVENT_ANSWERS)[number], scope: AnsweredDates,
 ): Promise<string> {
   const isOfMany = hasDatesToAnswer(ev);
-  await client.call('calendar.rsvp', { eventId: ev.id, attendeeEmail: address, status, ...(isOfMany ? { scope } : {}) });
+  const { isSent } = await client.call<{ isSent: boolean }>('calendar.rsvp', {
+    eventId: ev.id, attendeeEmail: address, status, ...(isOfMany ? { scope } : {}),
+  });
   const what = !isOfMany ? `"${ev.title}"` : scope === 'series' ? `all dates of "${ev.title}"` : `"${ev.title}" on ${eventWhen(ev)}`;
-  return `Answered "${label}" to ${what}`;
+  return isSent
+    ? `Answered "${label}" to ${what}`
+    : `Your answer "${label}" to ${what} is kept here only. GoodVibes can't send it to the organizer of this event, so tell them yourself.`;
 }
 
 /** Deletes an event; of one that repeats this date or the whole series. False when it was gone already. */

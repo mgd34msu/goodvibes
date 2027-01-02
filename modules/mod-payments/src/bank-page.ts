@@ -1,7 +1,7 @@
 /** Reads what the bank of the buyer shows when it checks a payment. Its page is a stranger's, so it says nothing about the order. */
 import { firstChars } from '@goodvibes/contracts';
 import { extractMonetaryMinorValues, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
-import { PAID_RE } from './order-result.ts';
+import { PAID_RE } from './order-answer-page.ts';
 
 /** What a bank asks for stands at the beginning of its page. */
 const READ_CHARS = 20_000;

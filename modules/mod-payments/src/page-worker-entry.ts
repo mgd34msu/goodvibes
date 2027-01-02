@@ -1,6 +1,7 @@
 /** The thread that reads the pages of shops: a page can be of any length, and the conversations go on meanwhile. */
 import { readBankPage } from './bank-page.ts';
-import { belongsToApprovedOrder, readOrderAnswer, readOrderList, showsAmount } from './order-result.ts';
+import { readOrderAnswer } from './order-answer-page.ts';
+import { belongsToApprovedOrder, readOrderList, showsAmount } from './order-result.ts';
 import { readApprovedTerms } from './terms-check.ts';
 
 const READERS = { belongsToApprovedOrder, readApprovedTerms, readBankPage, readOrderAnswer, readOrderList, showsAmount };

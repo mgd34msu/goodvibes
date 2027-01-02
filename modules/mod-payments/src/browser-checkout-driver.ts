@@ -33,13 +33,13 @@ import {
   type OrderAnswer,
   type OrderAnswerTiming,
   type OrderListReading,
-  type OrderReading,
   type PageBefore,
   type SeenStranger,
   type SentOrder,
   type ShownPage,
   type StrangerPlace,
 } from './order-result.ts';
+import type { OrderReading } from './order-answer-page.ts';
 import { findNextStep, type Press, type StepPage } from './checkout-next-step.ts';
 import { asksOfFrames, placeAtBank, placeOfButton, placesIn, readTotal } from './order-frames.ts';
 import { readPage } from './page-reading.ts';

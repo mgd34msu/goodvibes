@@ -9,6 +9,7 @@ import {
   type MinorUnits,
 } from './money.ts';
 import type { NextStep, StepPage } from './checkout-next-step.ts';
+import type { OrderReading } from './order-answer-page.ts';
 
 export interface OrderAnswerTiming {
   /** How long a changed page has to stay the same before the decision model reads it. */
@@ -26,68 +27,6 @@ export const ORDER_OUTCOMES = {
   verification_required: 'The bank wants the user to confirm the payment.',
   unclear: 'The shop\'s answer does not show whether it took the order.',
 } as const;
-
-export interface OrderReading {
-  readonly status: 'confirmed' | 'failed' | 'verification_required';
-  /** Only an order number says so, which a page may show before the order is through. */
-  readonly byOrderNumber?: boolean | undefined;
-}
-
-/** A payment service speaks of the payment only, and the order is through once that is. */
-export const PAID_RE =
-  /\bpayment\s+(?:(?:was|is|has\s+been)\s+)?(?:successful|successfully|complete|completed|received|approved|accepted)\b|\b(?:successfully|you(?:['’]ve|\s+have)?)\s+paid\b|\bzahlung\s+(?:war\s+|ist\s+)?erfolgreich\b|\bpaiement\s+(?:a\s+été\s+)?(?:réussi|accepté|effectué)|\bpago\s+(?:realizado|completado|aceptado)\b|\bpagamento\s+(?:completato|riuscito|effettuato)\b|\bbetaling\s+(?:is\s+)?(?:gelukt|geslaagd)\b/i;
-
-/** A shop also writes what happens "once your payment is received", so there a sentence has to say just that and nothing else. */
-const PAID_AT_SHOP_RE = new RegExp(
-  `^[^\\p{L}?]*(?:(?:thank\\s+you|thanks|success|merci|danke|vielen\\s+dank|gracias|grazie|bedankt)[^\\p{L}?]+)?(?:(?:your|the|ihre|die|votre|le|su|el|il|uw|je|de)\\s+)?(?:${PAID_RE.source})(?:[^\\p{L}?]*$|[^\\p{L}?]+(?:and|thank|thanks|we|und|et|y|e|en)\\b)`,
-  'iu',
-);
-
-/**
- * Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome.
- * `isService` is for what a payment service shows in the shop's place.
- */
-export function readOrderAnswer(title: string, text: string, isService = false): OrderReading | null {
-  const cleanTitleLower = stripInvisibleFormatChars(title).toLowerCase();
-  // Long empty stretches would take the expressions below very long.
-  const combined = stripInvisibleFormatChars(`${title}\n${text}`).toLowerCase().replace(/\s{2,}/g, (gap) => (gap.includes('\n') ? '\n' : ' '));
-  // Strip passive reCAPTCHA/hCaptcha/3DS legal footers ("Protected by reCAPTCHA...", "uses 3D Secure")
-  // and conditional support boilerplate ("if your card is declined, contact support") before evaluating
-  // active failure or 3DS/OTP verification cues so a draft `Order #...` on a failure/challenge page
-  // can never be misclassified as `'confirmed'`.
-  const combinedWithoutPassiveDisclosures = combined.replace(
-    /\b(?:protected|secured)\s+by\s+(?:re|h)?captcha\b|\b(?:re|h)?captcha[\s.,:;·—–-]*(?:privacy|terms|and\s+the\s+google)\b|\buses\s+(?:(?:re|h)?captcha|3-?d\s*secure)\b/gi,
-    ' ',
-  );
-  const combinedWithoutHelpDisclosures = combinedWithoutPassiveDisclosures.replace(
-    /\b(?:if|in\s+case)\s+(?:your\s+)?(?:card|payment|order|transaction)?\s*(?:is|was|gets|were)?\s*(?:declined|rejected|failed|fails|unsuccessful)[^.!?\n]*/gi,
-    ' ',
-  );
-  const hasNegatedConfirmation = /\b(?:not|never|unable\s+to\s+be)\s+(?:confirmed|placed|completed)\b/.test(combined);
-  const hasFailureOrVerifyTitle = /\b(?:payment\s+failed|declined|card\s+rejected|verify\s+purchase|3-?d\s*secure|security\s+verification)\b/.test(cleanTitleLower);
-  const hasActiveVerificationChallenge = /3-?d\s*secure|verify\s+(?:your\s+)?(?:purchase|identity|payment|card)|enter\s+(?:the\s+)?(?:\d-digit|verification|security|one-time)\s*code|one-time\s+(?:code|passcode|password)|\botp\b|captcha/.test(
-    combinedWithoutPassiveDisclosures,
-  );
-  const hasActivePaymentFailure = /\b(?:declined|payment\s+failed|could\s+not\s+be\s+processed|card\s+rejected|insufficient\s+funds)\b/.test(
-    combinedWithoutHelpDisclosures,
-  );
-  const hasStrongConfirmation =
-    !hasNegatedConfirmation
-    && !hasFailureOrVerifyTitle
-    && !hasActiveVerificationChallenge
-    && /thank\s+you\s+for\s+your\s+order|order\s+confirmed|your\s+order\s+(?:is|has\s+been)\s+(?:confirmed|placed|received)|receipt\s+emailed|purchase\s+complete/.test(combined);
-  // A page that thanks for the order and also speaks of a failed payment shows neither for certain.
-  if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed' };
-  if (hasActiveVerificationChallenge) return { status: 'verification_required' };
-  if (hasActivePaymentFailure) return { status: 'failed' };
-  const isPaid = isService ? PAID_RE.test(combined) : combined.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
-  if (isPaid && !hasNegatedConfirmation && !hasFailureOrVerifyTitle) return { status: 'confirmed' };
-  const hasOrderRefConfirmation =
-    !hasNegatedConfirmation
-    && !hasFailureOrVerifyTitle
-    && /order\s*(?:#|number)\s*[:#]?\s*[a-z0-9-]{2,}/.test(combined);
-  return hasOrderRefConfirmation ? { status: 'confirmed', byOrderNumber: true } : null;
-}
 
 export const showsAmount = (text: string, amount: MinorUnits, currency: string): boolean =>
   extractMonetaryMinorValues(stripInvisibleFormatChars(text), currency).includes(amount);

@@ -127,7 +127,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -245,6 +245,7 @@ import {
   type MailAttachments,
 } from './received-attachments.ts';
 import { lookOfDraft, SENT_MAILS_MIGRATION, SentMails, type HandedOver, type MissingCopy, type SentDraft } from './sent-mails.ts';
+import { nameOfGmail, nameOfImap, SETTINGS_MAILBOX_MIGRATION, SettingsMailbox } from './settings-mailbox.ts';
 import { sendViaSmtp } from './smtp.ts';
 
 /** So much of a file goes into one answer; as a multiple of three it leaves pieces that fit together as base64 too. */
@@ -350,6 +351,9 @@ const SERVER_KEYS = ['IMAP', 'SMTP'].flatMap((server) => ['PASSWORD', 'HOST', 'U
 
 /** So many mailboxes are asked together, and the next when one has answered. One that does not answer leaves room for the others. */
 const ASKED_AT_ONCE = 3;
+
+/** What the mails from the IMAP mailbox of the settings are known by here. Up to 4.7.1 the user was left out. */
+const namesInMails = ({ host, user }: Pick<ImapMailbox, 'host' | 'user'>): readonly [string, string] => [`${host}:${user}`, host];
 
 /** A mailbox on an IMAP server. */
 interface ImapSource {
@@ -535,6 +539,7 @@ export class EmailService {
   private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly sentMails: SentMails;
+  private readonly settingsMailbox: SettingsMailbox;
   /** Mailboxes in which the sent mails and the copies of drafts are being looked at. */
   private readonly tidying = new Set<string>();
   /** When a sent mail is looked for or put into its mailbox again, by its id. */
@@ -611,6 +616,7 @@ export class EmailService {
     );
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
+    this.settingsMailbox = new SettingsMailbox(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.draftCopies = new DraftCopies(this.db);
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
@@ -1318,7 +1324,7 @@ export class EmailService {
       names.some((name) => mailId === externalMailId(`imap:${name}:${numbering}:${uid}`));
     if (accountId === 'default') {
       const configured = await this.resolveDefaultImapConfigAsync();
-      return configured ? { mailbox: { ...configured, ...sockets }, hadNumber: hadNumberIn([configured.host]) } : undefined;
+      return configured ? { mailbox: { ...configured, ...sockets }, hadNumber: hadNumberIn(namesInMails(configured)) } : undefined;
     }
     const account = this.accounts.getAccount(accountId);
     if (account?.provider !== 'imap-smtp' || !account.imapHost) return undefined;
@@ -1562,6 +1568,7 @@ export class EmailService {
     } else {
       const defaultImap = await this.resolveDefaultImapConfigAsync();
       if (!defaultImap) throw new Error('No mailbox is connected that could keep the draft. Connect one first.');
+      this.settingsMailboxIs(nameOfImap(defaultImap));
       host = defaultImap.host;
       port = defaultImap.port;
       user = defaultImap.user;
@@ -2030,19 +2037,30 @@ export class EmailService {
 
   /** The mailbox set up in the settings. */
   private async defaultMailbox(): Promise<ConnectedMailbox | undefined> {
-    const isGone = (): boolean => this.disposed;
+    const common = (key: string): Pick<ConnectedMailbox, 'accountId' | 'key' | 'isGone'> => {
+      this.settingsMailboxIs(key);
+      return { accountId: 'default', key, isGone: () => this.disposed || this.settingsMailbox.isGone(key) };
+    };
     const gmail = await this.configuredGmail();
     if (gmail) {
       const { address } = await readGmailProfile((url) => gmail(url, this.disposeController.signal));
-      return {
-        kind: 'gmail', accountId: 'default', key: address ? `default-gmail:${address.toLowerCase()}` : 'default-gmail', address, isGone,
-        nameOf: (externalId) => externalId('default'),
-      };
+      return { kind: 'gmail', ...common(nameOfGmail(address)), address, nameOf: (externalId) => externalId('default') };
     }
     const source = await this.imapMailboxOf('default');
     if (!source) return undefined;
-    const { host, user } = source.mailbox;
-    return { kind: 'imap', accountId: 'default', key: `default-imap:${host}:${user}`, isGone, nameOf: (externalId) => externalId(host), source };
+    const [name, formerName] = namesInMails(source.mailbox);
+    const nameOf: ConnectedMailbox['nameOf'] = (externalId, messageId) => {
+      const former = externalId(formerName);
+      const stored = this.db.query<{ messageId: string | null }, [string]>(
+        "SELECT message_id AS messageId FROM mod_emails WHERE id = ? AND account_id = 'default'",
+      ).get(externalMailId(former));
+      return stored && !isOtherMail(stored.messageId, messageId) ? former : externalId(name);
+    };
+    return { kind: 'imap', ...common(nameOfImap(source.mailbox)), nameOf, source };
+  }
+
+  private settingsMailboxIs(name: string): void {
+    if (this.settingsMailbox.isNow(name)) this.mailsChanged();
   }
 
   /**
@@ -2299,9 +2317,11 @@ export class EmailService {
   /** Which mails of a sync have come in since the mailbox was connected. Asked before its first mails are noted. */
   private newsOfSync(mailbox: ConnectedMailbox): (mail: NewMail) => boolean {
     const { accountId, key, kind } = mailbox;
-    const isFirst = readWalk(this.db, key, GAP) === undefined && this.supervisor.getCursor(key, 'INBOX') === null
-      && this.newestFetched(accountId, kind === 'imap', 'received_at DESC LIMIT 1') === undefined;
-    return isFirst ? () => false : this.newsOf(mailbox, true);
+    if (readWalk(this.db, key, GAP) !== undefined || this.supervisor.getCursor(key, 'INBOX') !== null) return this.newsOf(mailbox, true);
+    const newest = this.newestFetched(accountId, kind === 'imap', 'received_at DESC LIMIT 1');
+    if (newest === undefined) return () => false;
+    // The server in the settings has another name now. Nobody knows whether that is another mailbox.
+    return accountId === 'default' ? ({ arrivedAt, receivedAt }) => (arrivedAt ?? receivedAt ?? 0) > newest : this.newsOf(mailbox, true);
   }
 
   /** The same for other mails. `otherwise` is said of a mailbox of which nobody knows when it was connected. */
@@ -3077,7 +3097,10 @@ export class EmailService {
             askOpenly: (url, init) => this.askOpenly(url, init),
           }, mail, gmailThread);
         } else if (defaultSmtp) {
-          needsCopy = this.resolveDefaultImapConfigAsync().then((imap) => imap !== null, () => true);
+          needsCopy = this.resolveDefaultImapConfigAsync().then((imap) => {
+            if (imap) this.settingsMailboxIs(nameOfImap(imap));
+            return imap !== null;
+          }, () => true);
           result = await sendOverSmtp(defaultSmtp.host, defaultSmtp.port, defaultSmtp.user, defaultSmtp.pass);
         }
       } catch (err) {

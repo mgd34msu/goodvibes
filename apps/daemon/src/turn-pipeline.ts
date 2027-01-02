@@ -123,6 +123,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { messageAfterHooks } from './hook-answers.ts';
+import { hookName } from './hook-refusal.ts';
 import { fetchKeys, READ_AT_ONCE } from './key-prefetch.ts';
 import { makePictures } from './image-generation.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
@@ -860,7 +861,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     signal: AbortSignal,
   ): Promise<PreHookOutcome | undefined> => {
     if (approvedBeforeReply.has(turnId) && approvedBeforeReply.get(turnId) === deniedBy) return undefined;
-    const hook = deniedBy ? `Your hook "${deniedBy}"` : 'One of your hooks';
+    const hook = hookName(deniedBy);
     if (isUnattended(sessionId) && !explicitOwnerTurn) {
       const why = `${hook} asks you before a reply, and you can't be asked when GoodVibes works by itself.`;
       return { allow: false, decision: 'deny', reason: reason ? `${why} What it says: ${reason}` : why };
@@ -1081,7 +1082,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           return {
             allow: false,
             decision: 'ask',
-            ...(res.reason ? { reason: res.reason } : {}),
+            reason: `${hookName(res.deniedBy)} asks${res.reason ? `: ${res.reason}` : ' you to confirm this.'}`,
             ...(mergedUpdatedInput ? { updatedInput: mergedUpdatedInput } : {}),
             ...(preToolContextParts.length > 0 ? { additionalContext: preToolContextParts.join('\n') } : {}),
           };

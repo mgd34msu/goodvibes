@@ -128,6 +128,9 @@ export const isBeforehand = (stage: string): boolean => stage.startsWith('pre-')
 
 export const isAboutTools = (stage: string): boolean => stage.endsWith('-tool');
 
+/** You can be asked before a tool and before a reply. Before a chat begins or is shortened, a hook that asks refuses. */
+const hasCard = (stage: string): boolean => stage === 'pre-tool' || stage === 'pre-turn';
+
 /** A command or an address decides, and the action is what the hook does when that says no. */
 export const isToldNo = (runner: string | undefined): boolean => runner === 'command' || runner === 'http';
 
@@ -211,7 +214,7 @@ export function hookText({ stage, toolPattern, action, runner = 'pattern' }: Lis
   const does: Readonly<Record<string, string>> = {
     ...HOOK_ACTIONS,
     ...(isToldNo(runner) ? { allow: 'Only notes it' } : {}),
-    ...(isLate ? { deny: 'Can no longer refuse anything', ask: 'Can no longer ask anything' } : {}),
+    ...(isLate ? { deny: 'Can no longer refuse anything', ask: 'Can no longer ask anything' } : hasCard(stage) ? {} : { ask: 'Refuses, as you can\'t be asked then' }),
   };
   const forWhich = isAboutTools(stage) ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}`
     : toolPattern === '*' ? ''
@@ -257,7 +260,7 @@ export function pastHookRunText({ stage, target, decision, durationMs }: PastHoo
   const took = durationMs < 1_000 ? `${durationMs} ms` : `${(durationMs / 1_000).toFixed(1)} s`;
   return [
     `${hookStageText(stage)}${isAboutTools(stage) ? `: ${target}` : ''}`,
-    isLate ? TOO_LATE : DID[decision] ?? decision,
+    isLate ? TOO_LATE : decision === 'ask' && !hasCard(stage) ? 'refused it, as you can\'t be asked then' : DID[decision] ?? decision,
     ...(durationMs > 0 ? [took] : []),
   ].join(' · ');
 }

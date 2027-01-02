@@ -119,7 +119,7 @@ export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | unde
   if (!field) return undefined;
   const { prompt, draft, submitting, problem, over } = field;
   const label = sanitizeDisplayText(prompt.label);
-  const fieldKey = (tui.keybindings.getBindings('secret.field')[0] ?? 'ctrl+s').toLowerCase();
+  const fieldKey = (tui.keybindings.getBindings('secret.field')[0] ?? '').toLowerCase();
   if (over) return { title: label, text: over, controls: [{ id: 'back', key: 'esc', label: 'back to your message' }], inField: true };
   if (submitting) return { title: label, text: '…', controls: [], inField: true };
   if (secretFieldsOf(tui).entered === field) {

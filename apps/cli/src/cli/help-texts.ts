@@ -1,4 +1,4 @@
-import { SUBCOMMAND_ALIASES, type CliCommand, type ParsedCliArgs } from './args-parse.ts';
+import { SUBCOMMAND_ALIASES, SUPPORT_BUNDLE_USAGE, type CliCommand, type ParsedCliArgs } from './args-parse.ts';
 import { CLI_VERSION } from './version.ts';
 
 interface CommandHelp {
@@ -291,6 +291,8 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes ps inspect <id>',
           'goodvibes ps stop <id> [--yes]',
           'goodvibes ps wait <id> [--timeout <time>]',
+          'goodvibes ps bring <id> [project|agent]     Bring what it has done in its copy of the project into the project.',
+          '                                            Where both have changed the same, those files count',
           'goodvibes ps clean                          Take the finished ones off the list',
           'The beginning of an ID is enough.',
         ],
@@ -481,7 +483,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         id: 'support-bundle',
         name: 'support-bundle',
         does: 'Write a report for help with a fault, without passwords, keys and who you are',
-        usage: ['goodvibes support-bundle [export <file>|inspect <file>|import <file>]'],
+        usage: [SUPPORT_BUNDLE_USAGE],
       },
       {
         id: 'import-v3',

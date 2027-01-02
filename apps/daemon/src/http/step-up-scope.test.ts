@@ -8,6 +8,7 @@ import {
   base64UrlEncode,
   encodeStepUpAssertionHeader,
   STEP_UP_ASSERTION_HEADER,
+  StepUpService,
 } from '@goodvibes/mod-remote-access';
 import { startDaemon, type RunningDaemon } from '../server.ts';
 import { resolveEffectiveStepUpScope, shouldRequireStepUpForTransport } from './shared.ts';
@@ -199,12 +200,13 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     // Register an owner passkey + device passkey
     const ownerKey = makeEd25519Passkey();
     const deviceKey = makeEd25519Passkey();
-    await callRpc(daemon.url, ownerAuth, 'stepup.credentials.register', {
+    const passkeys = new StepUpService(daemon.sink.db);
+    passkeys.registerCredential({
       credentialId: ownerKey.credentialId,
       publicKeyCoseBase64Url: ownerKey.publicKeyCoseBase64Url,
       label: 'Owner Key',
     });
-    await callRpc(daemon.url, ownerAuth, 'stepup.credentials.register', {
+    passkeys.registerCredential({
       credentialId: deviceKey.credentialId,
       publicKeyCoseBase64Url: deviceKey.publicKeyCoseBase64Url,
       label: 'Device Key',

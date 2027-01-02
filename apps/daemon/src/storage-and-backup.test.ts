@@ -41,7 +41,7 @@ async function pairDevice(
   scopes: readonly string[],
   deviceName: string,
   principalId: string,
-): Promise<{ readonly deviceId: string; readonly bearerToken: string }> {
+): Promise<string> {
   expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
   const codeRes = await rpc<{ readonly code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
     scopes: [...scopes],
@@ -53,8 +53,7 @@ async function pairDevice(
     body: JSON.stringify({ code: codeRes.result!.code, deviceName, principalId }),
   });
   expect(redeemRes.status).toBe(200);
-  const redeemed = (await redeemRes.json()) as { device: { id: string }; bearerToken: string };
-  return { deviceId: redeemed.device.id, bearerToken: redeemed.bearerToken };
+  return ((await redeemRes.json()) as { bearerToken: string }).bearerToken;
 }
 
 interface DaemonHealthWithDiagnostics {
@@ -118,6 +117,9 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         [25, 'daemon_channel_texts_of_machines_v25'],
         [26, 'daemon_agents_elsewhere_v26'],
         [27, 'daemon_settings_in_their_kind_v27'],
+        [28, 'daemon_rooms_at_general_level_v28'],
+        [29, 'daemon_taken_out_messages_v29'],
+        [30, 'daemon_shared_chats_as_shown_v30'],
       ]);
 
       const expectedTables = [
@@ -250,13 +252,13 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         keyStorage: 'file',
       });
 
-      const restricted = await pairDevice(daemon, ['session:read'], 'ReadOnly Phone', 'phone-readonly-ret');
+      const restrictedToken = await pairDevice(daemon, ['session:read'], 'ReadOnly Phone', 'phone-readonly-ret');
 
       // 1. Admin-only enforcement on both settings.get and settings.set
-      expect((await rpc(daemon.url, restricted.bearerToken, 'settings.get', { key: 'events.retention.maxEvents' })).ok).toBe(false);
-      expect((await rpc(daemon.url, restricted.bearerToken, 'settings.get', { key: 'events.retention.archiveDir' })).ok).toBe(false);
+      expect((await rpc(daemon.url, restrictedToken, 'settings.get', { key: 'events.retention.maxEvents' })).ok).toBe(false);
+      expect((await rpc(daemon.url, restrictedToken, 'settings.get', { key: 'events.retention.archiveDir' })).ok).toBe(false);
       expect(
-        (await rpc(daemon.url, restricted.bearerToken, 'settings.set', { key: 'events.retention.maxEvents', value: 2000 })).ok,
+        (await rpc(daemon.url, restrictedToken, 'settings.set', { key: 'events.retention.maxEvents', value: 2000 })).ok,
       ).toBe(false);
 
       // 2. Bounds validation for maxEvents, maxAgeDays, archiveEnabled, and unknown keys
@@ -519,9 +521,9 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         })).ok,
       ).toBe(true);
 
-      // Prepare non-owner principals: restricted device, admin device, peer link, and continuation token
-      const nonAdminDev = await pairDevice(daemon, ['session:read'], 'Reader Phone', 'dev-bkp-reader');
-      const adminDev = await pairDevice(daemon, ['admin'], 'Admin Tablet', 'dev-bkp-admin');
+      // Prepare non-owner principals: restricted device, admin device, and peer link
+      const nonAdminDevToken = await pairDevice(daemon, ['session:read'], 'Reader Phone', 'dev-bkp-reader');
+      const adminDevToken = await pairDevice(daemon, ['admin'], 'Admin Tablet', 'dev-bkp-admin');
 
       expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
       const peerLinkRes = await rpc<{ readonly bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
@@ -531,23 +533,6 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         requestedCeiling: 'ask',
       });
       expect(peerLinkRes.ok).toBe(true);
-
-      const devContRes = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: nonAdminDev.deviceId,
-        principalId: 'dev-bkp-reader',
-        targetSurface: 'web',
-        scopes: ['session:read'],
-        sessionId,
-      });
-      expect(devContRes.ok).toBe(true);
-
-      const ownerContRes = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: 'local-owner',
-        principalId: 'owner',
-        targetSurface: 'web',
-        sessionId,
-      });
-      expect(ownerContRes.ok).toBe(true);
 
       const validBody = JSON.stringify({ passphrase: 'strong-backup-passphrase-v4' });
 
@@ -559,14 +544,8 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
       });
       expect(unauthRes.status).toBe(401);
 
-      // 2. Non-admin paired device, admin paired device, peer link, and continuation tokens ALL -> 403
-      for (const nonOwnerToken of [
-        nonAdminDev.bearerToken,
-        adminDev.bearerToken,
-        peerLinkRes.result!.bearerToken,
-        devContRes.result!.continuationToken,
-        ownerContRes.result!.continuationToken,
-      ]) {
+      // 2. Non-admin paired device, admin paired device, and peer link ALL -> 403
+      for (const nonOwnerToken of [nonAdminDevToken, adminDevToken, peerLinkRes.result!.bearerToken]) {
         const deniedRes = await fetch(`${daemon.url}/api/backup/export`, {
           method: 'POST',
           headers: {

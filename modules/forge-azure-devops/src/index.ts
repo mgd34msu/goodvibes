@@ -101,9 +101,10 @@ const rowsOf = (list: unknown): Record<string, unknown>[] => (Array.isArray(list
 const valuesOf = (answer: unknown): Record<string, unknown>[] => rowsOf(isRecord(answer) ? answer['value'] : undefined);
 const nameOf = (type: unknown): string => (isRecord(type) ? String(type['name'] ?? '') : '');
 
-/** Tags in the text itself stay as they were written, and so do its lines. */
+/** Tags in the text itself stay as they were written, except for line breaks, and so do its lines. */
 const asHtml = (markdown: string): string =>
   Bun.markdown.html(markdown, { autolinks: true, noHtmlBlocks: true, noHtmlSpans: true })
+    .replace(/<code.*?<\/code>|&lt;br ?\/?&gt;/gis, (found) => (found.startsWith('&') ? '<br>' : found))
     .replace(/<p>.*?<\/p>/gs, (paragraph) => paragraph.replace(/(?:<br ?\/?>)?\n/g, '<br>'));
 
 /** `project` is the address of the project in a browser. */

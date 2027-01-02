@@ -7,7 +7,6 @@ import {
   expandEffectiveScopeSet,
   generateRelayIdentity,
   initiateRelayHandshake,
-  NativeContinuationStore,
   RelayDaemonRegistration,
   RelayServer,
   RelayTunnelClient,
@@ -109,44 +108,7 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
       principalId: 'user_star',
     });
 
-    const contStore = new NativeContinuationStore(db);
-
-    // Parent device with ['*'] MUST NOT mint elevated scopes via continuation tokens
-    for (const elevated of ['admin', 'exec', 'network', 'terminal:operate', 'custom:root']) {
-      expect(() =>
-        contStore.mint({
-          deviceId: device.id,
-          principalId: device.principalId,
-          targetSurface: 'desktop',
-          scopes: [elevated],
-          isOwnerCaller: false,
-          callerScopes: ['*'],
-        }),
-      ).toThrow(/more rights than it has/);
-    }
-
-    // Session-level scopes ARE permitted for a ['*'] parent device
-    const readCont = contStore.mint({
-      deviceId: device.id,
-      principalId: device.principalId,
-      targetSurface: 'desktop',
-      scopes: ['session:read'],
-      isOwnerCaller: false,
-      callerScopes: ['*'],
-    });
-    expect(readCont.record.scopes).toEqual(['session:read']);
-
-    // Default (omitted scopes) with ['*'] parent and narrowed callerScopes ['session:read'] intersects cleanly
-    const narrowedCont = contStore.mint({
-      deviceId: device.id,
-      principalId: device.principalId,
-      targetSurface: 'desktop',
-      isOwnerCaller: false,
-      callerScopes: ['session:read'],
-    });
-    expect(narrowedCont.record.scopes).toEqual(['session:read']);
-
-    // RPC layer: resolvePairingScopesForCaller also blocks ['*'] caller from minting admin/exec pairing codes
+    // RPC layer: resolvePairingScopesForCaller blocks ['*'] caller from minting admin/exec pairing codes
     const rpcs = new Map<string, { handler: (p: unknown) => Promise<unknown> }>();
     const mod = createRemoteAccessModule(
       db,
@@ -174,18 +136,11 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
       logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
     } as unknown as Parameters<typeof mod.setup>[0]);
 
-    await expect(
-      rpcs.get('remote.createPairingCode')!.handler({ scopes: ['admin'] }),
-    ).rejects.toThrow(/more rights than it has/);
-
-    await expect(
-      rpcs.get('pairing.continuation.mint')!.handler({
-        deviceId: device.id,
-        principalId: device.principalId,
-        targetSurface: 'desktop',
-        scopes: ['admin', 'exec', 'network', 'terminal:operate'],
-      }),
-    ).rejects.toThrow(/more rights than it has/);
+    for (const elevated of ['admin', 'exec', 'network', 'terminal:operate', 'custom:root']) {
+      await expect(
+        rpcs.get('remote.createPairingCode')!.handler({ scopes: [elevated] }),
+      ).rejects.toThrow(/more rights than it has/);
+    }
 
     const okOffer = await rpcs.get('remote.createPairingCode')!.handler({ scopes: ['session:read', 'session:write'] });
     expect((okOffer as { readonly scopes: readonly string[] }).scopes).toEqual(['session:read', 'session:write']);

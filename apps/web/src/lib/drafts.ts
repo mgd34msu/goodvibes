@@ -247,20 +247,22 @@ export function leaveGone(sessionId: string): void {
 
 /**
  * A message that was sent from another place than the message box, and that the service refused. It stands in the box, so
- * that nothing of it is lost, before what was written there.
- * @param sessionId none when no session could be made for it
+ * that nothing of it is lost, before what was written there. Or a text from another place to write a message with.
+ * @param sessionId none when no session could be made for it, or none is open
  */
-export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure, sentAt }: {
+export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure, sentAt, isAdded }: {
   readonly text: string;
   readonly files?: readonly DraftFile[] | undefined;
-  readonly failure: string | undefined;
+  readonly failure?: string | undefined;
   readonly sentAt: number;
+  /** It was not sent, and comes behind what was written there. */
+  readonly isAdded?: boolean;
 }): void {
   if (hasSignedOutSince(sentAt)) return;
   const key = sessionId ?? `${BEFORE_SESSION}${hostId}`;
   if (sessionId !== undefined) noteService(sessionId, service);
   // What got no answer stays the first, so that it is still known as the message it was
-  const isBehind = sessionId !== undefined && unansweredIn(sessionId) !== undefined;
+  const isBehind = isAdded || (sessionId !== undefined && unansweredIn(sessionId) !== undefined);
   change(key, (now) => ({
     ...now,
     text: joined(isBehind ? [now.text, text] : [text, now.text]),

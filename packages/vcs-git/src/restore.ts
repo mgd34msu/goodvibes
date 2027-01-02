@@ -35,7 +35,7 @@ interface Changes {
   readonly own: OwnBytes | undefined;
 }
 
-async function changeFiles(
+export async function changeFiles(
   worktree: Worktree,
   below: string,
   { remove, folders, write, own }: Changes,

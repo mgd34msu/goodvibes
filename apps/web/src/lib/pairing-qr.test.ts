@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { extractMemoryIdsFromText } from '../components/MemoryProvenanceChip.tsx';
 import { parsePairingPayload, parsePairingPayloadDetailed } from './pairing-qr.ts';
 
-describe('pairing QR payload parsing & memory provenance extraction', () => {
+describe('pairing QR payload parsing', () => {
   test('parses full URLs with #pair, ?pair, goodvibes://pair, and bare codes', () => {
     expect(parsePairingPayload('https://gv.example.ts.net/#pair=GVP-ABCD1234')).toEqual({
       code: 'GVP-ABCD1234',
@@ -53,11 +52,5 @@ describe('pairing QR payload parsing & memory provenance extraction', () => {
       code: 'GVP-123456',
       daemonUrl: 'https://box.ts.net:4878',
     });
-  });
-
-  test('extracts deduplicated mod-memory IDs (mem_<id>) and mem:/memory: citations', () => {
-    const ids = extractMemoryIdsFromText('Saved mem_a1b2c3d4-e; also mem:abc_123, memory:def-456, and mem_a1b2c3d4-e.');
-    expect(ids).toEqual(['mem_a1b2c3d4-e', 'abc_123', 'def-456']);
-    expect(extractMemoryIdsFromText('No citations here.')).toEqual([]);
   });
 });

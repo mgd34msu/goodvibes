@@ -37,7 +37,7 @@ import {
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { hasGoneOn } from './external-turns.ts';
-import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
+import { CodexAppServer, CodexRefusalError, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
 import { readCodexModels, type CodexRequest } from './models.ts';
@@ -322,12 +322,19 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
-    const answer = await this.askAppServer(
-      AbortSignal.timeout(USAGE_WAIT_MS),
-      async (request) => record(await request('account/rateLimits/read', {})),
-    ).catch(() => undefined);
-    if (!answer) return { driverId: 'codex', available: false, summary: 'Codex did not answer when asked for its limits', windows: [] };
-    return codexUsageLimits(record(answer['rateLimits']) ?? answer);
+    const without = (summary: string, more: Pick<DriverUsageLimits, 'unauthenticated'> = {}): DriverUsageLimits =>
+      ({ driverId: 'codex', available: false, summary, windows: [], ...more });
+    return this.askAppServer(AbortSignal.timeout(USAGE_WAIT_MS), async (request) => {
+      try {
+        const answer = record(await request('account/rateLimits/read', {})) ?? {};
+        return codexUsageLimits(record(answer['rateLimits']) ?? answer);
+      } catch (err) {
+        if (!(err instanceof CodexRefusalError)) throw err;
+        const { loggedIn, isNotNeeded, planLabel } = codexAuthStatus(record(await request('account/read', { refreshToken: false })) ?? {});
+        if (!loggedIn && !isNotNeeded) return without('Codex is not signed in. Sign in under Providers.', { unauthenticated: true });
+        return without(planLabel ? 'Codex could not read its limits' : 'Codex names limits only for a ChatGPT account');
+      }
+    }).catch(() => without('Codex did not answer when asked for its limits'));
   }
 
   async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {

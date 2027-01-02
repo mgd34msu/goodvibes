@@ -39,14 +39,14 @@ test('a device that was removed on one machine is not let in again by what anoth
   const { id, token } = pair(first);
   const known = first.devices.get(id);
   expect(second.devices.put(id, known)).toBe('put');
-  expect(second.service.verifyDeviceToken(id, token).valid).toBe(true);
+  expect(second.service.verifyAnyDeviceToken(token)).toMatchObject({ valid: true, deviceId: id });
 
   second.service.revokeDevice(id);
   expect(second.devices.put(id, known)).toBe('declined');
-  expect(second.service.verifyDeviceToken(id, token).valid).toBe(false);
+  expect(second.service.verifyAnyDeviceToken(token).valid).toBe(false);
   // The same on the one it was paired with, once it hears of the removal.
   first.devices.remove(id);
-  expect(first.service.verifyDeviceToken(id, token).valid).toBe(false);
+  expect(first.service.verifyAnyDeviceToken(token).valid).toBe(false);
   expect(first.devices.put(id, known)).toBe('declined');
 });
 

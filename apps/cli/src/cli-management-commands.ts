@@ -369,6 +369,7 @@ export async function handleDoctorCommand(input: {
       delegate: 'exec',
       delegate_wait: 'read',
       delegate_manage: 'read',
+      delegate_bring: 'write',
       agent_models: 'read',
       agent_models_change: 'write',
     };
@@ -1108,12 +1109,6 @@ export async function handleDaemonManagementCommand(input: {
         : `The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
     }
-    if (sub === 'inspect' || sub === 'import') {
-      return emitUsageError(`Usage: goodvibes support-bundle ${sub} <file>`, parsed.output, out, errOut);
-    }
-    if (sub !== undefined && sub !== 'generate' && sub !== 'create') {
-      return emitUsageError(`Unknown support-bundle subcommand "${sub}". Usage: goodvibes support-bundle [export <file>|inspect <file>|import <file>]`, parsed.output, out, errOut);
-    }
     out(await report());
     return 0;
   }
@@ -1275,12 +1270,17 @@ export async function handleAcpCommand(input: {
       cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        const reply = new AcpReply(client, sid, { onDelta, onToolUpdate, extra });
+        const editor = { onDelta, onToolUpdate, extra };
+        // One is left here when it ended with a question in the editor's chat.
+        const asking = activeAcpTurns.get(sid);
+        const isAnswer = asking?.asksInChat === true;
+        if (!isAnswer) await asking?.giveMissed(editor);
+        const reply = isAnswer ? asking : new AcpReply(client, sid, editor);
         activeAcpTurns.set(sid, reply);
         try {
-          return await reply.send(prompt);
+          return await (isAnswer ? reply.takeAnswer(prompt, editor) : reply.send(prompt));
         } finally {
-          if (activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
+          if (!reply.asksInChat && activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
         }
       },
     },

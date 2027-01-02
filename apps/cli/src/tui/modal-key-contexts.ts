@@ -1,5 +1,4 @@
 import {
-  ALT_KEY,
   formatKeyCombo,
   isKeyboardUnknown,
   KeybindingsManager,
@@ -379,27 +378,20 @@ function formatLeaderDisplay(raw: string, leaderPrefix: string): string {
   return formatKeyCombo(parsed).replace(/(?<=^|\+)[a-z]\w+$/, (name) => short[name] ?? `${name.charAt(0).toUpperCase()}${name.slice(1)}`);
 }
 
-function getLeaderPrefixLabel(kb: KeybindingsManager): string {
-  const raw = kb.getBindings('leader')[0];
-  if (!raw) return 'Ctrl+G';
-  const parsed = parseKeyText(raw);
-  return parsed ? formatKeyCombo(parsed) : 'Ctrl+G';
+/** The first key of two. Empty when it was taken away. */
+function leaderKey(kb: KeybindingsManager): string {
+  const parsed = parseKeyText(kb.getBindings('leader')[0] ?? '');
+  return parsed ? formatKeyCombo(parsed) : '';
 }
 
-function formatActionBinding(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
-  const bindings = kb.getBindings(actionId);
-  if (bindings.length === 0) return fallback;
-  return bindings.map((b) => formatLeaderDisplay(b, leaderPrefix)).join(' / ');
+/** The keys of an action as they are set now. It has none when they were taken from it, or when all of them need the first key of two and that one was. */
+function keysOf(kb: KeybindingsManager, actionId: string): readonly string[] {
+  const leader = leaderKey(kb);
+  return kb.getBindings(actionId).filter((raw) => leader || !parseKeyText(raw)?.leader).map((raw) => formatLeaderDisplay(raw, leader));
 }
 
-function formatActionFirst(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
-  const raw = kb.getBindings(actionId)[0];
-  return raw ? formatLeaderDisplay(raw, leaderPrefix) : fallback;
-}
-
-/** The key of an action as it is set now. */
-export const keyOfAction = (kb: KeybindingsManager, actionId: string, fallback: string): string =>
-  formatActionFirst(kb, actionId, fallback, getLeaderPrefixLabel(kb));
+/** The first key of an action. Empty when it has none. */
+export const keyOfAction = (kb: KeybindingsManager, actionId: string): string => keysOf(kb, actionId)[0] ?? '';
 
 /** The keys that the main screen names. One that was taken from its action is empty. */
 export interface MainKeys {
@@ -409,10 +401,16 @@ export interface MainKeys {
 }
 
 export const mainKeys = (kb: KeybindingsManager): MainKeys => ({
-  menu: keyOfAction(kb, 'palette.open', ''),
-  autonomy: keyOfAction(kb, 'mode.cycle', ''),
-  fleet: keyOfAction(kb, 'fleet.toggle', ''),
+  menu: keyOfAction(kb, 'palette.open'),
+  autonomy: keyOfAction(kb, 'mode.cycle'),
+  fleet: keyOfAction(kb, 'fleet.toggle'),
 });
+
+/** What is pressed for an action after the first key of two. */
+function keyAfterLeader(kb: KeybindingsManager, actionId: string): string {
+  const pressed = kb.getBindings(actionId).find((raw) => parseKeyText(raw)?.leader);
+  return pressed !== undefined && leaderKey(kb) ? formatLeaderDisplay(pressed, '').trim() : '';
+}
 
 const AFTER_LEADER = [
   ['editor.open', 'your editor'],
@@ -426,62 +424,50 @@ const AFTER_LEADER = [
 
 /** What can follow the first key of two. */
 export const afterLeader = (kb: KeybindingsManager): string => AFTER_LEADER.flatMap(([id, name]) => {
-  const pressed = kb.getBindings(id).find((raw) => parseKeyText(raw)?.leader);
-  return pressed === undefined ? [] : [`${formatLeaderDisplay(pressed, '').trim()}: ${name}`];
+  const key = keyAfterLeader(kb, id);
+  return key ? [`${key}: ${name}`] : [];
 }).join(' · ');
 
-function extractLeaderSuffix(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
-  const raw = kb.getBindings(actionId)[0];
-  if (!raw) return fallback;
-  const parsed = parseKeyText(raw);
-  if (parsed?.leader) return parsed.key.toLowerCase();
-  return formatLeaderDisplay(raw, leaderPrefix);
-}
+type KeyRow = readonly [keys: string, what: string];
 
 export interface GeneratedShortcutSection {
   readonly title: string;
-  readonly items: ReadonlyArray<readonly [string, string]>;
+  readonly items: readonly KeyRow[];
 }
 
-/**
- * Dynamically generate structured shortcut sections from `KeybindingsManager` (honoring any
- * user overrides in `~/.goodvibes/v4/keybindings.json`) for the two-column Shortcuts modal.
- */
-export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly GeneratedShortcutSection[] {
-  const mgr = kb ?? new KeybindingsManager();
-  const lp = getLeaderPrefixLabel(mgr);
-  const kPalette = formatActionFirst(mgr, 'palette.open', 'Ctrl+K', lp);
-  const kMode = formatActionFirst(mgr, 'mode.cycle', 'Shift+Tab', lp);
-  const kFleet = formatActionBinding(mgr, 'fleet.toggle', 'F2 / Ctrl+O', lp);
-  const kSearch = formatActionFirst(mgr, 'transcript.search', 'Ctrl+F', lp);
-  const kHistory = formatActionFirst(mgr, 'history.search', 'Ctrl+R', lp);
-  const kModels = extractLeaderSuffix(mgr, 'modal.models', 'm', lp);
-  const kDiff = extractLeaderSuffix(mgr, 'modal.diff', 'd', lp);
-  const kContext = extractLeaderSuffix(mgr, 'modal.context', 'c', lp);
-  const kBookmarks = extractLeaderSuffix(mgr, 'modal.bookmarks', 'b', lp);
-  const kMcp = extractLeaderSuffix(mgr, 'modal.mcp', 'p', lp);
-  const kSetup = extractLeaderSuffix(mgr, 'modal.setup', 's', lp);
-  const kEditor = formatActionBinding(mgr, 'editor.open', `${lp} e / ${ALT_KEY}+E`, lp);
-  const kKillStart = formatActionFirst(mgr, 'composer.kill-to-start', 'Ctrl+U', lp);
-  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', `${ALT_KEY}+K`, lp);
-  const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
-  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', `${ALT_KEY}+Y`, lp);
-  const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
-  const kWorkTree = formatActionFirst(mgr, 'work-tree.focus', `${ALT_KEY}+Up`, lp);
-  const kDelete = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
+/** An action without a key has no row. */
+const keyRow = (keys: string, what: string): readonly KeyRow[] => (keys ? [[keys, what]] : []);
 
+/** One row for two actions that belong together, which tells of only one when the other has no key. */
+const rowOfTwo = (first: string, second: string, { both, onlyFirst, onlySecond }: Readonly<Record<'both' | 'onlyFirst' | 'onlySecond', string>>): readonly KeyRow[] =>
+  (first && second ? [[`${first} / ${second}`, both]] : [...keyRow(first, onlyFirst), ...keyRow(second, onlySecond)]);
+
+/** One row for all of these that follow the first key of two, and one for each that has another key instead. */
+function rowsAfterLeader(kb: KeybindingsManager, actions: ReadonlyArray<readonly [id: string, name: string]>): readonly KeyRow[] {
+  const all = actions.map(([id, name]) => ({ name, after: keyAfterLeader(kb, id), alone: keyOfAction(kb, id) }));
+  const following = all.filter(({ after }) => after);
+  return [
+    ...keyRow(following.length > 0 ? `${leaderKey(kb)} ${following.map(({ after }) => after).join('/')}` : '', following.map(({ name }) => name).join(' / ')),
+    ...all.flatMap(({ name, after, alone }) => (after ? [] : keyRow(alone, name))),
+  ];
+}
+
+/** The list of keys, with those the user has chosen in `keybindings.json`. */
+export function buildTuiShortcutSections(kb = new KeybindingsManager()): readonly GeneratedShortcutSection[] {
+  const key = (actionId: string): string => keyOfAction(kb, actionId);
+  const allKeys = (actionId: string): string => keysOf(kb, actionId).join(' / ');
   return [
     {
       title: 'Screens',
       items: [
-        [kPalette, 'Every screen and command'],
-        [kMode, 'Next autonomy level'],
-        [kFleet, 'Show or hide the fleet'],
-        [kSearch, 'Search in this chat'],
-        [kHistory, 'What you wrote before'],
-        [`${lp} ${kModels}/${kDiff}/${kContext}`, 'Models / Changes / Context'],
-        [`${lp} ${kBookmarks}/${kMcp}/${kSetup}`, 'Bookmarks / MCP / Setup'],
-        [kDelete, 'Remove from a list'],
+        ...keyRow(key('palette.open'), 'Every screen and command'),
+        ...keyRow(key('mode.cycle'), 'Next autonomy level'),
+        ...keyRow(allKeys('fleet.toggle'), 'Show or hide the fleet'),
+        ...keyRow(key('transcript.search'), 'Search in this chat'),
+        ...keyRow(key('history.search'), 'What you wrote before'),
+        ...rowsAfterLeader(kb, [['modal.models', 'Models'], ['modal.diff', 'Changes'], ['modal.context', 'Context']]),
+        ...rowsAfterLeader(kb, [['modal.bookmarks', 'Bookmarks'], ['modal.mcp', 'MCP'], ['modal.setup', 'Setup']]),
+        ...keyRow(key('mcp.delete'), 'Remove from a list'),
         ['?', 'This list of keys'],
       ],
     },
@@ -491,27 +477,27 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
         ['Enter', 'Send it'],
         ['Shift+Enter', 'New line (or Ctrl+J)'],
         ['Tab', 'Complete /command or @file'],
-        [kEditor, 'Write in your editor'],
-        ['Ctrl+A / E', 'Line start / line end'],
-        [`${kKillStart} / ${kKillLine}`, 'Cut to start / to end'],
-        [`${kYank} / ${kYankPop}`, 'Put back / the one before'],
-        [kPaste, 'Paste text or an image'],
-        ['Ctrl+Z / Esc', 'Undo / stop the reply'],
+        ...keyRow(allKeys('editor.open'), 'Write in your editor'),
+        ...rowOfTwo(key('composer.line-start'), key('composer.line-end'), { both: 'Line start / line end', onlyFirst: 'Start of the line', onlySecond: 'End of the line' }),
+        ...rowOfTwo(key('composer.kill-to-start'), key('composer.kill-line'), { both: 'Cut to start / to end', onlyFirst: 'Cut to the start', onlySecond: 'Cut to the end' }),
+        ...rowOfTwo(key('composer.yank'), key('composer.yank-pop'), { both: 'Put back / the one before', onlyFirst: 'Put back what was cut', onlySecond: 'Put back the one before' }),
+        ...keyRow(key('composer.paste'), 'Paste text or an image'),
+        ...rowOfTwo(key('composer.undo'), 'Esc', { both: 'Undo / stop the reply', onlyFirst: 'Undo', onlySecond: 'Stop the reply' }),
         ...(isKeyboardUnknown ? [['Alt', 'Option on a Mac']] as const : []),
       ],
     },
     {
       title: 'Steps and Questions',
       items: [
-        [kWorkTree, 'Go into the steps'],
+        ...keyRow(key('work-tree.focus'), 'Go into the steps'),
         ['← / → / Enter', 'Fold / open a step'],
         ['n', 'Next problem'],
         ['y / s / b', 'Copy / save / mark it'],
         ['y / a / w / A', 'Allow once / longer'],
         ['n / d', 'Refuse / see the details'],
-        [formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret asked for'],
+        ...keyRow(key('secret.field'), 'Type a secret asked for'),
         ['Shift+Arrows', 'Select text'],
-        ['PgUp / PgDn', 'Scroll the chat'],
+        ...rowOfTwo(key('scroll.page-up'), key('scroll.page-down'), { both: 'Scroll the chat', onlyFirst: 'Scroll the chat up', onlySecond: 'Scroll the chat down' }),
       ],
     },
     {
@@ -526,67 +512,4 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
       ],
     },
   ];
-}
-
-/**
- * Dynamically generate flat keyboard shortcut help lines from `KeybindingsManager`,
- * honoring any user `keybindings.json` overrides and documenting all leader chords
- * (`Ctrl+G p` MCP, `d` Diff/Approval detail, `Ctrl+D` modal delete).
- */
-export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly string[] {
-  const mgr = kb ?? new KeybindingsManager();
-  const lp = getLeaderPrefixLabel(mgr);
-  const line = (combo: string, desc: string): readonly [string, string] => [combo, desc];
-
-  const kPalette = formatActionBinding(mgr, 'palette.open', 'Ctrl+K / Ctrl+P', lp);
-  const kHistory = formatActionBinding(mgr, 'history.search', 'Ctrl+R', lp);
-  const kSearch = formatActionBinding(mgr, 'transcript.search', 'Ctrl+F', lp);
-  const kMode = formatActionBinding(mgr, 'mode.cycle', 'Shift+Tab', lp);
-  const kFleet = formatActionBinding(mgr, 'fleet.toggle', 'F2 / Ctrl+O', lp);
-  const kWorkTree = formatActionBinding(mgr, 'work-tree.focus', `${ALT_KEY}+Up`, lp);
-  const kEditor = extractLeaderSuffix(mgr, 'editor.open', 'e', lp);
-  const kModels = extractLeaderSuffix(mgr, 'modal.models', 'm', lp);
-  const kDiff = extractLeaderSuffix(mgr, 'modal.diff', 'd', lp);
-  const kContext = extractLeaderSuffix(mgr, 'modal.context', 'c', lp);
-  const kBookmarks = extractLeaderSuffix(mgr, 'modal.bookmarks', 'b', lp);
-  const kMcp = extractLeaderSuffix(mgr, 'modal.mcp', 'p', lp);
-  const kSetup = extractLeaderSuffix(mgr, 'modal.setup', 's', lp);
-  const kKillStart = formatActionFirst(mgr, 'composer.kill-to-start', 'Ctrl+U', lp);
-  const kKillLine = formatActionFirst(mgr, 'composer.kill-line', `${ALT_KEY}+K`, lp);
-  const kKillWordBack = formatActionFirst(mgr, 'composer.kill-word-back', 'Ctrl+W', lp);
-  const kKillWordFwd = formatActionFirst(mgr, 'composer.kill-word-forward', `${ALT_KEY}+D`, lp);
-  const kYank = formatActionFirst(mgr, 'composer.yank', 'Ctrl+Y', lp);
-  const kYankPop = formatActionFirst(mgr, 'composer.yank-pop', `${ALT_KEY}+Y`, lp);
-  const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
-  const kModalDel = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
-  const kApprOnce = formatActionFirst(mgr, 'approval.once', 'y', lp).toLowerCase();
-  const kApprSess = formatActionFirst(mgr, 'approval.session', 'a', lp).toLowerCase();
-  const kApprWs = formatActionFirst(mgr, 'approval.workspace', 'w', lp).toLowerCase();
-  const kApprAlways = formatActionFirst(mgr, 'approval.always', 'Shift+A', lp);
-  const kApprDeny = formatActionFirst(mgr, 'approval.deny', 'n', lp).toLowerCase();
-  const kApprDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp).toLowerCase();
-
-  const lines = [
-    line(kPalette, 'Search the screens and actions'),
-    line(kHistory, 'Search what you wrote before, and take it into the message'),
-    line(kSearch, 'Search in this chat (Enter next · Esc close)'),
-    line(kMode, 'Next autonomy level (YOLO! asks once more)'),
-    line(kFleet, 'Show or hide the fleet: the agents at work'),
-    line(kWorkTree, 'Go into the steps of the replies, or click one (arrows/Enter open/n next problem/y copy/b bookmark/Esc)'),
-    line('Mouse drag', 'Select text in the chat; it is copied at once'),
-    line(`${lp} <key>`, `Two keys one after another (${lp} ${kEditor} your editor · ${lp} ${kModels} Models · ${lp} ${kDiff} Changes · ${lp} ${kContext} What the Model Reads · ${lp} ${kBookmarks} Bookmarks · ${lp} ${kMcp} MCP Servers · ${lp} ${kSetup} Setup)`),
-    line(`${kModalDel} / Del`, 'Remove what is marked in a list'),
-    line(`${kKillStart} / ${kKillLine}`, `Cut to the start or the end of the line (${kKillWordBack}/${kKillWordFwd} a word)`),
-    line(`${kYank} / ${kYankPop}`, 'Put back what was cut, or what was cut before that (or redo)'),
-    line('Shift+Enter', `Begin a new line in the message (or ${ALT_KEY}+Enter / Ctrl+J)`),
-    line('PageUp / PageDown', 'Scroll the chat (or mouse wheel · End goes to the bottom)'),
-    line(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprAlways}/${kApprDeny} / ${kApprDetail}`, 'When you are asked: allow once / in this chat / in this folder / always, refuse, or see the details'),
-    line(formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret the agent asks for, or go back to the message (when asked)'),
-    line(kPaste, 'Paste text or an image'),
-    line('Ctrl+Z', 'Undo in the message'),
-    line('Esc / Ctrl+C', 'Close a screen, stop the reply, or leave GoodVibes'),
-    ...(isKeyboardUnknown ? [line('Alt', 'This is the Option key on a Mac')] : []),
-  ];
-  const width = Math.max(...lines.map(([combo]) => combo.length)) + 2;
-  return lines.map(([combo, desc]) => `${combo.padEnd(width)}${desc}`);
 }

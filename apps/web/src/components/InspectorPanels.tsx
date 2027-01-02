@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  describeLeftAlone,
+  describeWayBack,
   elsewhereLine,
   fleetNodeStatus,
   folderOfChat,
@@ -27,6 +27,7 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
+import { agentWithCopy, BRING_IN } from '@goodvibes/client-runtime/agent-copies';
 import {
   aboutAgent, agentsInOrder, controlAgent, endedAgents, isOnlyWatched, isPlaced, listedAgents, modelOfNewAgent, startAgent, tellAgent, type NewAgent,
 } from '@goodvibes/client-runtime/agent-list';
@@ -69,6 +70,7 @@ import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, panelPlaceOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import type { WayIn } from '../lib/work-deeplink.ts';
 import { AgentModelChoice } from './AgentModelChoice.tsx';
+import { BringIn } from './BringIn.tsx';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard, type BegunComment } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -952,6 +954,16 @@ export function InspectorPanels(props: {
                           </button>
                         </>
                       )}
+                      {mayCall(rights, BRING_IN) && agentWithCopy(state.sessions, node) && (
+                        <BringIn
+                          client={client}
+                          call={callOf(client)}
+                          sessionId={node.sessionId!}
+                          title={node.label}
+                          isConnected={state.connection === 'connected'}
+                          onNotify={onNotify}
+                        />
+                      )}
                     </div>
                     {node.status === 'running' && (node.sessionId || node.hostNodeId) && (
                       <form
@@ -1758,7 +1770,7 @@ export function InspectorPanels(props: {
       <ConfirmDialog
         open={confirmRestoreCheckpoint !== null}
         title="Go Back to This Checkpoint?"
-        message={`The files${confirmRestoreCheckpoint?.checkpoint.sessionId ? ' and this chat' : ''} go back to “${confirmRestoreCheckpoint?.checkpoint.label ?? ''}”. How the files are now is kept as a checkpoint of its own.`}
+        message={`The files${confirmRestoreCheckpoint?.checkpoint.sessionId ? ' and this chat' : ''} go back to “${confirmRestoreCheckpoint?.checkpoint.label ?? ''}”${confirmRestoreCheckpoint?.checkpoint.sessionId ? ', without the messages from after it' : ''}. How the files are now is kept as a checkpoint of its own.`}
         confirmLabel="Go Back"
         danger
         onCancel={() => setConfirmRestoreCheckpoint(null)}
@@ -1778,10 +1790,7 @@ export function InspectorPanels(props: {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(
-              [`The files are as they were at “${pending.checkpoint.label}”`, describeLeftAlone(res)].filter(Boolean).join('. '),
-              'success',
-            );
+            onNotify(describeWayBack(pending.checkpoint.label, res), 'success');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);

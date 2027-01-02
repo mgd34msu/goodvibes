@@ -26,14 +26,14 @@ const CHAT_QUEUE_TABLES = ['daemon_channel_texts', 'mod_channel_waiting_messages
 
 export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_paired_devices', 'mod_pairing_codes', 'mod_pairing_authority_meta', 'mod_pairing_revocations',
-  'mod_companion_tokens', 'mod_native_continuations', 'mod_relay_codes', 'mod_stepup_credentials',
+  'mod_companion_tokens', 'mod_relay_codes', 'mod_stepup_credentials',
   'mod_stepup_reg_offers', 'mod_vapid_keys', 'mod_push_subscriptions',
   'mod_peer_links', 'mod_share_links', 'daemon_phone_commands', 'daemon_lent_devices', 'mod_ci_continuations',
   'mod_cloudflare_tunnels', 'mod_cloudflare_state',
   'mod_cluster_nodes', 'mod_cluster_meta', 'mod_cluster_authority',
   'mod_cluster_job_leases', 'mod_cluster_job_claims', 'mod_cluster_fencing_tokens',
   'mod_cluster_config_replica', 'mod_cluster_config_held', 'group_time',
-  'daemon_shared_chats', 'daemon_passed_messages',
+  'daemon_shared_chats', 'daemon_taken_out_messages', 'daemon_passed_messages',
   ...CHAT_QUEUE_TABLES,
 ];
 

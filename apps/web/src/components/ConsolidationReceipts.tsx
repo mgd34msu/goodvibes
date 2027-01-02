@@ -40,8 +40,7 @@ interface ConsolidationReceipt {
   readonly createdAt: number;
   readonly scope: string;
   readonly scanned: number;
-  readonly merged: number;
-  readonly archived: number;
+  readonly outOfDate: number;
   readonly proposalsCreated: number;
   /** How many the run compared by meaning, and how many are left. Missing without a decision model. */
   readonly compared?: number;
@@ -52,6 +51,17 @@ interface ConsolidationReceipt {
 function comparedText({ compared, toCompare, problem }: ConsolidationReceipt): string {
   if (compared === undefined) return '';
   return `${toCompare ? `${compared} compared by meaning, ${toCompare} left for the next run` : 'all compared by meaning'}${problem ? ` · ${problem}` : ''}`;
+}
+
+function runText(receipt: ConsolidationReceipt): string {
+  const { scope, scanned, outOfDate, proposalsCreated: suggested } = receipt;
+  return [
+    scope === 'all' ? '' : reachOfMemory(scope),
+    `looked through ${scanned}`,
+    outOfDate > 0 ? `${outOfDate} marked as out of date` : '',
+    suggested === 0 ? 'no suggestions' : suggested === 1 ? '1 suggestion' : `${suggested} suggestions`,
+    comparedText(receipt),
+  ].filter(Boolean).join(' · ');
 }
 
 interface ConsolidationPage {
@@ -181,10 +191,7 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
         <div className="gv-long-list" data-testid="memory-receipts">
           {receipts.items.map((receipt) => (
             <div key={receipt.id} className="gv-row-between" data-row={receipt.id} style={{ flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
-              <span>
-                {receipt.scope !== 'all' && <>{reachOfMemory(receipt.scope)} · </>}looked through {receipt.scanned} · merged {receipt.merged} · archived {receipt.archived} · {receipt.proposalsCreated} to decide
-                {receipt.compared !== undefined && ` · ${comparedText(receipt)}`}
-              </span>
+              <span>{runText(receipt)}</span>
               <span className="gv-muted">{new Date(receipt.createdAt).toLocaleString()}</span>
             </div>
           ))}

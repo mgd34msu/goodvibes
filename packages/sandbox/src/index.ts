@@ -171,6 +171,7 @@ export { START_FILES, START_FOLDERS } from './autorun-paths.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
+  SECRET_ENV_PATTERN,
   sshAgentFor,
   stripDynamicLinkerEnv,
 } from './env.ts';

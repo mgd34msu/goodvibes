@@ -26,7 +26,7 @@ import {
 import { z } from 'zod';
 import { Assistant, type AssistantHost } from './assistant.ts';
 import { ASSISTANT_TABLES, AssistantStore, type StoreClock } from './store.ts';
-import { listText, settingsText, type ListAround } from './prompts.ts';
+import { channelText, listText, settingsText, type ListAround } from './prompts.ts';
 
 export { Assistant, NOT_SET_UP, type AssistantChat, type AssistantHost, type LookState, type UnaskedMessage } from './assistant.ts';
 export { assistantDecisionBatteries, newThingBattery } from './batteries.ts';
@@ -82,9 +82,16 @@ const ChangeInput = z.object({
     .describe('What you write to which channel by yourself: everything, only what can\'t wait or go on without the user, or nothing. Channels you leave out stay'),
 });
 
-/** What the tool was given, as the settings have it. */
-function wantedSettings(input: z.infer<typeof ChangeInput>, before: AssistantSettings): StartAssistant {
+/** What the tool was given, as the settings have it. `there` are the channels that are set up. */
+function wantedSettings(input: z.infer<typeof ChangeInput>, before: AssistantSettings, there: ReturnType<AssistantModuleHost['channels']>): StartAssistant {
   const { name, shape, color, eyes, extra, manner, character, instructions, voice, paused, briefingTime, looksAt, channels } = input;
+  const unknown = channels?.filter(({ id }) => ![...there, ...before.channels].some((channel) => channel.id === id)) ?? [];
+  if (unknown.length > 0) {
+    throw new Error([
+      `There is no channel ${unknown.map(({ id }) => `"${id}"`).join(' or ')}, so nothing was changed.`,
+      there.length > 0 ? `Set up are: ${there.map(channelText).join('; ')}.` : 'None is set up yet. The user does that under Channels, in the web app or the terminal app.',
+    ].join(' '));
+  }
   const figure = before.look.kind === 'figure' ? before.look : FIRST_LOOK;
   const isLookedAt = (name: keyof AssistantSettings['looksAt']): boolean => looksAt?.[name] ?? before.looksAt[name];
   const { service, voice: speaker, speed } = voice ? { ...before.voice, ...voice } : {};
@@ -332,6 +339,7 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
         const { file: path, ...chosen } = input as z.infer<typeof ChangeInput>;
         const { openFile } = toolCtx;
         await active().beforeStep(toolCtx.sessionId);
+        const wanted = wantedSettings(chosen, active().settings, host().channels());
         if (path !== undefined && openFile) {
           const file = await openFile(path);
           // One that was attached can be named as the user sees it, with nothing around its name.
@@ -339,7 +347,6 @@ export function createAssistantModule(db: Database, options: AssistantModuleOpti
           if ('error' in opened) return { output: 'error' in file ? file.error : opened.error, isError: true };
           active().setPicture(await host().smallPicture(await bytesOf(opened)));
         }
-        const wanted = wantedSettings(chosen, active().settings);
         const { settings } = Object.keys(wanted).length > 0 ? active().change(wanted) : active();
         return { output: settingsText(settings, host().channels()) };
       },

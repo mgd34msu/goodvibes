@@ -11,7 +11,6 @@ import { isCloudMetadataHost, isRestrictedHost } from '@goodvibes/sandbox';
 import type * as ModCiWatch from '@goodvibes/mod-ci-watch';
 import type * as ModCluster from '@goodvibes/mod-cluster';
 import type * as ModKnowledge from '@goodvibes/mod-knowledge';
-import type * as ModMemory from '@goodvibes/mod-memory';
 import type * as ModOwnerProfile from '@goodvibes/mod-owner-profile';
 import type * as ModRemoteAccess from '@goodvibes/mod-remote-access';
 import type * as ModSkills from '@goodvibes/mod-skills';
@@ -91,16 +90,9 @@ export interface ClusterRuntimePort {
   readonly ClusterJobLeaseManager: typeof ModCluster.ClusterJobLeaseManager;
   readonly computeEffectiveSessionPermissionMode: typeof ModCluster.computeEffectiveSessionPermissionMode;
   readonly getWorkerAuthToken: typeof ModCluster.getWorkerAuthToken;
-  readonly MemoryReplicationBridge: typeof ModCluster.MemoryReplicationBridge;
   readonly sendMeshExecutionFrame: typeof ModCluster.sendMeshExecutionFrame;
   readonly SessionReplicationManager: typeof ModCluster.SessionReplicationManager;
   readonly settingsInParts: typeof ModCluster.settingsInParts;
-}
-
-export interface MemoryRuntimePort {
-  readonly exportReplicableMemories: typeof ModMemory.exportReplicableMemories;
-  readonly ingestReplicatedMemory: typeof ModMemory.ingestReplicatedMemory;
-  readonly ingestReplicatedTombstone: typeof ModMemory.ingestReplicatedTombstone;
 }
 
 export interface WorkflowsRuntimePort {
@@ -128,7 +120,6 @@ export interface OwnerProfileRuntimePort {
 export interface DaemonOptInRuntimes {
   remoteAccess: RemoteAccessRuntimePort | null;
   cluster: ClusterRuntimePort | null;
-  memory: MemoryRuntimePort | null;
   workflows: WorkflowsRuntimePort | null;
   knowledge: KnowledgeRuntimePort | null;
   skills: SkillsRuntimePort | null;
@@ -140,7 +131,6 @@ export function createEmptyOptInRuntimes(): DaemonOptInRuntimes {
   return {
     remoteAccess: null,
     cluster: null,
-    memory: null,
     workflows: null,
     knowledge: null,
     skills: null,

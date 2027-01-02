@@ -8,7 +8,6 @@ import {
   fetchSessionTurnInjections,
   formatViaEdgeBadge,
   matchTurnInjectionForMessage,
-  resolveTurnProvenance,
   type InjectedKnowledgeNodeProvenanceView,
   type InjectedMemoryProvenanceView,
   type TurnInjectionProvenanceRecord,
@@ -130,7 +129,7 @@ function sampleTurnInjection(overrides?: Partial<TurnInjectionProvenanceRecord>)
   };
 }
 
-describe('MemoryProvenanceChip structured turn-injection provenance & legacy fallback', () => {
+describe('what a reply was given, under the reply', () => {
   test('renders structured memory IDs, knowledge node titles/IDs, and 1-hop viaEdge badges (outgoing + incoming)', () => {
     const incomingHopNode = sampleOneHopNode({
       id: 'kn_incident_03',
@@ -157,28 +156,15 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     expect(formatViaEdgeBadge(sampleOneHopNode().viaEdge!)).toBe('→ depends on');
     expect(formatViaEdgeBadge(incomingHopNode.viaEdge!)).toBe('← referenced by');
 
-    // Structured records must suppress prose regex scraping
-    const resolved = resolveTurnProvenance({
-      turnInjection: record,
-      content: 'Prose mentioning mem_scraped_noise_999 should be ignored when structured records exist.',
-    });
-    expect(resolved.mode).toBe('structured');
-    expect(resolved.memories.map((m) => m.id)).toEqual(['mem_release_policy']);
-    expect(resolved.nodes.map((n) => n.id)).toEqual(['kn_runbook_01', 'kn_rollback_02', 'kn_incident_03']);
-    expect(resolved.fallbackMemoryIds).toEqual([]);
-    expect(resolved.totalCount).toBe(4);
-
     // Collapsed view renders inline provenance chips + 1-hop edge badges
     const collapsedHtml = renderToStaticMarkup(
       <MemoryProvenanceChip
         client={null}
         enabled={true}
         turnInjection={record}
-        content="Prose mentioning mem_scraped_noise_999"
       />,
     );
-    expect(collapsedHtml).toContain('data-provenance-mode="structured"');
-    expect(collapsedHtml).toContain('Used 1 memory and 3 knowledge entries');
+    expect(collapsedHtml).toContain('Given 1 memory and 3 knowledge entries');
     expect(collapsedHtml).toContain('Release Health Policy');
     expect(collapsedHtml).toContain('mem_release_policy');
     expect(collapsedHtml).toContain('Deployment Runbook');
@@ -187,7 +173,6 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     expect(collapsedHtml).toContain('kn_rollback_02');
     expect(collapsedHtml).toContain('→ depends on');
     expect(collapsedHtml).toContain('← referenced by');
-    expect(collapsedHtml).not.toContain('mem_scraped_noise_999');
 
     // Expanded view renders budget metadata, truncation/external warnings, and seed node attribution
     const expandedHtml = renderToStaticMarkup(
@@ -195,7 +180,6 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
         client={null}
         enabled={true}
         turnInjection={record}
-        content="Response using structured context."
         defaultOpen={true}
       />,
     );
@@ -207,33 +191,20 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     expect(expandedHtml).toContain('linked with Deployment Runbook');
   });
 
-  test('supports direct injectedMemories / injectedNodes props and knowledge-only turns', () => {
+  test('adds what the agent looked up itself, each entry once, and shows nothing when there is nothing', () => {
+    const { id, title, scope } = sampleMemory();
     const html = renderToStaticMarkup(
       <MemoryProvenanceChip
         client={null}
         enabled={true}
-        injectedNodes={[sampleSeedNode(), sampleOneHopNode()]}
-        content="Knowledge-only answer"
+        turnInjection={sampleTurnInjection({
+          found: { memories: [{ id, title, scope }, { id: 'mem_found_01', title: 'Backup Times', scope: 'global' }] },
+        })}
       />,
     );
-    expect(html).toContain('Used 2 knowledge entries');
-    expect(html).toContain('Deployment Runbook');
-    expect(html).toContain('kn_runbook_01');
-    expect(html).toContain('→ depends on');
-  });
+    expect(html).toContain('Given 2 memories and 2 knowledge entries');
+    expect(html).toContain('Backup Times');
 
-  test('falls back seamlessly to legacy regex extraction when no structured records exist and honors honest-absence', () => {
-    const legacyHtml = renderToStaticMarkup(
-      <MemoryProvenanceChip
-        client={null}
-        enabled={true}
-        content="Verified against mem_legacy_4242 and mem:legacy_7777."
-      />,
-    );
-    expect(legacyHtml).toContain('data-provenance-mode="legacy"');
-    expect(legacyHtml).toContain('Used 2 memories');
-
-    // Empty structured injection record with plain text renders nothing (honest-absence)
     const emptyRecord = sampleTurnInjection({
       injectedIds: [],
       memoryIds: [],
@@ -246,7 +217,6 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
         client={null}
         enabled={true}
         turnInjection={emptyRecord}
-        content="Plain answer without memory citations."
       />,
     );
     expect(emptyHtml).toBe('');
@@ -257,7 +227,6 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
         client={null}
         enabled={false}
         turnInjection={sampleTurnInjection()}
-        content="Answer with context."
       />,
     );
     expect(disabledHtml).toBe('');
@@ -301,7 +270,7 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     expect(matchTurnInjectionForMessage({ sessionId: 'sess_1', turnId: undefined }, all)).toBeUndefined();
   });
 
-  test('ChatView wires matched structured turn provenance into MemoryProvenanceChip while preserving legacy fallback', () => {
+  test('ChatView shows what a reply was given, and nothing for a reply whose text only holds something like an ID', () => {
     const ls = new MemoryStorage();
     ls.setItem('gv_show_memory_provenance', '1');
     installMockWindow(ls);
@@ -341,9 +310,9 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
       {
         id: 'm_u2',
         sessionId: 'sess_1',
-        turnId: 'turn_legacy',
+        turnId: 'turn_2',
         role: 'user',
-        content: 'What legacy note applies?',
+        content: 'How do I get memory in C?',
         deliveryState: 'sent',
         createdAt: 1003,
         updatedAt: 1003,
@@ -351,9 +320,9 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
       {
         id: 'm_a2',
         sessionId: 'sess_1',
-        turnId: 'turn_legacy',
+        turnId: 'turn_2',
         role: 'assistant',
-        content: 'Per mem_legacy_9001, keep backups for 30 days.',
+        content: 'Call mem_alloc, and mem_free once you are done.',
         deliveryState: 'sent',
         createdAt: 1004,
         updatedAt: 1004,
@@ -386,7 +355,6 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     );
 
     // Turn 1 renders structured provenance with memory ID, knowledge node title/ID, and 1-hop graph edge badge
-    expect(html).toContain('data-provenance-mode="structured"');
     expect(html).toContain('Release Health Policy');
     expect(html).toContain('mem_release_policy');
     expect(html).toContain('Deployment Runbook');
@@ -394,8 +362,7 @@ describe('MemoryProvenanceChip structured turn-injection provenance & legacy fal
     expect(html).toContain('Rollback Checklist');
     expect(html).toContain('→ depends on');
 
-    // Turn 2 without a daemon record gracefully falls back to regex-extracted legacy chip
-    expect(html).toContain('data-provenance-mode="legacy"');
-    expect(html).toContain('Used 1 memory');
+    // Turn 2 was given nothing
+    expect(html.match(/gv-provenance-chip-wrap/g)).toHaveLength(1);
   });
 });

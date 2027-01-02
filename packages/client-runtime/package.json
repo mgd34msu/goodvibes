@@ -6,6 +6,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./agent-copies": "./src/agent-copies.ts",
     "./agent-list": "./src/agent-list.ts",
     "./backup-models": "./src/backup-models.ts",
     "./device-removal-check": "./src/device-removal-check.ts",

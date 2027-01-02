@@ -102,6 +102,9 @@ const DEVICES_OF_THE_GROUP_DDL = `
   ALTER TABLE mod_push_subscriptions ADD COLUMN vapid_key TEXT;
 `;
 
+/** Of codes that opened a chat on another device. No app ever made one. */
+const NO_CODES_TO_GO_ON_ELSEWHERE_DDL = 'DROP TABLE IF EXISTS mod_native_continuations;';
+
 const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -135,6 +138,14 @@ const MOD_PUSH_PLATFORM_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DEVICES_OF_THE_GROUP_DDL,
     up(db: Database): void {
       runStatements(db, DEVICES_OF_THE_GROUP_DDL);
+    },
+  },
+  {
+    version: 4,
+    name: 'no_codes_to_go_on_elsewhere_v4',
+    checksumSource: NO_CODES_TO_GO_ON_ELSEWHERE_DDL,
+    up(db: Database): void {
+      runStatements(db, NO_CODES_TO_GO_ON_ELSEWHERE_DDL);
     },
   },
 ];
@@ -674,7 +685,7 @@ export function signVapidJwt(input: { readonly audience: string; readonly subjec
 export interface RegisterNativePushConfigRpcDeps {
   readonly secretStore?: NativePushSecretStorePort | undefined;
   readonly assertOwnerOnly: (action: string) => void;
-  readonly assertNonContinuationCaller: (action: string) => unknown;
+  readonly assertLastingCaller: () => unknown;
 }
 
 export function registerNativePushConfigRpcs(
@@ -694,7 +705,7 @@ export function registerNativePushConfigRpcs(
     }),
     handler: async (p) => {
       deps.assertOwnerOnly('configure APNs push credentials');
-      deps.assertNonContinuationCaller('configure APNs push credentials');
+      deps.assertLastingCaller();
       if (!deps.secretStore) {
         throw new Error('Encrypted secretStore is required to persist APNs credentials');
       }
@@ -711,7 +722,7 @@ export function registerNativePushConfigRpcs(
     }),
     handler: async (p) => {
       deps.assertOwnerOnly('configure FCM push credentials');
-      deps.assertNonContinuationCaller('configure FCM push credentials');
+      deps.assertLastingCaller();
       if (!deps.secretStore) {
         throw new Error('Encrypted secretStore is required to persist FCM credentials');
       }

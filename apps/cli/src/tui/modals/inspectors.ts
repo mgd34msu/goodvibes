@@ -426,6 +426,8 @@ export interface ResourceInspectorItem {
   readonly id: string;
   /** The folder of the project a skill is for; empty for all. */
   readonly project?: string | undefined;
+  /** Where a skill lies that isn't kept in GoodVibes. */
+  readonly file?: string | undefined;
   readonly label: string;
   readonly desc?: string | undefined;
   /** How its text begins, beside the label in the list. It isn't repeated where the text itself stands. */

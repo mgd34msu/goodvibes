@@ -38,14 +38,13 @@ import {
 } from './export-redaction.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
-export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';
+export type ResolvedAuthSource = 'token' | 'cloudflare-jwt' | 'share-link' | 'oidc';
 
 export type AuthPrincipal =
   | {
       readonly kind: 'owner';
       readonly authSource?: ResolvedAuthSource | undefined;
       readonly sessionId?: string | undefined;
-      readonly targetSurface?: string | undefined;
       readonly credentialExpiresAt?: number | undefined;
       readonly cfEmail?: string | undefined;
       readonly cfTeamDomain?: string | undefined;
@@ -58,7 +57,6 @@ export type AuthPrincipal =
       readonly authSource?: ResolvedAuthSource | undefined;
       readonly peerCeiling?: PermissionMode | undefined;
       readonly sessionId?: string | undefined;
-      readonly targetSurface?: string | undefined;
       readonly credentialExpiresAt?: number | undefined;
       readonly cfEmail?: string | undefined;
       readonly cfTeamDomain?: string | undefined;
@@ -72,7 +70,6 @@ export type AuthPrincipal =
       readonly roomId?: string | undefined;
       readonly workspaceId?: string | undefined;
       readonly authSource?: ResolvedAuthSource | undefined;
-      readonly targetSurface?: string | undefined;
       readonly credentialExpiresAt?: number | undefined;
       readonly expiresAt?: number | undefined;
     }
@@ -88,7 +85,6 @@ export type AuthPrincipal =
       readonly authSource: 'oidc' | 'cloudflare-jwt';
       readonly epoch?: number | undefined;
       readonly sessionId?: string | undefined;
-      readonly targetSurface?: string | undefined;
       readonly credentialExpiresAt?: number | undefined;
       readonly cfEmail?: string | undefined;
       readonly cfTeamDomain?: string | undefined;
@@ -322,7 +318,7 @@ export const toPrincipalIdempotencyScope = (principal: AuthPrincipal | undefined
 
 /**
  * Determine whether `principal` is allowed to access a session (enforcing guest share binding,
- * continuation session binding, and multi-user workspace isolation fail-closed).
+ * the binding to one session, and multi-user workspace isolation fail-closed).
  */
 export function isPrincipalAllowedSession(
   principal: AuthPrincipal | undefined,
@@ -563,7 +559,6 @@ export function authorizePrincipalRpc(
   if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) return deny('FORBIDDEN_PEER_DENIED');
   // A device adds a passkey only through the WebAuthn ceremony and only when it was offered one;
   // admin scope gives it neither.
-  if (method === 'stepup.credentials.register') return deny('FORBIDDEN_OWNER_ONLY', MAY_ONLY.onlyThere);
   if (PASSKEY_OFFER_RPC_METHODS.has(method)) {
     return principal.peerCeiling === undefined && hasPasskeyRegOffer?.(principal.deviceId) === true
       ? { ok: true }

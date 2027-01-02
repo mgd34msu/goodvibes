@@ -383,28 +383,28 @@ exports.activate = function(api) {
 
     const wsClients: LiveWsClient[] = [];
     try {
-      // Enable remote-access & peer-links to mint scoped devices, peer links, and continuation tokens
+      // Enable remote-access & peer-links to mint scoped devices and peer links
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
 
-      const mintDevice = async (label: string, scopes: readonly string[]): Promise<{ readonly token: string; readonly deviceId: string }> => {
+      const mintDevice = async (label: string, scopes: readonly string[]): Promise<string> => {
         const codeRes = await callRpc<{ readonly code: string }>(daemon.url, daemon.token, 'remote.createPairingCode', {
           label,
           scopes: [...scopes],
         });
         expect(codeRes.ok).toBe(true);
-        const redeemRes = await callRpc<{ readonly bearerToken: string; readonly device: { readonly id: string } }>(
+        const redeemRes = await callRpc<{ readonly bearerToken: string }>(
           daemon.url,
           daemon.token,
           'remote.redeemPairingCode',
           { code: codeRes.result!.code, deviceName: label, principalId: `${label}-principal` },
         );
         expect(redeemRes.ok).toBe(true);
-        return { token: redeemRes.result!.bearerToken, deviceId: redeemRes.result!.device.id };
+        return redeemRes.result!.bearerToken;
       };
 
-      const { token: readToken, deviceId: readDeviceId } = await mintDevice('dev-read', ['session:read']);
-      const { token: execOnlyToken } = await mintDevice('dev-exec-only', ['exec']);
+      const readToken = await mintDevice('dev-read', ['session:read']);
+      const execOnlyToken = await mintDevice('dev-exec-only', ['exec']);
       const peerRes = await callRpc<{ readonly bearerToken: string }>(daemon.url, daemon.token, 'peers.createLink', {
         label: 'peer-a',
         url: 'https://peer-a.example.test',
@@ -421,18 +421,21 @@ exports.activate = function(api) {
       expect(projRes.ok).toBe(true);
       const sessRes = await callRpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
         projectId: projRes.result!.id,
-        title: 'Cont Session',
+        title: 'Shared Session',
       });
       expect(sessRes.ok).toBe(true);
-      const contRes = await callRpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId: readDeviceId,
-        principalId: 'dev-read-principal',
-        targetSurface: 'web',
+      const shareRes = await callRpc<{ readonly token: string }>(daemon.url, daemon.token, 'share.create', {
         sessionId: sessRes.result!.id,
-        scopes: ['session:read'],
+        role: 'view',
       });
-      expect(contRes.ok).toBe(true);
-      const continuationToken = contRes.result!.continuationToken;
+      expect(shareRes.ok).toBe(true);
+      const shareRedeemed = await fetch(`${daemon.url}/api/share/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: shareRes.result!.token }),
+      });
+      expect(shareRedeemed.status).toBe(200);
+      const guestCookie = (shareRedeemed.headers.get('set-cookie') ?? '').split(';')[0]!;
 
       // Non-admin devices cannot invoke ANY of the 8 new admin RPCs
       for (const method of [
@@ -710,9 +713,9 @@ exports.activate = function(api) {
       const peerHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${peerToken}` } });
       expect(peerHtml.status).toBe(403);
 
-      // Session-scoped continuation principal -> 403
-      const contHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${continuationToken}` } });
-      expect(contHtml.status).toBe(403);
+      // Guest of one session -> 401, as without a sign-in
+      const guestHtml = await fetch(panelHtmlUrl, { headers: { Cookie: guestCookie, Origin: daemon.url } });
+      expect(guestHtml.status).toBe(401);
 
       // Device without session:read -> 403
       const execOnlyHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${execOnlyToken}` } });

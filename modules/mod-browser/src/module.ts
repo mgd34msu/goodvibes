@@ -507,6 +507,11 @@ export function createBrowserModule(
           offset: z.number().int().nonnegative().optional().describe('Go on with the controls after this many'),
           textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
         }),
+        // Another call of the same answer can be opening a page, or beginning a download.
+        waitsForOthers: (i) => {
+          const { pageId, untilDownloaded } = i as { pageId?: string; untilDownloaded?: boolean };
+          return pageId === undefined || untilDownloaded === true;
+        },
         activityLabel: (i) => {
           const { pageId, query } = i as { pageId?: string; query?: string };
           if (pageId === undefined) return 'Checking which pages are open in the browser';

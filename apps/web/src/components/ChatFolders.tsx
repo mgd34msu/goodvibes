@@ -2,11 +2,14 @@
 import { useState } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { PROGRAM_NAMES, type SessionRecord } from '@goodvibes/contracts';
+import { BRING_IN } from '@goodvibes/client-runtime/agent-copies';
+import { mayCall, PROGRAM_NAMES, worksInCopy, type SessionRecord } from '@goodvibes/contracts';
 import { usePlaceState } from '../lib/page-state.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
+import { useRights } from '../lib/rights.ts';
 import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { BringIn } from './BringIn.tsx';
 import { AS_TYPED } from './FormField.tsx';
 
 const SMALL = { fontSize: 12 } as const;
@@ -23,6 +26,7 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
   const [path, setPath] = useState('');
   const [isReadOnly, setReadOnly] = usePlaceState(`typed.chat.readOnly ${sessionId}`, false);
   const { act, isBusy } = useAct(client, onNotify);
+  const rights = useRights();
   const isOff = isBusy || !isConnected || status === 'closed';
   // Another program decides for itself what it changes: the mark is only passed to it.
   const readOnlyHelp = driverId === 'native'
@@ -65,6 +69,12 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
           )}
         </div>
       ))}
+      {worksInCopy(session) && mayCall(rights, BRING_IN) && (
+        <div className="gv-row-wrap" style={SMALL}>
+          <span>This agent works in a copy of the project.</span>
+          <BringIn client={client} call={call} sessionId={sessionId} title={session.title} isConnected={isConnected} onNotify={onNotify} />
+        </div>
+      )}
       <div className="gv-row-wrap">
         <input
           {...AS_TYPED}

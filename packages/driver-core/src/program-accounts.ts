@@ -142,6 +142,7 @@ export function withAccount(plain: AgentDriver, { accounts, create }: AccountDri
     ...(plain.cancelAuthLogin ? { cancelAuthLogin: async (flowId: string) => running(flowId).cancelAuthLogin!(flowId) } : {}),
     ...(plain.logoutAuth ? { logoutAuth: async (options) => (await asSet(options)).logoutAuth!(options) } : {}),
     ...(plain.forgetAccount ? { forgetAccount: (account) => plain.forgetAccount!(account) } : {}),
+    ...(plain.hasStoredValues ? { hasStoredValues: (account) => plain.hasStoredValues!(account) } : {}),
     ...(plain.signInToServer
       ? {
           signInToServer: (name, options) => async (stage) => (await asSet(options)).signInToServer!(name, options)(stage),

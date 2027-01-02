@@ -12,6 +12,7 @@ export {
   type EventSubscriber,
   type IfUndone,
   type ExternalProtocolRunKind,
+  type ExternalProtocolRunNext,
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,

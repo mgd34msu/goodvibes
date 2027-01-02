@@ -1,9 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
+import { firstChars, shortTitle, type EventEnvelope, type ModuleContext } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { isInstructions } from './instructions.ts';
+import { hashOfText, isInstructions, linesOutsideCode } from './instructions.ts';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 
 export type SkillProposalStatus = 'proposed' | 'promoted' | 'rejected';
@@ -12,6 +12,7 @@ export interface SkillProposalRecord {
   readonly id: string;
   readonly name: string;
   readonly description: string;
+  /** Empty once it was taken or turned down. */
   readonly body: string;
   readonly status: SkillProposalStatus;
   readonly sourceSessionId: string;
@@ -21,7 +22,6 @@ export interface SkillProposalRecord {
   readonly requiresOwnerReview: boolean;
   readonly promotedSkillId: string | null;
   readonly reviewedBy: string | null;
-  readonly reviewReason: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -39,7 +39,6 @@ interface RawSkillProposalRow {
   readonly requires_owner_review: number;
   readonly promoted_skill_id: string | null;
   readonly reviewed_by: string | null;
-  readonly review_reason: string | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -129,7 +128,6 @@ function rowToProposal(row: RawSkillProposalRow): SkillProposalRecord {
     requiresOwnerReview: row.requires_owner_review === 1,
     promotedSkillId: row.promoted_skill_id,
     reviewedBy: row.reviewed_by,
-    reviewReason: row.review_reason,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -141,15 +139,15 @@ function deriveProposalMetadata(
   suggestedName?: string,
   suggestedDescription?: string,
 ): { readonly name: string; readonly description: string; readonly body: string } {
-  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = linesOutsideCode(content);
   const headingLine = lines.find((l) => /^#{1,3}\s+\S/.test(l))?.replace(/^#{1,3}\s+/, '').trim();
-  const rawName = (suggestedName?.trim() || headingLine || `curated-skill-${(turnId ?? randomUUID().slice(0, 8))}`)
+  const words = (suggestedName?.trim() || headingLine || `curated-skill-${(turnId ?? randomUUID().slice(0, 8))}`)
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, MAX_PROPOSAL_NAME_CHARS) || `curated-skill-${randomUUID().slice(0, 6)}`;
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-');
+  const rawName = firstChars(words.replace(/^-/, ''), MAX_PROPOSAL_NAME_CHARS).replace(/-$/, '') || `curated-skill-${randomUUID().slice(0, 6)}`;
 
-  const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'From a conversation';
+  const firstSummaryLine = lines.find((l) => !l.startsWith('#')) ?? headingLine ?? 'From a conversation';
   const description = shortTitle(suggestedDescription?.trim() || firstSummaryLine, MAX_PROPOSAL_DESC_CHARS);
   const text = content.trim();
   return { name: rawName, description, body: /^#{1,3}\s+\S/.test(text) ? text : `# ${rawName}\n\n${text}` };
@@ -157,6 +155,8 @@ function deriveProposalMetadata(
 
 export class SkillAutoCurator {
   private readonly memoryProposals = new Map<string, SkillProposalRecord>();
+  /** The proposal by the hash of its text. */
+  private readonly memoryTexts = new Map<string, string>();
   private readonly nowFn: () => number;
 
   constructor(
@@ -173,13 +173,15 @@ export class SkillAutoCurator {
 
   /**
    * Generate and persist a strictly quarantined `status = 'proposed'` draft from a completed turn.
-   * NEVER auto-activates into `mod_skills`.
+   * NEVER auto-activates into `mod_skills`. Null for a text that is proposed already, or was taken or turned down.
    */
   curateFromTurn(input: CurateFromTurnInput): SkillProposalRecord | null {
     const sessionId = input.sessionId.trim();
     if (!sessionId) return null;
     const rawContent = input.content.trim();
     if (rawContent.length < MIN_CURATABLE_CONTENT_CHARS) return null;
+    const textHash = hashOfText(rawContent);
+    if (this.isKnown(textHash)) return null;
 
     const { name, description, body } = deriveProposalMetadata(
       rawContent,
@@ -210,7 +212,6 @@ export class SkillAutoCurator {
       requiresOwnerReview,
       promotedSkillId: null,
       reviewedBy: null,
-      reviewReason: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -220,8 +221,8 @@ export class SkillAutoCurator {
         `INSERT OR IGNORE INTO mod_skill_proposals (
            id, name, description, body, status, source_session_id, source_turn_id,
            source_exposed, source_tainted, requires_owner_review,
-           promoted_skill_id, reviewed_by, review_reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, ?)`,
+           promoted_skill_id, reviewed_by, created_at, updated_at, text_hash
+         ) VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, 1, NULL, NULL, ?, ?, ?)`,
       ).run(
         record.id,
         record.name,
@@ -233,6 +234,7 @@ export class SkillAutoCurator {
         record.sourceTainted ? 1 : 0,
         record.createdAt,
         record.updatedAt,
+        textHash,
       );
       if (changes > 0) this.options?.onChanged?.();
       return this.getProposal(record.id) ?? record;
@@ -240,9 +242,42 @@ export class SkillAutoCurator {
 
     if (!this.memoryProposals.has(record.id)) {
       this.memoryProposals.set(record.id, record);
+      this.memoryTexts.set(textHash, record.id);
       this.options?.onChanged?.();
     }
     return this.memoryProposals.get(record.id) ?? record;
+  }
+
+  /** Whether the same text is proposed already, or was taken or turned down. */
+  private isKnown(textHash: string): boolean {
+    if (!this.db) return this.memoryTexts.has(textHash);
+    return this.db.query(
+      'SELECT 1 FROM mod_skill_proposals WHERE text_hash = ?1 UNION ALL SELECT 1 FROM mod_skill_settled_texts WHERE text_hash = ?1',
+    ).get(textHash) !== null;
+  }
+
+  /** The chat was deleted, and what was proposed from it goes with it. What was taken or turned down isn't proposed again either way. */
+  forgetChat(sessionId: string): void {
+    if (this.db) {
+      const { changes } = this.db.query('DELETE FROM mod_skill_proposals WHERE source_session_id = ?').run(sessionId);
+      if (changes > 0) this.options?.onChanged?.();
+      return;
+    }
+    const gone = this.inMemory({ sessionId });
+    for (const { id, status } of gone) {
+      this.memoryProposals.delete(id);
+      if (status !== 'proposed') continue;
+      for (const [hash, of] of this.memoryTexts) if (of === id) this.memoryTexts.delete(hash);
+    }
+    if (gone.length > 0) this.options?.onChanged?.();
+  }
+
+  /** The same for chats that were deleted while nobody listened. */
+  forgetDeletedChats(): void {
+    if (!this.db?.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deleted_sessions'").get()) return;
+    this.db.exec(`
+      DELETE FROM mod_skill_proposals
+      WHERE source_session_id IN (SELECT id FROM deleted_sessions) AND source_session_id NOT IN (SELECT id FROM sessions)`);
   }
 
   /**
@@ -318,13 +353,11 @@ export class SkillAutoCurator {
       readonly name?: string | undefined;
       readonly description?: string | undefined;
       readonly approveAndEnable?: boolean | undefined;
-      readonly reason?: string | undefined;
     },
   ): { readonly proposal: SkillProposalRecord; readonly skill: { readonly id: string; readonly name: string; readonly reviewState: string; readonly enabled: boolean } } {
     if (this.options?.lacksFullRights?.()) throw new Error(NEEDS_FULL_RIGHTS);
     const wantApproved = Boolean(input.approveAndEnable);
     const now = this.nowFn();
-    const safeReason = input.reason?.trim() || null;
 
     if (this.db) {
       this.db.exec('BEGIN IMMEDIATE');
@@ -338,15 +371,7 @@ export class SkillAutoCurator {
         const finalDesc = (input.description ?? existing.description).trim();
         const finalBody = existing.body;
 
-        const cas = this.db.query(
-          `UPDATE mod_skill_proposals
-           SET name = ?, description = ?, status = 'promoted',
-               reviewed_by = 'owner', review_reason = ?, updated_at = ?
-           WHERE id = ? AND status = 'proposed'`,
-        ).run(finalName, finalDesc, safeReason, now, existing.id);
-        if (cas.changes !== 1) {
-          throw new Error(PROPOSAL_IS_SETTLED);
-        }
+        this.settle(this.db, { ...existing, name: finalName, description: finalDesc, status: 'promoted', updatedAt: now });
 
         const createdSkill = target.upsertSkill({
           name: finalName,
@@ -399,41 +424,38 @@ export class SkillAutoCurator {
       ...existing,
       name: finalName,
       description: finalDesc,
+      body: '',
       status: 'promoted',
       promotedSkillId: createdSkill.id,
       reviewedBy: 'owner',
-      reviewReason: safeReason,
       updatedAt: now,
     };
     this.memoryProposals.set(existing.id, updated);
     return { proposal: updated, skill: createdSkill };
   }
 
-  rejectProposal(input: { readonly proposalId: string; readonly reason?: string | undefined }): SkillProposalRecord {
+  rejectProposal(input: { readonly proposalId: string }): SkillProposalRecord {
     if (this.options?.lacksFullRights?.()) throw new Error(NEEDS_FULL_RIGHTS);
+    const { db } = this;
     const existing = this.openProposal(input.proposalId);
-    const now = this.nowFn();
-    const safeReason = input.reason?.trim() || null;
-    const updated: SkillProposalRecord = {
-      ...existing,
-      status: 'rejected',
-      reviewedBy: 'owner',
-      reviewReason: safeReason,
-      updatedAt: now,
-    };
-    if (this.db) {
-      const cas = this.db.query(
-        `UPDATE mod_skill_proposals
-         SET status = 'rejected', reviewed_by = 'owner', review_reason = ?, updated_at = ?
-         WHERE id = ? AND status = 'proposed'`,
-      ).run(safeReason, now, existing.id);
-      if (cas.changes !== 1) {
-        throw new Error(PROPOSAL_IS_SETTLED);
-      }
+    const updated: SkillProposalRecord = { ...existing, body: '', status: 'rejected', reviewedBy: 'owner', updatedAt: this.nowFn() };
+    if (db) {
+      db.transaction(() => { this.settle(db, updated); })();
       return this.getProposal(existing.id) ?? updated;
     }
     this.memoryProposals.set(existing.id, updated);
     return updated;
+  }
+
+  /** Writes what was decided about an open proposal. Its text goes, and the hash of it stays, so that it isn't proposed again. */
+  private settle(db: Database, { id, name, description, status, updatedAt }: SkillProposalRecord): void {
+    const { changes } = db.query(
+      `UPDATE mod_skill_proposals
+       SET name = ?, description = ?, body = '', status = ?, reviewed_by = 'owner', updated_at = ?
+       WHERE id = ? AND status = 'proposed'`,
+    ).run(name, description, status, updatedAt, id);
+    if (changes !== 1) throw new Error(PROPOSAL_IS_SETTLED);
+    db.query('INSERT OR IGNORE INTO mod_skill_settled_texts (text_hash) SELECT text_hash FROM mod_skill_proposals WHERE id = ?').run(id);
   }
 }
 
@@ -461,9 +483,11 @@ export function wireSkillAutoCurator(
     curator.curateFromTurn({ sessionId, turnId, content, exposed, tainted });
   }, { replayClass: 'replay_safe' });
 
+  curator.forgetDeletedChats();
   const unsubscribe = ctx.subscribeEvents?.((envelope: EventEnvelope) => {
-    if (envelope.event.type !== 'turn.completed') return;
     const ev = envelope.event;
+    if (ev.type === 'session.deleted') curator.forgetChat(ev.sessionId);
+    if (ev.type !== 'turn.completed') return;
     const sessionId = ev.sessionId.trim();
     const content = (sessionId && deps.options?.textOfReply?.(sessionId, ev.turnId)) || ev.content;
     if (!sessionId || content.trim().length < MIN_CURATABLE_CONTENT_CHARS || !isInstructions(content)) return;
@@ -487,7 +511,7 @@ export function wireSkillAutoCurator(
     } else {
       curator.curateFromTurn(payload);
     }
-  }, { domains: ['turn'] });
+  }, { domains: ['turn', 'session'] });
 
   ctx.registerRpc({
     method: 'skills.proposals.list',
@@ -514,7 +538,6 @@ export function wireSkillAutoCurator(
       name: z.string().trim().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
       description: z.string().max(MAX_PROPOSAL_DESC_CHARS).optional(),
       approveAndEnable: z.boolean().optional(),
-      reason: z.string().optional(),
     }),
     handler: async (p) => {
       const res = curator.promoteProposal(deps.getRegistry(), p);
@@ -528,10 +551,7 @@ export function wireSkillAutoCurator(
     method: 'skills.rejectProposal',
     riskClass: 'admin',
     description: 'Turn a proposal for a skill down. Needs full rights',
-    inputSchema: z.object({
-      proposalId: z.string().min(1),
-      reason: z.string().optional(),
-    }),
+    inputSchema: z.object({ proposalId: z.string().min(1) }),
     handler: async (p) => {
       const proposal = curator.rejectProposal(p);
       deps.options?.onChanged?.();

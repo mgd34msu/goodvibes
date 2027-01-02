@@ -40,6 +40,9 @@ export interface ListAround {
   readonly projects: readonly KnownProject[];
 }
 
+/** Whether an entry is due at a moment, and not only on a day. */
+export const hasMoment = (due: string): boolean => due.length > 10;
+
 function itemLine(item: AssistantItem, { zone, projects }: ListAround): string {
   const { id, title, note, state, due, lookAt, project, machine, toldAt, agentSessionId, away } = item;
   const states: Readonly<Record<AssistantItem['state'], string>> = {
@@ -52,7 +55,7 @@ function itemLine(item: AssistantItem, { zone, projects }: ListAround): string {
   };
   const about = [
     states[state],
-    due ? `due ${due}` : '',
+    due ? `due ${hasMoment(due) ? clockText(Date.parse(due), zone) : due}` : '',
     lookAt ? `you look at it on ${clockText(lookAt, zone)}` : '',
     project ? `project ${findProject(projects, project)?.name ?? project}` : '',
     agentSessionId ? `agent ${agentSessionId}` : '',
@@ -68,7 +71,7 @@ const LIST_RULES = '`assistant_keep` changes your list, `assistant_list` reads i
 
 const DELEGATE_RULES = 'Longer work, and everything in one of the user\'s projects, goes to an agent with `delegate`: name the project in `project` as the user calls it, '
   + 'and the entry of your list it is about in `item`. The agent works beside you, and you are told when it has ended or needs the user. So don\'t wait for it with `delegate_wait` unless this very reply needs its answer. '
-  + '`delegate_manage` says what your agents are doing, tells one of them something and stops one. What the user says about work that an agent is at goes to that agent, and doesn\'t start the work anew.';
+  + '`delegate_manage` says what your agents are doing, tells one of them something and stops one. One that got a copy of the project, as `delegate` says then, has its work there: bring it into the project with `delegate_bring` once it is done. What the user says about work that an agent is at goes to that agent, and doesn\'t start the work anew.';
 
 /** While the machine `lost` can't be reached, on which it worked before: nobody here knows what it did there last. */
 const afterLost = (lost: string | undefined): string[] => (lost === undefined ? [] : [
@@ -180,6 +183,9 @@ const lookText = (look: AssistantLook): string => (look.kind === 'picture'
   ? 'a picture of the user\'s'
   : `shape ${look.shape}, color ${look.color}, eyes ${look.eyes}, extra ${look.extra}`);
 
+/** A channel for the assistant, which names it by its id. */
+export const channelText = ({ id, name }: { readonly id: string; readonly name: string }): string => `${name} [${id}]`;
+
 /** How it is set up, for itself. */
 export function settingsText(settings: AssistantSettings, channels: readonly { readonly id: string; readonly name: string }[]): string {
   const { name, manner, character, instructions, voice, isPaused, briefingTime, looksAt } = settings;
@@ -196,7 +202,7 @@ export function settingsText(settings: AssistantSettings, channels: readonly { r
     `paused: ${isPaused ? 'yes, you only answer' : 'no'}`,
     `briefing: ${briefingTime ?? 'none'}`,
     `looks at: ${Object.entries(looksAt).flatMap(([what, isOn]) => (isOn ? [what] : [])).join(', ') || 'nothing'}`,
-    `channels you write to by yourself: ${[...chosen].map(([id, gets]) => `${names.get(id) ?? id} [${id}] gets ${gets === 'urgent' ? 'only what is urgent' : 'everything'}`).join('; ') || 'none'}`,
-    ...(others.length > 0 ? [`other channels that are set up: ${others.map(({ id, name: called }) => `${called} [${id}]`).join('; ')}`] : []),
+    `channels you write to by yourself: ${[...chosen].map(([id, gets]) => `${channelText({ id, name: names.get(id) ?? id })} gets ${gets === 'urgent' ? 'only what is urgent' : 'everything'}`).join('; ') || 'none'}`,
+    ...(others.length > 0 ? [`other channels that are set up: ${others.map(channelText).join('; ')}`] : []),
   ].join('\n');
 }

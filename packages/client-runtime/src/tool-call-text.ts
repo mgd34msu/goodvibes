@@ -34,27 +34,10 @@ const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: 
   ['Searching codebase: ', 'Searching', 'Searched', 'Search'],
   ['Undoing edit on ', 'Undoing edit', 'Undid edit', 'Undo edit'],
   ['Generating image: ', 'Generating image', 'Generated image', 'Generate image'],
-  ['Reading ', 'Reading', 'Read', 'Read'],
-  ['Writing ', 'Writing', 'Wrote', 'Write'],
-  ['Editing ', 'Editing', 'Edited', 'Edit'],
-  ['Undoing ', 'Undoing', 'Undid', 'Undo'],
-  ['Running ', 'Running', 'Ran', 'Run'],
-  ['Finding ', 'Finding', 'Found', 'Find'],
-  ['Searching ', 'Searching', 'Searched', 'Search'],
-  ['Fetching ', 'Fetching', 'Fetched', 'Fetch'],
-  ['Updating ', 'Updating', 'Updated', 'Update'],
-  ['Building ', 'Building', 'Built', 'Build'],
-  ['Checking ', 'Checking', 'Checked', 'Check'],
-  ['Telling ', 'Telling', 'Told', 'Tell'],
-  ['Stopping ', 'Stopping', 'Stopped', 'Stop'],
-  ['Mapping ', 'Mapping', 'Mapped', 'Map'],
-  ['Setting ', 'Setting', 'Set', 'Set'],
-  ['Classifying ', 'Classifying', 'Classified', 'Classify'],
-  ['Opening ', 'Opening', 'Opened', 'Open'],
-  ['Loading ', 'Loading', 'Loaded', 'Load'],
-  ['Clicking ', 'Clicking', 'Clicked', 'Click'],
-  ['Typing ', 'Typing', 'Typed', 'Type'],
   ['Asking you ', 'Asking you', 'Asked you', 'Ask you'],
+  ['Home Assistant ', 'Home Assistant', 'Home Assistant', 'Home Assistant'],
+  ['Keeping an eye on: ','Keeping an eye on', 'Keeping an eye on', 'Keep an eye on'],
+  ['Choose or take back ', 'Choosing or taking back', 'Chose or took back', 'Choose or take back'],
   ['Codemode: ', 'Running code', 'Ran code', 'Run code'],
   ['Python PTC: ', 'Running Python', 'Ran Python', 'Run Python'],
   ['REPL (javascript): ', 'Running JavaScript', 'Ran JavaScript', 'Run JavaScript'],
@@ -62,6 +45,29 @@ const LABEL_WORDS: ReadonlyArray<readonly [prefix: string, doing: string, done: 
   ['REPL (python): ', 'Running Python', 'Ran Python', 'Run Python'],
   ['REPL (sql): ', 'Running SQL', 'Ran SQL', 'Run SQL'],
   ['REPL (graphql): ', 'Checking GraphQL', 'Checked GraphQL', 'Check GraphQL'],
+];
+
+/** The first words of all other labels of GoodVibes' own tools. */
+const VERBS: ReadonlyArray<readonly [doing: string, done: string, todo: string]> = [
+  ['Reading', 'Read', 'Read'],
+  ['Writing', 'Wrote', 'Write'],
+  ['Undoing', 'Undid', 'Undo'],
+  ['Running', 'Ran', 'Run'],
+  ['Finding', 'Found', 'Find'],
+  ['Building', 'Built', 'Build'],
+  ['Bringing', 'Brought', 'Bring'],
+  ['Telling', 'Told', 'Tell'],
+  ['Stopping', 'Stopped', 'Stop'],
+  ['Mapping', 'Mapped', 'Map'],
+  ['Setting', 'Set', 'Set'],
+  ['Sending', 'Sent', 'Send'],
+  ['Choosing', 'Chose', 'Choose'],
+  ['Leaving', 'Left', 'Leave'],
+  ...('Add Answer Ask Change Check Classify Click Close Compare Create Delete Edit Empty Fetch Fill List Load Look Open Paste Press Query '
+    + 'Remove Resolve Save Schedule Scroll Search Settle Show Stay Turn Type Update Verify').split(' ').map((todo) => {
+    const stem = todo.replace(/e$/, '');
+    return [`${stem}ing`, `${stem.replace(/([^aeiou])y$/, '$1i')}ed`, todo] as const;
+  }),
 ];
 
 /** Common tool names, spelled without `_`, `-` or capitals; the last word stands in when no argument is known. */
@@ -126,9 +132,14 @@ export function describeTool(toolName: string, label: string): ToolWords {
   const whole = WHOLE_LABELS.find(([pattern]) => pattern.test(text));
   if (whole) return whole[1];
   if (isWaitForAgent(text)) return { ...WAITING, arg: agentNameIn(text) ?? WAITING.arg };
-  for (const [prefix, doing, done, todo] of LABEL_WORDS) {
+  const first = text.slice(0, text.indexOf(' ') + 1);
+  // The steps on a page say what to do, as their cards do: Click "Buy".
+  const verb = VERBS.find(([doing, , todo]) => first === `${doing} ` || (first === `${todo} ` && toolName.startsWith('browser_')));
+  const words = LABEL_WORDS.find(([prefix]) => text.startsWith(prefix)) ?? (verb && [first, ...verb] as const);
+  if (words) {
+    const [prefix, doing, done, todo] = words;
     // The number of hunks is part of the result, not of what was edited.
-    if (text.startsWith(prefix)) return { doing, done, todo, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
+    return { doing, done, todo, arg: text.slice(prefix.length).replace(/ \(\d+ hunks\)$/, '') };
   }
   const always = (says: string, arg: string): ToolWords => ({ doing: says, done: says, todo: says, arg });
   const mcp = /^MCP ([^:]+):(.+)$/.exec(text);

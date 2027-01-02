@@ -260,8 +260,8 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
     out.length = 0;
     await rollbackCmd.run(['cp_b'], ctx);
     expect(client.calls.at(-1)).toEqual({
-      method: 'git.checkpoint.restore',
-      params: { cwd: '/work/repo-b', checkpoint: cpB },
+      method: 'session.restoreCheckpoint',
+      params: { sessionId: cpB.sessionId, checkpointId: 'cp_b' },
     });
     expect(out.join('')).toContain('group:grp_multi_99');
     expect(out.join('')).toContain('repo:/work/repo-b');

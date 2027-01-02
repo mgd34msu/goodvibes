@@ -13,6 +13,7 @@ import {
   whyNotDone,
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
+import { agentWithCopy, BRING_IN, BRING_IN_WORDS, bringIn, type WhoseFiles } from '@goodvibes/client-runtime/agent-copies';
 import {
   aboutAgent,
   AGENT_MODEL_WORDS,
@@ -47,7 +48,9 @@ type Page =
   | { readonly at: 'program' }
   | { readonly at: 'model' }
   | { readonly at: 'machine' }
-  | { readonly at: 'agent' | 'stop'; readonly id: string };
+  | { readonly at: 'agent' | 'stop'; readonly id: string }
+  /** Whose files count of those that the project and this agent have both changed. */
+  | { readonly at: 'whose'; readonly id: string; readonly text: string };
 type View = PagesView<unknown>;
 type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
@@ -138,6 +141,7 @@ class FleetScreen extends PagesScreen<Page> {
     const { id } = page;
     const node = this.client.getState().fleet.find((agent) => agent.id === id);
     if (!node) return GONE;
+    if (page.at === 'whose') return this.whoseView(node, page.text);
     return page.at === 'agent' ? this.agentView(node) : askFirst({
       title: 'Stop this agent?',
       about: `"${node.label}" stops in the middle of its work.`,
@@ -191,7 +195,8 @@ class FleetScreen extends PagesScreen<Page> {
   private agentView(node: FleetNodeRecord): View {
     const { sessionId, status, label } = node;
     const elsewhere = sessionId === undefined ? undefined : elsewhereLine(this.client.getState(), sessionId);
-    const mayControl = mayCall(this.client.getState().rights, 'fleet.stop') && !isOnlyWatched(node);
+    const { rights, sessions } = this.client.getState();
+    const mayControl = mayCall(rights, 'fleet.stop') && !isOnlyWatched(node);
     return {
       title: label,
       lines: [{ text: `${this.about(node)} · ${this.stateOf(node)}` }, ...(elsewhere ? [{ text: elsewhere }] : [])],
@@ -206,6 +211,9 @@ class FleetScreen extends PagesScreen<Page> {
         ...(status === 'waiting' && mayControl ? [
           { id: 'resume', label: 'Resume', decides: true, run: () => this.control('resume', node, `Resuming "${label}"`, `"${label}" goes on.`) },
         ] : []),
+        ...(mayCall(rights, BRING_IN) && agentWithCopy(sessions, node) ? [
+          { id: 'bring', label: BRING_IN_WORDS.label, detail: 'It works in a copy of the project', decides: true, run: () => this.bring(node) },
+        ] : []),
         ...(isAtWork(node) && mayControl ? [{ id: 'stop', label: 'Stop', isDanger: true, run: () => this.open({ at: 'stop', id: node.id }) }] : []),
       ],
     };
@@ -215,6 +223,38 @@ class FleetScreen extends PagesScreen<Page> {
     this.work(doing, async () => {
       await controlAgent(this.call, what, node);
       return node.hostNodeId === undefined ? done : 'The machine it works on has been told.';
+    });
+  }
+
+  private whoseView(node: FleetNodeRecord, text: string): View {
+    return {
+      title: `The work of "${node.label}"`,
+      lines: [{ text }],
+      rows: [
+        { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
+        ...(['project', 'agent'] as const).map((whose) => ({
+          id: whose,
+          label: BRING_IN_WORDS[whose],
+          decides: true,
+          run: () => {
+            this.back();
+            this.bring(node, whose);
+          },
+        })),
+      ],
+    };
+  }
+
+  private bring(node: FleetNodeRecord, whose?: WhoseFiles): void {
+    const { id, sessionId, label } = node;
+    if (sessionId === undefined) return;
+    this.work(`${BRING_IN_WORDS.doing} from "${label}"`, async () => {
+      const { ok, text, conflicts } = await bringIn(this.call, sessionId, whose);
+      if (ok) return text;
+      const { page } = this;
+      if (conflicts.length === 0 || this.isOver() || page.at !== 'agent' || page.id !== id) return { said: text, isPartly: true };
+      this.open({ at: 'whose', id, text });
+      return { said: `Nothing was brought in from "${label}".`, isPartly: true };
     });
   }
 

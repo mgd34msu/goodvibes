@@ -441,7 +441,7 @@ export async function screenshotImpl(
     const startEpoch = host.getOrInitSecretContainmentEpoch(pageId);
     const res = await cdp.send('Page.captureScreenshot', { format: 'png', ...await clipFor(host, cdp, pageId) });
     host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);
-    const data =typeof res['data'] === 'string' ? res['data'] : '';
+    const data = typeof res['data'] === 'string' ? res['data'] : '';
     if (!data) throw new Error('CDP screenshot returned empty image');
     await host.getLivePageUrl(pageId);
     const currentPage = host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);

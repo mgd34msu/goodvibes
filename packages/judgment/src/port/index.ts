@@ -16,7 +16,7 @@ export {
   type JudgmentErrorKind, type JudgmentFailureReason,
 } from './errors.ts';
 export type { ShorterState } from './state-shortening.ts';
-export { LIMITS, estimateTokens, validateQuestions } from './limits.ts';
+export { LIMITS, validateQuestions } from './limits.ts';
 export { createSystemOnePort } from './transport.ts';
 export { DECISION_MODEL_PROFILES, judgmentAdapter, sharedContextForm, type JudgmentAdapterKind, type DecisionModelProfile } from './backends.ts';
 export { askOpenAiLogprobs } from './openai-logprobs.ts';

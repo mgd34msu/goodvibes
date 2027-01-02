@@ -380,7 +380,7 @@ function buildQuestionPrompt(
     }
     const labelToOption = new Map<string, string>();
     // Option keys and descriptions may originate from untrusted candidate data
-    // (e.g. rank-recheck, select, rerank, existence). Keep them strictly in the
+    // (e.g. those of a rerank). Keep them strictly in the
     // `role: 'user'` payload and JSON-encode each field so embedded newlines
     // cannot spoof option headers or inject directives into `role: 'system'`.
     const optionLines = optionKeys.map((opt, idx) => {

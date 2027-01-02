@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agent-list';
-import { firstChars, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
+import { firstChars, listedProjects, mayCall, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { useAskedTab } from '../lib/use-navigation-target.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
@@ -484,7 +484,7 @@ export function WorkView(props: {
 
   const selectedContract = contracts.find((c) => c.id === selectedContractId);
   const isSelectedOver = selectedContract !== undefined && isContractOver(selectedContract);
-  const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
+  const projectId = activeProjectId ?? listedProjects(state.projects)[0]?.id ?? 'default';
 
   return (
     <div ref={pageRef} className="gv-dest-root">
@@ -546,7 +546,7 @@ export function WorkView(props: {
                 value={newCriteria}
                 onChange={(e) => setNewCriteria(e.target.value)}
               />
-              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects)} value={newProject ?? ''} onChange={setNewProject} />
+              <ProjectSelect label="Project of the contract" places={projectPlaces(state.projects, newProject)} value={newProject ?? ''} onChange={setNewProject} />
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"

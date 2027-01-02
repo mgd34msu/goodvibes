@@ -111,10 +111,10 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
   );
   const importFile = (text: string): void => {
     const emptied = emptiedSince();
-    void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), (events) => {
+    void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), ({ said, isPartly }) => {
       const now = typedRef.current;
       setTyped({ file: emptied(text)(now.file), calendarId: emptied(calendarId)(now.calendarId) });
-      done(syncedText('the file', events));
+      onNotify(said, isPartly ? 'info' : 'success');
     });
   };
 
@@ -287,7 +287,7 @@ export function CalendarSources({ client, changes, accounts, withoutAccount, fee
           onChange={(e) => setTyped({ file: e.target.value })}
         />
       </Field>
-      <Field label="Calendar the events go to (optional)">
+      <Field label="Calendar name (optional)" help="Shown at the events of this file, so that you can tell them from others.">
         <input
           className="gv-input"
           value={calendarId}

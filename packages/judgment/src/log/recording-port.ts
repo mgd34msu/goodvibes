@@ -1,4 +1,5 @@
 import { retainNativeModelObservation, recordImmutableJudgmentResult } from '../port/model-observation.ts';
+import { isJudgmentModelName } from '../port/model-profiles.ts';
 import { drainOwned } from '../drain-owned.ts';
 import { assertSynchronousJudgmentGuard } from '../port/attempt-guard.ts';
 import { captureJudgmentInput } from '../port/input-snapshot.ts';
@@ -91,11 +92,11 @@ const object = (value: unknown): value is Record<string, unknown> => typeof valu
  * Only the configured transport knows the real keys; valid-looking unknown secrets
  * in documented metadata cannot be classified by a borrowed-port wrapper.
  */
-function identifier(value: unknown, model = false): string | undefined {
-  const syntax = model ? /^[A-Za-z0-9@][A-Za-z0-9._:/@+-]*$/ : /^[A-Za-z0-9._:-]+$/;
-  if (typeof value !== 'string' || value.length > 256 || !syntax.test(value) || value.includes('://')) return undefined;
-  return value;
+function identifier(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length <= 256 && /^[A-Za-z0-9._:-]+$/.test(value) ? value : undefined;
 }
+
+const modelName = (value: unknown): string | undefined => (isJudgmentModelName(value) ? value : undefined);
 
 const invalidResponse = (): JudgmentError => new JudgmentError('invalid-response', FAILURE_MESSAGES['invalid-response']);
 
@@ -112,7 +113,7 @@ function projectLineage(value: unknown): JudgmentLineage | undefined {
     const item: unknown = rawAttempts[index];
     if (!object(item)) throw invalidResponse();
     const { attempt, endpointIndex, endpointKind, latencyMs, outcome, status, dispatched } = item;
-    const requestedModel = identifier(item.requestedModel, true);
+    const requestedModel = modelName(item.requestedModel);
     if (!nonnegative(attempt) || !Number.isInteger(attempt) || attempt < 1
       || !nonnegative(endpointIndex) || !Number.isInteger(endpointIndex)
       || (endpointKind !== 'hosted' && endpointKind !== 'local') || requestedModel === undefined
@@ -299,8 +300,8 @@ function projectResult<Q extends Questions>(questions: Q, expectedModel: string,
     lineage = projectLineage(result.lineage);
     const { requestedModel: rawRequestedModel, model: rawModel, usage, latencyMs, answers } = result;
     const { inputTokens, outputTokens } = usage;
-    const requestedModel = identifier(rawRequestedModel, true);
-    const model = identifier(rawModel, true);
+    const requestedModel = modelName(rawRequestedModel);
+    const model = modelName(rawModel);
     if (requestedModel !== expectedModel || model === undefined
       || !nonnegative(inputTokens) || !nonnegative(outputTokens) || !nonnegative(latencyMs)) throw invalidResponse();
     // The native transport already checked, projected and froze these
@@ -409,7 +410,7 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
       let notes: DecisionNote[] = [];
       try {
         if (inputBinding !== undefined && inputBinding !== 'state') throw new JudgmentError('invalid-request', FAILURE_MESSAGES['invalid-request']);
-        requestedModel = identifier(request.model ?? inner.model, true);
+        requestedModel = modelName(request.model ?? inner.model);
         if (requestedModel === undefined) throw new JudgmentError('invalid-request', FAILURE_MESSAGES['invalid-request']);
         checkCancellation(signal);
         const original = await inner.ask(Object.freeze({

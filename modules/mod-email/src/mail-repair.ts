@@ -1,7 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { unrefTimer } from '@goodvibes/contracts';
 import { Pace } from '@goodvibes/sandbox';
-import { bareSubject, LOCAL_THREAD, localThread } from './reply-threading.ts';
+import { bareSubject, fetchAnswersInto, LOCAL_THREAD, threadOfMail } from './reply-threading.ts';
+import { UNKNOWN_SENDER } from './imap.ts';
 import type { HeldText, LongTexts } from './large-mail-text.ts';
 import { SAYS_MISSING } from './mail-text.ts';
 import { keepReceivedAttachments, type ReceivedAttachment } from './received-attachments.ts';
@@ -25,8 +26,20 @@ export interface OldMail {
   readonly isDateWrong: boolean;
 }
 
+/** What else the headers of a mail on an IMAP server say. Of one that the server did not send at first, nothing of it is stored. */
+export interface ImapHead {
+  /** The sender as it stands there, before the names are decoded. */
+  readonly rawFrom: string;
+  readonly messageId?: string | undefined;
+  readonly inReplyTo?: string | undefined;
+  readonly references?: string | undefined;
+  /** When the server took the mail in. */
+  readonly arrivedAt?: number | undefined;
+}
+
 /** A stored mail as its account has it now. */
 export interface FoundMail {
+  readonly head?: ImapHead | undefined;
   /** Missing when the stored text is right, or when it could not be read now. */
   readonly text?: string | undefined;
   /** Whether something of the text is missing that another try can bring. */
@@ -123,8 +136,11 @@ function moveAnswers(
   }
 }
 
-/** Put a stored mail right. No mail counts as new through it or is matched to a wait. `held`: the text that was found. */
-function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: FoundMail, held: HeldText | undefined): void {
+/**
+ * Put a stored mail right. `held`: the text that was found. Gives what its headers say when nothing was known of it until
+ * now; no other mail counts as new through it or is matched to a wait.
+ */
+function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: FoundMail, held: HeldText | undefined): ImapHead | undefined {
   const stored = db.query<{
     folder: string; from: string; to: string; subject: string; flags: string | null; thread: string | null; account: string; inReplyTo: string | null;
   }, [string]>(
@@ -132,7 +148,8 @@ function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: 
        COALESCE(account_id, 'default') AS account, in_reply_to AS inReplyTo
      FROM mod_emails WHERE id = ?`,
   ).get(id);
-  if (!stored) return;
+  if (!stored) return undefined;
+  const head = stored.from === UNKNOWN_SENDER && messageId === null && found.from ? found.head : undefined;
   // A draft that was changed here says something else than the one in the account.
   const isOwnVersion = stored.folder === 'drafts' && (stored.flags?.includes('\\\\Draft') ?? false);
   const now: Partial<FoundMail> = isOwnVersion ? {} : found;
@@ -140,13 +157,18 @@ function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: 
   keepReceivedAttachments(db, id, text === undefined ? found.attachments.map(({ textAt: _, ...attachment }) => attachment) : found.attachments);
   const subject = now.subject || stored.subject || '(no subject)';
   const isThreadOfSubject = !stored.inReplyTo && (stored.thread?.startsWith(LOCAL_THREAD) ?? false);
-  const thread = isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread;
+  const thread = isThreadOfSubject ? threadOfMail(db, stored.account, { id, subject, inReplyTo: head?.inReplyTo }) : stored.thread;
+  if (head) {
+    db.query('UPDATE mod_emails SET message_id = ?, in_reply_to = ?, references_hdr = ? WHERE id = ?')
+      .run(head.messageId ?? null, head.inReplyTo ?? null, head.references ?? null, id);
+    if (head.messageId && thread !== null) fetchAnswersInto(db, thread, stored.account, head.messageId);
+  }
   if (text) db.query('UPDATE mod_emails SET body = ?, text_rest = ? WHERE id = ?').run(text.body, text.rest, id);
   db.query(
     `UPDATE mod_emails SET received_at = COALESCE(?, received_at), from_addr = ?, to_addr = ?, reply_to = ?, subject = ?, thread_id = ?
      WHERE id = ?`,
   ).run(
-    (isDateWrong ? found.receivedAt : undefined) ?? null,
+    (isDateWrong || head ? found.receivedAt : undefined) ?? null,
     now.from || stored.from,
     now.to || stored.to,
     found.replyTo ?? null,
@@ -157,12 +179,15 @@ function takeOver(db: Database, { id, messageId, isDateWrong }: OldMail, found: 
   if (stored.thread !== null && thread !== null && thread !== stored.thread) {
     moveAnswers(db, { messageId, account: stored.account, subject: stored.subject }, stored.thread, thread);
   }
+  return head;
 }
 
 /** Where the mails are stored. */
 interface MailStore {
   readonly db: Database;
   readonly texts: LongTexts;
+  /** Hears of a mail that its server did not send when it came in, once it is known which one it is. */
+  readonly onCome: (id: string, head: ImapHead) => void;
 }
 
 /**
@@ -171,16 +196,17 @@ interface MailStore {
  * right.
  */
 export async function keepAnswers(
-  { db, texts }: MailStore, answers: ReadonlyMap<OldMail, MailAnswer>, why: 'opened' | 'pending',
+  { db, texts, onCome }: MailStore, answers: ReadonlyMap<OldMail, MailAnswer>, why: 'opened' | 'pending',
 ): Promise<boolean> {
   let isAnyChanged = false;
-  const keep = db.transaction((mail: OldMail, answer: MailAnswer, held: HeldText | undefined) => {
+  const keep = db.transaction((mail: OldMail, answer: MailAnswer, held: HeldText | undefined): ImapHead | undefined => {
+    let head: ImapHead | undefined;
     if (typeof answer === 'object') {
-      takeOver(db, mail, answer, held);
+      head = takeOver(db, mail, answer, held);
       isAnyChanged = true;
     }
     const isMissing = answer === 'refused' || answer === 'interrupted' || (answer !== 'gone' && answer.isIncomplete);
-    if (isMissing && why === 'opened') return;
+    if (isMissing && why === 'opened') return head;
     if (answer === 'interrupted') {
       // Not first the next time, so that it does not keep the others waiting if it was the mail.
       db.query('UPDATE mod_emails SET ask_at = ? WHERE id = ? AND refusals IS NOT NULL').run(Date.now() + FIRST_PAUSE_MS, mail.id);
@@ -192,13 +218,15 @@ export async function keepAnswers(
     } else {
       db.query('UPDATE mod_emails SET refusals = NULL, ask_at = NULL, reread_tries = NULL WHERE id = ?').run(mail.id);
     }
+    return head;
   });
   const pace = new Pace();
   for (const [mail, answer] of answers) {
     const text = typeof answer === 'object' ? answer.text : undefined;
     const held = text === undefined ? undefined : await texts.keep(text);
     try {
-      keep(mail, answer, held);
+      const head = keep(mail, answer, held);
+      if (head) onCome(mail.id, head);
     } finally {
       held?.letGo();
     }

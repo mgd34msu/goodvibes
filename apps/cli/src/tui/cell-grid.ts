@@ -1,6 +1,6 @@
 import type { AssistantAbout } from '@goodvibes/contracts';
 import { safeTerminalLink } from './ansi-sanitize.ts';
-import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentCells, TAB_WIDTH } from './width.ts';
 
 export { safeTerminalLink };
 
@@ -570,7 +570,7 @@ export function stringToLine(
     i = spanEnd;
     let widthOverflow = false;
 
-    for (const cluster of segmentGraphemes(span)) {
+    for (const cluster of segmentCells(span)) {
       const cp = cluster.codePointAt(0)!;
       if (cp === 0x09) {
         const effectiveFg = reverse ? (bg || '#111111') : fg;
@@ -884,36 +884,6 @@ export class TerminalBuffer {
     this.dirtyRows[y] = true;
   }
 
-  blitLine(y: number, incoming: Line): void {
-    if (y < 0 || y >= this.height) return;
-    const current = this.cells[y]!;
-    let matches = true;
-    for (let x = 0; x < this.width; x += 1) {
-      const inc = x < incoming.length ? incoming[x]! : createEmptyCell();
-      const cur = current[x]!;
-      if (
-        !cellsVisuallyEqual(cur, inc)
-        || cur.chrome !== inc.chrome
-        || cur.wrapJoin !== inc.wrapJoin
-        || cur.verbatim !== inc.verbatim
-      ) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return;
-    const row = this.ensureOwnRow(y);
-    for (let x = 0; x < this.width; x += 1) {
-      const c = x < incoming.length ? cloneCell(incoming[x]!) : createEmptyCell();
-      // Never place a 2-column wide lead glyph at the rightmost column without its continuation cell
-      if (x === this.width - 1 && isWideGlyph(c.char)) {
-        c.char = ' ';
-      }
-      row[x] = c;
-    }
-    this.dirtyRows[y] = true;
-  }
-
   /** Puts a whole row in, which is not changed afterwards: a later write copies it first. */
   shareRow(y: number, row: Line): void {
     this.cells[y] = row;
@@ -1215,14 +1185,15 @@ export class DiffEngine {
         }
 
         const charWidth = isAsciiPrintable ? 1 : Math.max(1, getDisplayWidth(safeChar));
-        if (lastEmitY === y && lastEmitX === x) {
-          parts.push(`${linkOut}${sgrOut}${safeChar}`);
-        } else {
-          parts.push(`\x1b[${y + 1};${x + 1}H${linkOut}${sgrOut}${safeChar}`);
-        }
-        lastEmitY = y;
         // Terminals disagree on how wide characters made of several are, so what comes next is placed by itself.
-        lastEmitX = safeChar.length > 1 && [...safeChar].length > 1 ? -2 : x + charWidth;
+        const isMadeOfSeveral = safeChar.length > 1 && [...safeChar].length > 1;
+        const isNext = lastEmitY === y && lastEmitX === x;
+        const place = `\x1b[${y + 1};${x + 1}H`;
+        // Where the terminal draws such a one narrower, nothing of what stood there before stays beside it.
+        const clear = isMadeOfSeveral && charWidth === 2 && x + 1 < newBuf.width ? `  ${place}` : '';
+        parts.push(`${isNext ? '' : place}${linkOut}${sgrOut}${clear}${safeChar}`);
+        lastEmitY = y;
+        lastEmitX = isMadeOfSeveral ? -2 : x + charWidth;
       }
     }
 

@@ -1,4 +1,5 @@
 /** What ties a reply to the mail it answers, so that both stay in one conversation everywhere. */
+import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { changedInSteps, doAtOnce } from '@goodvibes/sandbox';
 import { findGmailMail, findOutlookMail, gmailMailUrl, OUTLOOK_MAILBOX, type MailApi } from './api-attachments.ts';
@@ -25,6 +26,20 @@ export function localThread(accountId: string, inCommon: string): string {
 /** The subject by which mails belong together that do not say which one they answer. Empty for a mail without one. */
 export function bareSubject(subject: string): string {
   return subject.replace(/^(?:re|fwd?):\s*/i, '').replace('(no subject)', '').trim().toLowerCase();
+}
+
+/** The conversation of a mail whose service names none: that of the mail it answers, or else of those with its subject. */
+export function threadOfMail(
+  db: Database, accountId: string, { id, subject, inReplyTo }: { readonly id: string; readonly subject: string; readonly inReplyTo?: string | undefined },
+): string {
+  if (!inReplyTo) return localThread(accountId, bareSubject(subject) || id);
+  return db.query<{ thread: string | null }, [string, string]>('SELECT thread_id AS thread FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1')
+    .get(inReplyTo, accountId)?.thread ?? localThread(accountId, inReplyTo);
+}
+
+/** An older mail can come in after its answers, which then wait under its id. */
+export function fetchAnswersInto(db: Database, thread: string, accountId: string, messageId: string): void {
+  db.query('UPDATE mod_emails SET thread_id = ? WHERE thread_id = ? AND account_id = ?').run(thread, localThread(accountId, messageId), accountId);
 }
 
 function idsIn(header: string | undefined): readonly string[] {

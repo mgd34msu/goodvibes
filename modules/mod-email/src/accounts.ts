@@ -532,33 +532,6 @@ export class EmailAccountRegistry {
     });
   }
 
-  private sanitizeSyncCredentialField(value: string | undefined): string | undefined {
-    if (value === undefined) return undefined;
-    const trimmed = value.trim();
-    if (!trimmed || /[\r\n\0]/.test(trimmed) || EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) return undefined;
-    return trimmed;
-  }
-
-  readCredentials(id: string): EmailAccountCredentials | null {
-    const parsed = this.readRawCredentials(id);
-    if (!parsed) return null;
-    const username = this.sanitizeSyncCredentialField(parsed.username);
-    const password = this.sanitizeSyncCredentialField(parsed.password);
-    const accessToken = this.sanitizeSyncCredentialField(parsed.accessToken);
-    const refreshToken = this.sanitizeSyncCredentialField(parsed.refreshToken);
-    const clientId = this.sanitizeSyncCredentialField(parsed.clientId);
-    const clientSecret = this.sanitizeSyncCredentialField(parsed.clientSecret);
-    return {
-      ...(username !== undefined ? { username } : {}),
-      ...(password !== undefined ? { password } : {}),
-      ...(accessToken !== undefined ? { accessToken } : {}),
-      ...(refreshToken !== undefined ? { refreshToken } : {}),
-      ...(clientId !== undefined ? { clientId } : {}),
-      ...(clientSecret !== undefined ? { clientSecret } : {}),
-      ...(parsed.expiresAt !== undefined ? { expiresAt: parsed.expiresAt } : {}),
-    };
-  }
-
   private async resolveCredentialFieldAsync(value: string | undefined): Promise<string | undefined> {
     if (value === undefined) return undefined;
     const trimmed = value.trim();

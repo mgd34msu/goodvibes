@@ -909,6 +909,10 @@ describe('mod-homeassistant', () => {
       ['zwave_js', 'set_value', { entity_id: 'lock.front_door', value: 0 }],
       ['zha', 'issue_zigbee_cluster_command', { ieee: '00:11:22:33', cluster_id: 257 }],
       ['esphome', 'front_lock_unlock', {}],
+      ['nuki', 'lock_n_go', { entity_id: 'lock.front_door', unlatch: true }],
+      ['alarmo', 'disarm', { entity_id: 'alarm_control_panel.alarmo' }],
+      ['alarmo', 'arm', { entity_id: 'alarm_control_panel.alarmo', force: true }],
+      ['some_gate', 'move', { target: { entity_id: ['light.office', 'cover.gate'] } }],
     ];
     for (const [domain, service, data] of gatedCalls) {
       await expect(client.callService(domain, service, data)).rejects.toThrow(/something that protects the home/);

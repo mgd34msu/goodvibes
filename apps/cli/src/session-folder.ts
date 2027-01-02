@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { folderOfChat, limitedLine, listedChats, usersProjects, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { projectsToWorkIn } from '@goodvibes/contracts';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -15,8 +16,8 @@ export interface StartedIn {
 type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions' | 'assistantProject'>;
 
 function lastProject(worked: Worked): Worked['projects'][number] | undefined {
-  const projects = usersProjects(worked.projects);
-  const last = listedChats(worked)[0]?.projectId;
+  const projects = projectsToWorkIn(usersProjects(worked.projects));
+  const last = listedChats(worked).find(({ projectId }) => projects.some(({ id }) => id === projectId))?.projectId;
   return projects.find(({ id }) => id === last) ?? projects[0];
 }
 

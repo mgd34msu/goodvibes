@@ -9,6 +9,7 @@ import {
   firstChars,
   isFailedScheduleRun,
   isScheduleOver,
+  listedProjects,
   newScheduleOf,
   SCHEDULE_NODE_PREFIX,
   scheduleRunNote,
@@ -78,7 +79,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
   }
 
   private get projects() {
-    return this.client.getState().projects;
+    return listedProjects(this.client.getState().projects, this.draft.projectId);
   }
 
   /** The list or a page of one of its schedules is still open. */
@@ -102,7 +103,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     const { sessions } = this.client.getState();
     const openId = sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId;
     // The assistant's folder is none of the projects.
-    this.draft = { ...this.draft, projectId: this.projects.find(({ id }) => id === openId)?.id };
+    this.draft = { ...this.draft, projectId: this.client.getState().projects.find(({ id }) => id === openId)?.id };
     this.show();
     this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});

@@ -71,6 +71,7 @@ import {
   type ParsedCliArgs,
 } from '../cli-args.ts';
 import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
+import { chatSoFar, isSameSoFar } from './chat-so-far.ts';
 import type { Closing } from '../shutdown-sequence.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
@@ -624,6 +625,40 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   let inChatSince = performance.now();
   /** The replies printed as they came, and the messages printed whole. */
   const printedMessages = new Set<string>();
+  /** A chat that was deleted elsewhere can't be gone on in. */
+  let goOnInNewChat: (() => void) | undefined;
+  const writeFiles = (files: readonly AttachmentRecord[] = []): void => {
+    for (const { name, mimeType, sizeBytes } of files) {
+      writeInline(`${ansiWrap(getEffectiveTheme().muted, `  ${mimeType.startsWith('image/') ? 'Picture' : 'File'} ${sanitizeDisplayText(name)}, ${fileSizeText(sizeBytes)}`)}\n`);
+    }
+  };
+  const soFar = () => chatSoFar(activeClient.getState().messagesBySession[state.activeSessionId] ?? []);
+  /** Writes the last message of the chat and its answer, as nothing of it stands here yet. */
+  const writeSoFar = (): void => {
+    const { asked, answer, running, others } = soFar();
+    const theme = getEffectiveTheme();
+    if (!parsed.quiet) {
+      if (others > 0) writeInline(`${ansiWrap(theme.muted, others === 1 ? '1 earlier message is not shown here.' : `${others} earlier messages are not shown here.`)}\n`);
+      if (asked) {
+        writeInline(`${linePrompt}${plainLines(withoutMiddle(shownMessage(asked).trim(), 2_000, 'not shown')).join('\n')}\n`);
+        writeFiles(asked.attachments);
+      }
+      const answered = stripDangerousAnsi(answer?.content ?? '').trim();
+      if (answered) {
+        writeInline(`${inlineAccessible ? 'GoodVibes: ' : ''}${renderMarkdownAnsi(answered, theme, undefined, { accessible: inlineAccessible, inlineImages: false })}\n`);
+      }
+      if (answer?.error) writeInline(`${ansiWrap(theme.danger, `Error: ${stripAllAnsi(answer.error)}`)}\n`);
+      writeFiles(answer?.attachments);
+    }
+    // The rest of it comes in pieces.
+    if (!running?.content || !chatInUse()?.activeTurnId) return;
+    inlineTurnActive = true;
+    streamedRawTurn = true;
+    isAnswerNamed = false;
+    given = new GivenText();
+    printedMessages.add(running.id);
+    writeAnswer(given.next(running.content));
+  };
   /** So many commands are changing which messages the chat shows, and say it themselves. */
   let sayingItself = 0;
   /** What is said about a message that is not in the conversation at once. */
@@ -734,14 +769,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       repaintPromptFn?.();
       return;
     }
+    if (env.event.type === 'session.deleted' && env.event.sessionId === state.activeSessionId) {
+      // Who deletes it with `/delete` gets a new one from that.
+      if (sayingItself > 0) return;
+      writeReply(mdStream.flush());
+      writeInline('\nThe chat you were in was deleted.\n');
+      goOnInNewChat?.();
+      return;
+    }
     const isOfOpenedCard = env.event.type === 'approval.resolved' && env.event.approval.id === openedCardId;
     if (env.sessionId && env.sessionId !== state.activeSessionId && !isOfOpenedCard) return;
     const theme = getEffectiveTheme();
-    const writeFiles = (files: readonly AttachmentRecord[] = []): void => {
-      for (const { name, mimeType, sizeBytes } of files) {
-        writeInline(`${ansiWrap(theme.muted, `  ${mimeType.startsWith('image/') ? 'Picture' : 'File'} ${sanitizeDisplayText(name)}, ${fileSizeText(sizeBytes)}`)}\n`);
-      }
-    };
     if (env.event.type === 'turn.files') {
       if (isPersonsLine()) writeInline('\n');
       writeFiles(env.event.attachments);
@@ -939,6 +977,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   });
 
+  writeSoFar();
   // Render & seed grace-window timestamps for any pre-existing pending approvals on the active
   // session (e.g., `--resume`, `--continue`, or attaching to a session already waiting approval)
   renderWaitingRequests();
@@ -1690,6 +1729,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       write: writeInline,
       toggleAgentPane: () => { state.agentPaneOpen = !state.agentPaneOpen; return state.agentPaneOpen; },
       setSessionId: (id) => {
+        const before = soFar();
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
@@ -1701,6 +1741,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         inlineDeltaDedup.reset();
         mdStream.reset();
         inChatSince = performance.now();
+        // A branch begins with what stands here already.
+        if (!isSameSoFar(before, soFar())) writeSoFar();
         renderWaitingRequests();
       },
       getTheme: () => getEffectiveTheme(),
@@ -2015,7 +2057,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const tPicked = await invokePicker({
             title: 'Themes',
             items: [
-              { id: 'auto', label: 'The colors of your terminal', category: 'Theme', detail: 'auto' },
+              { id: 'auto', label: 'Light or dark, as your terminal is', category: 'Theme', detail: 'auto' },
               ...getAllTuiThemes(dataDir).map((t) => ({ id: t.id, label: t.name, category: 'Theme', detail: t.id })),
             ],
             theme: getEffectiveTheme(),
@@ -2606,6 +2648,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInlineErr(`${failureText(err)}\n`);
           safePrompt();
         });
+    };
+    goOnInNewChat = () => {
+      if (rlClosed) return;
+      lineChain = lineChain
+        .then(() => runLine('/new'))
+        .catch((err: unknown) => writeInlineErr(`${failureText(err)}\n`))
+        .then(safePrompt);
     };
     /** With `--accessible` a command reads its answers from the lines that wait, so these come only after it. */
     const sendTypedForChat = (): void => {

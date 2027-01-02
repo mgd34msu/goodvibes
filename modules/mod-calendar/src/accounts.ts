@@ -1383,15 +1383,16 @@ export class CalendarAccountRegistry {
     const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query(`DELETE FROM mod_calendar_events WHERE ${EVENTS_OF_FEED}`).run(id, id);
       this.readSharedFeedsAgain(id);
-      // What was deleted counts as long as a feed fills that calendar, or Google or a CalDAV server without an account.
-      if (hasTable(this.db, 'mod_calendar_deleted')) {
+      // What was deleted or answered here counts as long as a feed fills that calendar, or Google or a CalDAV server without an account.
+      for (const table of ['mod_calendar_deleted', 'mod_calendar_answers']) {
+        if (!hasTable(this.db, table)) continue;
         this.db.query(
-          `DELETE FROM mod_calendar_deleted
+          `DELETE FROM ${table}
             WHERE calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?)
               AND calendar_id NOT IN (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id <> ?)
               AND NOT EXISTS (
                 SELECT 1 FROM mod_calendar_events ev
-                 WHERE ev.calendar_id = mod_calendar_deleted.calendar_id AND ev.account_id IS NULL AND ev.subscription_id IS NULL
+                 WHERE ev.calendar_id = ${table}.calendar_id AND ev.account_id IS NULL AND ev.subscription_id IS NULL
                    AND (ev.remote_href IS NOT NULL OR ev.id LIKE 'gcal\\_%' ESCAPE '\\'))`,
         ).run(id, id);
       }

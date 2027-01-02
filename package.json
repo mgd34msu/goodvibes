@@ -50,5 +50,8 @@
     "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "file:./packages/driver-claude-code/no-bundled-claude",
     "@anthropic-ai/claude-agent-sdk-win32-arm64": "file:./packages/driver-claude-code/no-bundled-claude",
     "@anthropic-ai/claude-agent-sdk-win32-x64": "file:./packages/driver-claude-code/no-bundled-claude"
+  },
+  "patchedDependencies": {
+    "zod@3.25.76": "patches/zod@3.25.76.patch"
   }
 }

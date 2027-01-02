@@ -19,6 +19,10 @@ describe('mod-occasions', () => {
     // Only Mom's birthday is due (own birthday + actionKind=neither suppressed)
     expect(due.map((d) => d.id)).toEqual([mom.id]);
     expect(due.some((d) => d.id === own.id || d.id === holiday.id)).toBe(false);
+    // What was chosen counts for the own birthday too
+    store.edit(own.id, { actionKind: 'gift-giving' });
+    expect(store.sweepDue(14, from).map((d) => d.id)).toEqual([own.id, mom.id]);
+    store.edit(own.id, { actionKind: 'neither' });
 
     // Record gift + ack for 2026 -> no longer due in 2026, still due in 2027!
     const gift = store.recordGift({ occasionId: mom.id, year: 2026, item: 'Espresso Grinder', priceUsd: 89.99 });

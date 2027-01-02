@@ -180,7 +180,6 @@ export type LaneEvent =
       readonly opensItself?: boolean | undefined;
       /** It has no mark on its lane: thinking that ended. */
       readonly unmarked?: boolean | undefined;
-      readonly processId?: string | undefined;
       /** The MCP server that this row says needs a sign-in. */
       readonly server?: ProgramServerRef | undefined;
       /** The file this row stands for. */
@@ -450,7 +449,6 @@ export interface PaintedWorkTreeBlock {
   readonly rawContent: string;
   readonly folded?: boolean | undefined;
   readonly agentId?: string | undefined;
-  readonly processId?: string | undefined;
   readonly server?: ProgramServerRef | undefined;
   readonly file?: MessageFile | undefined;
   /** What a message of the assistant is about. */
@@ -951,7 +949,6 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     let blockKind: 'turn' | 'lane' | 'bead' | undefined;
     let rawContent = '';
     let agentId: string | undefined;
-    let processId: string | undefined;
     let left: readonly TextPart[] = [];
     let facts: RowFacts = {};
     let isRunning = false;
@@ -982,7 +979,6 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       rawContent = note ? `${label}: ${note}` : label;
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
-      processId = ev.processId;
       agentId = ev.agentId;
       isRunning = ev.status === 'running';
       const isThinking = ev.body?.kind === 'thinking';
@@ -999,7 +995,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         { text: arg ? `${name} ` : name, fg: nameColor, bold: isRunning },
         { text: arg, fg: tokens.text, bold: isFocused },
       ];
-      enter = agentId ? 'open chat' : processId || ev.server || ev.file ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
+      enter = agentId ? 'open chat' : ev.server || ev.file ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
       rawContent = arg ? `${name} ${arg}` : name;
     } else if (ev.kind !== 'merge' && ev.label) {
       left = [{ text: ev.label, fg: tokens.text }];
@@ -1054,7 +1050,6 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         rawContent,
         ...(isFolded ? { folded: true } : {}),
         ...(agentId ? { agentId } : {}),
-        ...(processId ? { processId } : {}),
         ...(ev.kind === 'bead' && ev.server ? { server: ev.server } : {}),
         ...(ev.kind === 'bead' && ev.file ? { file: ev.file } : {}),
         ...(ownerId ? { ownerId } : {}),
@@ -1082,7 +1077,6 @@ export interface WorkTreeKeyAction {
   readonly saveBlock?: PaintedWorkTreeBlock | undefined;
   readonly bookmarkBlock?: PaintedWorkTreeBlock | undefined;
   readonly openAgentId?: string | undefined;
-  readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
   readonly openFile?: MessageFile | undefined;
   readonly openAbout?: AssistantAbout | undefined;
@@ -1351,7 +1345,6 @@ export class WorkTreeFocusController {
     }
     if (key.name === 'return' && current) {
       if (current.agentId) return { handled: true, openAgentId: current.agentId };
-      if (current.processId) return { handled: true, openProcessId: current.processId };
       if (current.server) return { handled: true, openServer: current.server };
       if (current.file) return { handled: true, openFile: current.file };
       if (current.kind === 'turn' || current.kind === 'lane') {

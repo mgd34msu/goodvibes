@@ -371,7 +371,8 @@ function formatLeaderDisplay(raw: string, leaderPrefix: string): string {
   const parsed = parseKeyText(raw);
   if (!parsed) return raw;
   if (parsed.leader) {
-    const keyPart = parsed.key.length === 1 ? parsed.key.toLowerCase() : formatKeyCombo({ ...parsed, leader: false });
+    const isPlain = parsed.key.length === 1 && !parsed.ctrl && !parsed.alt && !parsed.shift;
+    const keyPart = isPlain ? parsed.key : formatKeyCombo({ ...parsed, leader: false });
     return `${leaderPrefix} ${keyPart}`;
   }
   const short: Readonly<Record<string, string>> = { delete: 'Del', pageup: 'PgUp', pagedown: 'PgDn' };
@@ -398,12 +399,14 @@ export interface MainKeys {
   readonly menu: string;
   readonly autonomy: string;
   readonly fleet: string;
+  readonly bottom: string;
 }
 
 export const mainKeys = (kb: KeybindingsManager): MainKeys => ({
   menu: keyOfAction(kb, 'palette.open'),
   autonomy: keyOfAction(kb, 'mode.cycle'),
   fleet: keyOfAction(kb, 'fleet.toggle'),
+  bottom: keyOfAction(kb, 'scroll.bottom'),
 });
 
 /** What is pressed for an action after the first key of two. */
@@ -482,7 +485,7 @@ export function buildTuiShortcutSections(kb = new KeybindingsManager()): readonl
         ...rowOfTwo(key('composer.kill-to-start'), key('composer.kill-line'), { both: 'Cut to start / to end', onlyFirst: 'Cut to the start', onlySecond: 'Cut to the end' }),
         ...rowOfTwo(key('composer.yank'), key('composer.yank-pop'), { both: 'Put back / the one before', onlyFirst: 'Put back what was cut', onlySecond: 'Put back the one before' }),
         ...keyRow(key('composer.paste'), 'Paste text or an image'),
-        ...rowOfTwo(key('composer.undo'), 'Esc', { both: 'Undo / stop the reply', onlyFirst: 'Undo', onlySecond: 'Stop the reply' }),
+        ...rowOfTwo(key('composer.undo'), 'Esc', { both: 'Undo / stop, or empty it', onlyFirst: 'Undo', onlySecond: 'Stop, or empty it' }),
         ...(isKeyboardUnknown ? [['Alt', 'Option on a Mac']] as const : []),
       ],
     },

@@ -215,7 +215,9 @@
   /* Six of them side by side on the narrowest phone too */
   .gv-session-row.active .gv-session-hover-actions .gv-icon-btn { flex: 1; min-width: 0; }
   .gv-project-head .gv-nav-item { padding-right: 48px; }
+  .gv-project-head:has(> .gv-icon-btn ~ .gv-icon-btn) .gv-nav-item { padding-right: 92px; }
   .gv-project-head .gv-icon-btn { right: 0; opacity: 1; }
+  .gv-project-head .gv-icon-btn:not(:last-child) { right: 44px; }
   .gv-recent-label { min-height: 44px; }
   .gv-recent-header { padding-block: 4px 0; }
   /* As high with the field for its name as before: the chats below must not move up under the finger that ends it */

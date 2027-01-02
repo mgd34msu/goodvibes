@@ -204,7 +204,7 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
         />
       ))}
       <MachinesLine {...machines} />
-      <ProjectSelect label="Project of the workflow" places={projectPlaces(projects)} value={saved ? '' : projectId ?? ''} onChange={(id) => change(() => ({ projectId: id }))} />
+      <ProjectSelect label="Project of the workflow" places={projectPlaces(projects, projectId)} value={saved ? '' : projectId ?? ''} onChange={(id) => change(() => ({ projectId: id }))} />
       <div className="gv-row-wrap">
         <button
           type="button"

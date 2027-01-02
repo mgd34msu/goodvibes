@@ -1,4 +1,5 @@
 /** Events as Google gives them, read into those of this calendar. */
+import { isDeepStrictEqual } from 'node:util';
 import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { NO_TITLE } from './ics-parts.ts';
@@ -102,6 +103,18 @@ function dateInId(id: string, seriesId: string): string | undefined {
   return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4] ?? '00'}:${m[5] ?? '00'}:${m[6] ?? '00'}.000Z` : undefined;
 }
 
+/** What the person did here only, and Google doesn't know of. The ids are those at Google. */
+export interface DoneHereOnly {
+  /** Events, series and dates of a series. */
+  readonly deleted: ReadonlySet<string>;
+  /** The dates of a series that have an answer, each with the id of its series. */
+  readonly answeredDates: ReadonlyMap<string, string>;
+  /** Those invited to an event, a series or a date of one, with the answers given here. */
+  readonly withAnswers: (invited: FileEvent['attendees'], id: string, seriesId?: string) => FileEvent['attendees'];
+}
+
+const NOTHING: DoneHereOnly = { deleted: new Set(), answeredDates: new Map(), withAnswers: (invited) => invited };
+
 /**
  * Turns what Google gives into events for a calendar file: a series is one event with its rule, a date of it that was changed
  * is one more, and one that was deleted is left out by the series.
@@ -114,8 +127,7 @@ export class GoogleFileReader {
 
   constructor(
     private readonly own: Pick<CalendarEventRecord, 'calendarId' | 'accountId'>,
-    /** The ids of events, series and dates that the person deleted here only. */
-    private readonly deletedHere: ReadonlySet<string>,
+    private readonly here: DoneHereOnly = NOTHING,
   ) {}
 
   take(id: string, item: GoogleItem): void {
@@ -123,7 +135,7 @@ export class GoogleFileReader {
       this.changed.set(id, item);
       return;
     }
-    const event = item.status === 'cancelled' || this.deletedHere.has(id) ? undefined : readGoogleItem(item);
+    const event = item.status === 'cancelled' || this.here.deleted.has(id) ? undefined : readGoogleItem(item);
     if (!event) return;
     const ruleLines = (item.recurrence ?? []).filter((line) => /^(?:RRULE|EXRULE|RDATE|EXDATE)[;:][^\r\n\0]*$/.test(line));
     this.events.set(id, { ...event, ...this.own, id, remoteUid: item.iCalUID?.trim() || `${id}@google.com`, ...(ruleLines.length > 0 ? { ruleLines } : {}) });
@@ -135,7 +147,8 @@ export class GoogleFileReader {
     const leaveOut = (seriesId: string, date: string | undefined): void => {
       if (date) deletedDates.set(seriesId, (deletedDates.get(seriesId) ?? new Set()).add(date));
     };
-    for (const id of this.deletedHere) {
+    const { deleted, answeredDates, withAnswers } = this.here;
+    for (const id of deleted) {
       const seriesId = id.slice(0, Math.max(0, id.lastIndexOf('_')));
       leaveOut(seriesId, dateInId(id, seriesId));
     }
@@ -143,21 +156,33 @@ export class GoogleFileReader {
       const seriesId = item.recurringEventId!;
       const originalMs = readGoogleTime(item.originalStartTime);
       const original = Number.isNaN(originalMs) ? undefined : new Date(originalMs).toISOString();
-      if (item.status === 'cancelled' || this.deletedHere.has(id)) {
+      if (item.status === 'cancelled' || deleted.has(id)) {
         leaveOut(seriesId, original);
         continue;
       }
-      const event = readGoogleItem(item);
-      if (!event || this.deletedHere.has(seriesId)) continue;
+      const read = readGoogleItem(item);
+      if (!read || deleted.has(seriesId)) continue;
+      const event = { ...read, attendees: withAnswers(read.attendees, id, seriesId) };
       const series = this.events.get(seriesId);
       // Without its series, somebody was invited to these dates only: each is an event of its own.
       yield series && original !== undefined
         ? { ...event, ...this.own, id: `${seriesId}@${originalMs}`, remoteUid: series.remoteUid, recurrenceId: original }
         : { ...event, ...this.own, id, remoteUid: `${id}@google.com` };
     }
+    for (const [id, seriesId] of answeredDates) {
+      const series = this.events.get(seriesId);
+      const date = dateInId(id, seriesId);
+      if (!series || date === undefined || this.changed.has(id) || deleted.has(id)) continue;
+      const attendees = withAnswers(series.attendees, id, seriesId);
+      if (isDeepStrictEqual(attendees, withAnswers(series.attendees, seriesId))) continue;
+      const { ruleLines: _, ...event } = series;
+      const startMs = Date.parse(date);
+      const endIso = new Date(startMs + Date.parse(series.endIso) - Date.parse(series.startIso)).toISOString();
+      yield { ...event, attendees, id: `${seriesId}@${startMs}`, startIso: date, endIso, recurrenceId: date };
+    }
     for (const [id, event] of this.events) {
       const dates = deletedDates.get(id);
-      yield dates ? { ...event, exdates: [...dates] } : event;
+      yield { ...event, attendees: withAnswers(event.attendees, id), ...(dates ? { exdates: [...dates] } : {}) };
     }
   }
 }

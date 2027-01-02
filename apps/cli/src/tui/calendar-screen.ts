@@ -1,7 +1,9 @@
 /** The calendar as pages of the terminal app: a month by days, each event with what can be done about it, and where other events come from. */
 import {
   addEvent,
+  ANSWERED_DATES,
   answeringAddress,
+  answeringHelp,
   answerInvitation,
   answerOf,
   CALENDAR_FILE,
@@ -9,6 +11,7 @@ import {
   calendarAccountAgain,
   calendarAccountProblem,
   CalendarFiles,
+  calendarLine,
   calendarSyncText,
   changeEvent,
   connectCalendar,
@@ -21,7 +24,9 @@ import {
   eventDraft,
   eventRepeats,
   eventWhen,
+  hasDatesToAnswer,
   importIcs,
+  invitedAddresses,
   invitedLines,
   isUnknownMethod,
   loadCalendarEvents,
@@ -50,7 +55,6 @@ import {
   type Calendars,
   type CalendarSyncState,
   type CalendarWithoutAccount,
-  type EventAnswer,
   type EventDraft,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -59,7 +63,7 @@ import { monthFormat } from '@goodvibes/contracts/month-names';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from './status-notice.ts';
 import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice, markFor } from './modals/notice.ts';
-import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, type ChangeKind, type PartlyDone, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './file-downloads.ts';
 import { collapseHome } from './splash.ts';
 import { tokenRows } from './mail-oauth-rows.ts';
@@ -163,6 +167,8 @@ class CalendarScreen extends PagesScreen<Page> {
   private draftOf: CalendarEvent | undefined;
   private isForSeries = false;
   private typedAddress = '';
+  /** The event at which the whole series is answered, and not only its date. */
+  private answeredWhole: string | undefined;
   private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
   private feed = NEW_FEED;
 
@@ -303,7 +309,7 @@ class CalendarScreen extends PagesScreen<Page> {
   }
 
   /** Does what brings other events or calendars. */
-  private change(doing: string, work: () => Promise<string>): void {
+  private change(doing: string, work: () => Promise<string | PartlyDone>): void {
     this.work(doing, async () => {
       const said = await work();
       await Promise.all([this.load(), this.loadCalendars()]);
@@ -356,28 +362,34 @@ class CalendarScreen extends PagesScreen<Page> {
     });
   }
 
-  private answer(event: CalendarEvent, status: EventAnswer, label: string): void {
+  private answer(event: CalendarEvent, choice: (typeof EVENT_ANSWERS)[number]): void {
     const address = this.addressFor(event);
     if (address === undefined) {
+      const invited = invitedAddresses(event);
       this.edit({
         label: 'Your own address',
-        help: OWN_ADDRESS.wanted,
-        enter: `answer "${label}"`,
+        help: `${OWN_ADDRESS.wanted}${invited.length > 0 ? ` Invited: ${invited.join(', ')}` : ''}`,
+        enter: `answer "${choice[1]}"`,
         before: '',
+        problemOf: (typed) => (/^([^\s@]+@[^\s@]+)?$/.test(typed.trim()) ? undefined : 'Not an email address'),
         save: (_, typed) => {
           this.typedAddress = typed.trim();
           this.screen.editor = undefined;
-          if (this.typedAddress) this.answer(event, status, label);
+          if (this.typedAddress) this.answer(event, choice);
           else this.renderNow();
         },
       });
       return;
     }
     this.work('Answering', async () => {
-      await answerInvitation(this.client, event, address, status);
+      const said = await answerInvitation(this.client, event, address, choice, this.scopeOf(event));
       await this.load();
-      return `Answered "${label}" to "${event.title}"`;
+      return said;
     });
+  }
+
+  private scopeOf({ id }: CalendarEvent): 'date' | 'series' {
+    return id === this.answeredWhole ? 'series' : 'date';
   }
 
   private addressFor(event: CalendarEvent): string | undefined {
@@ -386,7 +398,7 @@ class CalendarScreen extends PagesScreen<Page> {
 
   private importFile(path: string): void {
     this.screen.editor = undefined;
-    this.change('Importing', async () => syncedText('the file', await importIcs(this.client, (await readTypedFile(path)).trim(), undefined)));
+    this.change('Importing', async () => importIcs(this.client, (await readTypedFile(path)).trim(), undefined));
   }
 
   redraw(): void {
@@ -440,9 +452,11 @@ class CalendarScreen extends PagesScreen<Page> {
     }
   }
 
-  /** The event as it was read last, such as after an answer. */
+  /** The event as it was read last, such as after an answer. A date of a series that was answered alone has become an event of its own. */
   private asItIsNow(event: CalendarEvent): CalendarEvent {
-    return this.month.events?.find(({ id }) => id === event.id) ?? event;
+    const { events = [] } = this.month;
+    const ownId = `${event.id.replace(/#-?\d+$/, '')}@${Date.parse(event.startIso)}`;
+    return events.find(({ id }) => id === event.id) ?? events.find(({ id }) => id === ownId) ?? event;
   }
 
   private monthView(): View {
@@ -492,6 +506,7 @@ class CalendarScreen extends PagesScreen<Page> {
     const answered = answerOf(event, address);
     const text = [event.notes?.trim(), isInvitation ? `Invited:\n${invitedLines(event).join('\n')}` : ''].filter(Boolean).join('\n\n');
     const unknownDates = repeatProblem(event);
+    const calendar = calendarLine(event);
     return {
       title: event.title,
       lines: [
@@ -499,23 +514,34 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(unknownDates === undefined ? [] : [{ text: unknownDates, isWarning: true }]),
         ...(event.cancelled ? [{ text: 'This event was cancelled.', isWarning: true }] : []),
         ...(event.location ? [{ text: event.location }] : []),
-        ...(event.keptIn ? [{ text: `Kept in ${event.keptIn}, where it can be changed.` }] : []),
+        ...(calendar === undefined ? [] : [{ text: calendar }]),
         ...(isInvitation && this.owner.problem !== undefined ? [{ text: whyNotDone('Your details could not be loaded', this.owner.problem), isWarning: true }] : []),
       ],
       rows: [
         ...(isInvitation
           ? [
-              ...EVENT_ANSWERS.map(([status, label]) => ({
-                id: status,
-                label,
-                ...(answered === status ? { right: '✓' } : {}),
+              ...EVENT_ANSWERS.map((choice) => ({
+                id: choice[0],
+                label: choice[1],
+                ...(answered === choice[0] ? { right: '✓' } : {}),
                 decides: true,
-                run: () => this.answer(event, status, label),
+                run: () => this.answer(event, choice),
               })),
+              ...(hasDatesToAnswer(event)
+                ? [{
+                    id: 'answered',
+                    label: 'What is answered',
+                    right: ANSWERED_DATES.find(([scope]) => scope === this.scopeOf(event))![1].toLowerCase(),
+                    run: () => {
+                      this.answeredWhole = this.scopeOf(event) === 'series' ? undefined : event.id;
+                      this.renderNow();
+                    },
+                  }]
+                : []),
               this.field(
                 {
                   id: 'address', label: 'Answer as', value: this.typedAddress, whenEmpty: address,
-                  help: address === undefined ? OWN_ADDRESS.wanted : 'Your address in the invitation. Empty: the address of yours that is invited.',
+                  help: answeringHelp([answeringAddress(event, this.calendars?.accounts ?? [], this.owner.email)]),
                 },
                 (typed) => { this.typedAddress = typed; },
               ),

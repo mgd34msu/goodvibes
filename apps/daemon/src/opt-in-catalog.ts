@@ -543,7 +543,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
-  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
+  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[], inSettings?: string) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
   readonly onMailCameIn?: ((mail: import('@goodvibes/mod-email').MailThatCameIn) => void) | undefined;
   readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;

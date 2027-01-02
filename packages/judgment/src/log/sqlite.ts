@@ -168,6 +168,7 @@ const FILTERS: Readonly<Record<Exclude<keyof DecisionQuery, 'limit' | 'after'>, 
   until: 'at < $until',
   outcome: OUTCOME_FILTER,
   status: equals('status'),
+  excludeErrorKind: `(status <> 'failed' OR json_extract(entry, '$.error.kind') IS NOT $excludeErrorKind)`,
 };
 
 /** The WHERE clauses and parameters for a query. */

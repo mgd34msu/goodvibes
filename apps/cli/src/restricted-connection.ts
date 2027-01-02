@@ -64,7 +64,7 @@ export const isOn = ({ modulesOff }: Reach, moduleId: string | undefined): boole
 
 export const hasCommand = (reach: Reach, name: string): boolean => isOn(reach, COMMAND_MODULES.get(name)) && isOffered(reach.rights, COMMANDS.get(name));
 
-const SWITCHED_OFF = 'That is switched off. You switch it on under Modules (/modules).';
+export const SWITCHED_OFF = 'That is switched off. You switch it on under Modules (/modules).';
 
 /** Why a command does nothing here. Nothing for one that does. */
 export const whyNoCommand = (reach: Reach, name: string): string | undefined =>
@@ -163,7 +163,7 @@ export const whyNoScreen = (reach: Reach, kind: WorkspaceModalKind): string | un
 export const NOT_OVER_SSH: ReadonlySet<WorkspaceModalKind> = new Set([
   'changes', 'mcp', 'modules', 'plugins', 'checkpoints', 'worktrees', 'memory', 'knowledge', 'skills', 'hooks', 'workflows', 'schedules',
   'channels', 'templates', 'browser', 'ssh', 'cluster', 'forges', 'jira', 'linear', 'board', 'proposals', 'triggers', 'remote', 'linked',
-  'chat-handover', 'rooms', 'tailscale', 'cloudflare', 'measurements', 'diagnostics', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
+  'chat-handover', 'rooms', 'projects', 'tailscale', 'cloudflare', 'measurements', 'diagnostics', 'outbox', 'copied-home', 'speech', 'keys', 'work', 'mail', 'calendar', 'dates',
   'check-ins', 'saved-links', 'about-you', 'profile', 'home', 'purchases', 'import', 'assistant', 'assistant-list', 'assistant-settings',
   'watched-checks',
 ]);

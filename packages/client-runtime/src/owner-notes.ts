@@ -1,4 +1,5 @@
-/** The notes about the person: how the apps load them, add one and take one back. */
+/** The notes about the person: how the apps load them, add and delete one, and undo the last change. */
+import { shortTitle } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 /** What a note can be about. */
@@ -60,8 +61,19 @@ export async function addOwnerNote(
   return { note, said: `Added the note. The agent isn't told it${why}.` };
 }
 
-/** Takes back this note, or the last one that was added. The answer is the one that is gone now; nothing when there was none. */
-export async function takeBackOwnerNote(call: ProgramRpcCall, noteId?: string): Promise<string | undefined> {
-  const { undoneId } = await call('owner.undo', noteId === undefined ? {} : { noteId }) as { readonly undoneId: string | null };
-  return undoneId ?? undefined;
+export async function deleteOwnerNote(call: ProgramRpcCall, noteId: string): Promise<void> {
+  await call('owner.undo', { noteId });
+}
+
+/** So much of a note tells which one it is. */
+const NAMED_CHARS = 80;
+
+/** Undoes the last change of the notes. `note` is the one that is back or gone; there is none when nothing was changed yet. */
+export async function undoOwnerNoteChange(
+  call: ProgramRpcCall,
+): Promise<{ readonly note?: OwnerNote | undefined; readonly isBack: boolean; readonly said: string }> {
+  const { note } = await call('owner.undo', {}) as { readonly note?: OwnerNote & { readonly deletedAt?: number } };
+  if (!note) return { isBack: false, said: 'There is nothing to undo' };
+  const isBack = note.deletedAt === undefined;
+  return { note, isBack, said: `${isBack ? 'Brought back' : 'Deleted'} the note "${shortTitle(note.text.trim().replace(/\s+/g, ' '), NAMED_CHARS)}"` };
 }

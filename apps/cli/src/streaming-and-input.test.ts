@@ -421,7 +421,7 @@ describe('P1 High Fixes', () => {
 
     // TerminalBuffer.setCell repairs split wide glyphs & DiffEngine redraws wide glyph when continuation highlighted
     const buf = new TerminalBuffer(10, 1);
-    buf.blitLine(0, stringToLine('あいう', { width: 10 }));
+    buf.shareRow(0, stringToLine('あいう', { width: 10 }));
     expect(buf.getCell(0, 0)?.char).toBe('あ');
     expect(buf.getCell(1, 0)?.char).toBe('');
     // Overwriting continuation cell at x=1 repairs orphaned lead at x=0 to ' '
@@ -431,7 +431,7 @@ describe('P1 High Fixes', () => {
 
     // Highlighting a wide continuation cell highlights the lead cell so DiffEngine emits ANSI update
     const front = new TerminalBuffer(10, 1);
-    front.blitLine(0, stringToLine('あいう', { width: 10 }));
+    front.shareRow(0, stringToLine('あいう', { width: 10 }));
     front.clearDirty();
     const back = new TerminalBuffer(10, 1);
     back.reset(10, 1, front);

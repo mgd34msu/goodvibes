@@ -4,6 +4,7 @@
  */
 
 import { firstChars } from '@goodvibes/contracts';
+import { isPathAtOrInside } from '@goodvibes/sandbox';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deletionsInCode } from './code-deletions.ts';
@@ -103,6 +104,24 @@ function unnamed({ value, word }: Operand): string | undefined {
   return undefined;
 }
 
+/** Whether it starts with the home folder. In quotes `~` is a name like any other. */
+const startsAtHome = ({ value, word }: Operand): boolean => /^~(?:\/|$)/.test(word ? word.raw : value);
+
+/** The path that the program is given, so that `fullPath` takes nothing in it for the home folder but what the shell does. */
+const pathOf = (operand: Operand): string =>
+  (operand.word && /^(?:~|\$HOME)(?:\/|$)/.test(operand.value) && !startsAtHome(operand) ? `./${operand.value}` : operand.value);
+
+/** A folder from which paths count, as far as it is certain. */
+interface Folder {
+  readonly cwd: string;
+  readonly isKnown: boolean;
+}
+
+interface Machine {
+  readonly name: string;
+  readonly cwd: string;
+}
+
 /** Where the path really is. The last part stays as written, because deleting a link deletes the link. */
 export function fullPath(cwd: string, value: string, homeDir: string): string {
   const path = value.replace(/^(?:~|\$HOME)(?=\/|$)/, () => homeDir);
@@ -123,33 +142,61 @@ export function findDeletions(req: DeletionRequest): Deletions {
     refused ??= ROOT_OR_HOME;
   };
 
-  const named = (operands: readonly Operand[], prog: WalkedProgram, cwd: string, machine?: { readonly name: string; readonly cwd: string }): void => {
+  const named = (operands: readonly Operand[], { cwd, isKnown }: Folder, machine?: Machine): void => {
     for (const operand of operands) {
-      if (!machine && isCatastrophicRmTargetPath(operand.value, cwd, homeDir)) rootOrHome = true;
-      const problem = unnamed(operand)
-        ?? (prog.cwdOpaque && !/^(?:\/|~(?:\/|$))/.test(operand.value)
-          ? isInUnknownFolder(operand.value)
-          : undefined);
+      const path = pathOf(operand);
+      if (!machine && isCatastrophicRmTargetPath(operand.word?.built ? operand.value : path, cwd, homeDir)) rootOrHome = true;
+      const isFull = /^(?:\/|~(?:\/|$))/.test(path);
+      const problem = unnamed(operand) ?? (isKnown || isFull ? undefined : isInUnknownFolder(operand.value));
       if (problem) refused ??= problem;
-      else if (!machine) paths.add(fullPath(cwd, operand.value, homeDir));
-      else paths.add(`${machine.name}:${cwd === machine.cwd ? operand.value : resolve(cwd, operand.value)}`);
+      else if (!machine) paths.add(fullPath(cwd, path, homeDir));
+      else paths.add(`${machine.name}:${cwd === machine.cwd || isFull ? operand.value : join(cwd, path)}`);
     }
   };
+  const folderOf = (prog: WalkedProgram): Folder => ({ cwd: prog.cwd, isKnown: !prog.cwdOpaque });
 
-  const readGit = (prog: WalkedProgram, machine?: { readonly name: string; readonly cwd: string }): void => {
-    let cwd = prog.cwd;
+  const readGit = (prog: WalkedProgram, machine?: Machine): void => {
+    const shellIn = folderOf(prog);
+    const home = machine ? '~' : homeDir;
+    /** Where `-C` and `--work-tree` lead to from a folder. */
+    const goTo = (from: Folder, operand: Operand): Folder => {
+      const { value, word } = operand;
+      const known = word?.built ? /^\$(?:\{(?:HOME|PWD)\}|(?:HOME|PWD))(?=\/[^$`*?[{]*$|$)/.exec(value)?.[0] : undefined;
+      if (known) {
+        const at = known.includes('HOME') ? { cwd: home, isKnown: true } : shellIn;
+        return { cwd: join(at.cwd, value.slice(known.length)), isKnown: at.isKnown };
+      }
+      if (unnamed(operand) !== undefined || (!word && /[$`]/.test(value))) return { cwd: from.cwd, isKnown: false };
+      if (startsAtHome(operand)) return { cwd: join(home, value.slice(1)), isKnown: true };
+      return isAbsolute(value) ? { cwd: value, isKnown: true } : { cwd: join(from.cwd, value), isKnown: from.isKnown };
+    };
+    /** Git counts paths from where it works, or from the top of a work tree that is somewhere else. */
+    const countsFrom = (works: Folder, workTree: Operand): Folder => {
+      const top = goTo(works, workTree);
+      if (!top.isKnown || !works.isKnown) return { cwd: top.cwd, isKnown: false };
+      const real = ({ cwd }: Folder): string => (machine ? cwd : resolvePathFollowSymlinks('/', cwd));
+      return isPathAtOrInside(real(works), real(top)) ? works : top;
+    };
+    let works = shellIn;
+    const given = prog.assignments?.findLast((assignment) => assignment.startsWith('GIT_WORK_TREE='));
+    let workTree: Operand | undefined = given === undefined ? undefined : { value: given.slice('GIT_WORK_TREE='.length), word: undefined };
     let at = 0;
     while (at < prog.args.length && prog.args[at]!.startsWith('-')) {
-      if (prog.args[at] === '-C') cwd = resolve(cwd, prog.args[at + 1] ?? '.');
-      at += prog.args[at] === '-C' || GIT_VALUE_OPTIONS.has(prog.args[at]!) ? 2 : 1;
+      const option = prog.args[at]!;
+      const next: Operand = { value: prog.args[at + 1] ?? '', word: prog.words[at + 2] };
+      if (option === '-C') works = goTo(works, next);
+      else if (option === '--work-tree') workTree = next;
+      else if (option.startsWith('--work-tree=')) workTree = { value: option.slice('--work-tree='.length), word: prog.words[at + 1] };
+      at += option === '-C' || GIT_VALUE_OPTIONS.has(option) ? 2 : 1;
     }
+    const folder = workTree ? countsFrom(works, workTree) : works;
     if (prog.args[at] === 'worktree' && prog.args[at + 1] === 'remove') {
       const worktrees = operandsOf(prog, at + 2);
       // Git itself removes nothing but a worktree, so this isn't sent back. Where a path isn't certain, none is shown: for a
       // worktree that is somewhere else Git also takes the end of its path.
-      const isCertain = (worktree: Operand): boolean => unnamed(worktree) === undefined && (/^(?:\/|~(?:\/|$))/.test(worktree.value)
-        || (!prog.cwdOpaque && (machine !== undefined || isThere(resolve(cwd, worktree.value)))));
-      if (worktrees.every(isCertain)) named(worktrees, prog, cwd, machine);
+      const isCertain = (worktree: Operand): boolean => unnamed(worktree) === undefined && (/^(?:\/|~(?:\/|$))/.test(pathOf(worktree))
+        || (folder.isKnown && (machine !== undefined || isThere(resolve(folder.cwd, worktree.value)))));
+      if (worktrees.every(isCertain)) named(worktrees, folder, machine);
       return;
     }
     const isClean = prog.args[at] === 'clean';
@@ -170,7 +217,7 @@ export function findDeletions(req: DeletionRequest): Deletions {
     // Git matches patterns by itself, in quotes too.
     const pattern = operands.find((o) => /[*?]|^:/.test(o.value));
     if (pattern) refused ??= isWildcard(pattern.value);
-    named(operands, prog, cwd, machine);
+    named(operands, folder, machine);
   };
 
   /** A command handed to another machine or a container as text. */
@@ -199,19 +246,22 @@ export function findDeletions(req: DeletionRequest): Deletions {
     const at = prog.args.findIndex((a, i) => i > started && (DELETERS.has(basename(a)) || SHELLS.has(basename(a))));
     if (at < 0) return;
     readElsewhere(hereText(prog.redirects) ?? '', prog.program);
-    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), prog, '/', { name: prog.program, cwd: '/' });
+    // A container that is started can have this folder in it, one that runs already has its own.
+    const isKnown = prog.args[started] === 'exec' || !prog.cwdOpaque;
+    if (DELETERS.has(basename(prog.args[at]!))) named(operandsOf(prog, at + 1), { cwd: '/', isKnown }, { name: prog.program, cwd: '/' });
     else readElsewhere(prog.args.slice(at + 1).find((a) => !a.startsWith('-')) ?? '', prog.program);
   };
 
-  const readProgram = (prog: WalkedProgram, machine?: { readonly name: string; readonly cwd: string }): void => {
+  const readProgram = (prog: WalkedProgram, machine?: Machine): void => {
     if (DELETERS.has(prog.program)) {
-      named(operandsOf(prog, 0, prog.program === 'shred' ? SHRED_VALUE_OPTIONS_RE : undefined), prog, prog.cwd, machine);
+      named(operandsOf(prog, 0, prog.program === 'shred' ? SHRED_VALUE_OPTIONS_RE : undefined), folderOf(prog), machine);
     } else if (prog.program === 'git') {
       readGit(prog, machine);
     } else if (prog.program === 'find' && prog.args.includes('-delete')) {
-      for (const start of prog.args) {
-        if (/^[-(!]/.test(start)) break;
-        if (!machine && isCatastrophicRmTargetPath(start, prog.cwd, homeDir)) rootOrHome = true;
+      for (const [i, value] of prog.args.entries()) {
+        if (/^[-(!]/.test(value)) break;
+        const word = prog.words[i + 1];
+        if (!machine && isCatastrophicRmTargetPath(word?.built ? value : pathOf({ value, word }), prog.cwd, homeDir)) rootOrHome = true;
       }
       refused ??= HIDDEN;
     } else if (!machine && (prog.program === 'ssh' || CONTAINER_PROGRAMS.has(prog.program))) {
@@ -264,20 +314,13 @@ export function findDeletions(req: DeletionRequest): Deletions {
   };
 
   // What a script or a build command deletes is not looked at: only what this command itself says.
-  const readCommand = (command: string, cwd: string, machine?: { readonly name: string; readonly cwd: string }): void => {
-    const given: Array<Code & { readonly by: WalkedProgram | undefined }> = [];
-    let by: WalkedProgram | undefined;
-    const add = ({ language, code }: Code): void => {
-      given.push({ language, code, by });
-    };
+  const readCommand = (command: string, cwd: string, machine?: Machine): void => {
     const how = { cwd, readScripts: false };
-    const { isCutShort } = walkShellCommand(command, how);
-    const walked = walkShellCommand(command, isCutShort ? { ...how, isToItsEnd: true } : how, {
-      onProgram: (prog) => { by = prog; }, onCode: add, onStdinCode: add,
-    });
-    for (const prog of walked.programs) readProgram(prog, machine);
-    if (walked.tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
-    for (const code of given) {
+    const short = walkShellCommand(command, how);
+    const { tooDeep, carriedOut } = short.isCutShort ? walkShellCommand(command, { ...how, isToItsEnd: true }) : short;
+    for (const prog of carriedOut.programs) readProgram(prog, machine);
+    if (tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
+    for (const code of carriedOut.codes) {
       const folder = code.by?.cwd ?? cwd;
       if (code.language === 'shell') {
         if (mayDelete(code.code)) readCommand(code.code, folder, machine);

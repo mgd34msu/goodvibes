@@ -52,6 +52,7 @@ import { extractNetworkExecWriteTargets } from './walk-network-exec.ts';
 import {
   applyShellCaseAttr,
   cloneChildProcessState,
+  cloneForSubshell,
   cloneWalkState,
   FIND_TWO_ARG_PREDICATES,
   findAssignmentEquals,
@@ -1711,7 +1712,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       walkText(csub, targetState, depth + 1);
     }
     for (const sub of subs) {
-      const subState = cloneWalkState(targetState);
+      const subState = cloneForSubshell(targetState);
       walkText(sub, subState, depth + 1);
       mergeFilesystemWrites(targetState, subState);
     }

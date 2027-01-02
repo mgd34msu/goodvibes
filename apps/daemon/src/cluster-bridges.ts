@@ -3,6 +3,7 @@ import { StoppedWaitingError } from '@goodvibes/client-runtime/remote-service-ca
 import {
   DriverIdSchema,
   permissionModeToAutonomyLevel,
+  projectsToWorkIn,
   RefusedError,
   type DriverId,
   type PermissionMode,
@@ -1203,7 +1204,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const { requiredCapabilities } = placement;
       const nodeIds = namedId ? [namedId] : await nodesForStep(svc, clusterRt, { requiredCapabilities, excludeNodeIds, signal });
       const projects = getDaemon().sink.listProjects();
-      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
+      const [only, ...others] = projectsToWorkIn(projects);
+      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : others.length === 0 ? only : undefined;
       if (!project) return null;
       const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal, onWaiting: context?.onWaiting });
       return 'whyNone' in at ? at : { nodeId: at.nodeId, name: machineName(svc, at.nodeId), fencingToken, projectId: at.projectId };

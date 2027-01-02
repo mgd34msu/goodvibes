@@ -1,6 +1,7 @@
 /** The decision model in the settings. */
 import { z } from 'zod';
 import { DECISION_FORMATS, type ModuleContext } from '@goodvibes/contracts';
+import { isJudgmentModelName } from '@goodvibes/judgment';
 import type { DaemonContext } from './daemon-context.ts';
 import { checkDecisionModel } from './decision-model-check.ts';
 import { DecisionModel } from './decision-model.ts';
@@ -8,7 +9,7 @@ import { decisionTimeoutMs, isAllowedDecisionSecretKey, placeOf } from './judgme
 
 const TargetSchema = z.object({
   address: z.string().trim().max(2048),
-  model: z.string().trim().max(256),
+  model: z.string().trim().max(256).refine((name) => name === '' || isJudgmentModelName(name), 'The name of the model must be one line of text.'),
   format: z.enum(DECISION_FORMATS),
   key: z.string().max(8192).nullable().optional(),
   keyFrom: z.string().trim().max(2048).optional(),

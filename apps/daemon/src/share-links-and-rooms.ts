@@ -9,6 +9,7 @@ import {
   notAllowed,
   notAskedByReason,
   PermissionModeSchema,
+  projectsToWorkIn,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
@@ -405,7 +406,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
   const projectOf = ({ id, projectId }: RoomRecord): ProjectRecord => {
     if (projectId) return daemon.resolveTargetProject(projectId, 'find the project of a room');
     const caller = requestPrincipalStorage.getStore();
-    const project = daemon.sink.listProjects().find((pr) => isPrincipalAllowedProject(caller, pr.id))
+    const project = projectsToWorkIn(daemon.sink.listProjects().filter((pr) => isPrincipalAllowedProject(caller, pr.id)))[0]
       ?? daemon.resolveTargetProject(undefined, 'find the project of a room');
     daemon.sink.db.query('UPDATE rooms SET project_id = ? WHERE id = ?').run(project.id, id);
     return project;
@@ -773,7 +774,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const effectiveProjectId = p.projectId ?? attachedSessProjectId;
         const project = effectiveProjectId
           ? daemon.resolveTargetProject(effectiveProjectId, 'create room')
-          : daemon.sink.listProjects().find((pr) => isPrincipalAllowedProject(caller, pr.id));
+          : projectsToWorkIn(daemon.sink.listProjects().filter((pr) => isPrincipalAllowedProject(caller, pr.id)))[0];
         const now = daemon.clockNow();
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);

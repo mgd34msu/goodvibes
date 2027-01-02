@@ -14,6 +14,7 @@ import { shownContextUse } from './context-usage.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
+import { branchOf, folderInGitLine, hasChanges } from './git-changes.ts';
 import { archivedToShow, isNotSearched, isSearching, screenRows, sessionsCount, shownSessions } from './session-list.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
@@ -71,6 +72,7 @@ import {
   getCurrentPermissionMode,
   getGeneralAutonomyLevel,
   getTuiTheme,
+  gitOfChat,
   hasFarReplyOnScreen,
   hasOwnLevel,
   cardBeingDenied,
@@ -266,9 +268,10 @@ function computeWorkspaceModalCacheKey(
       const lvl = getGeneralAutonomyLevel(s);
       const st = s.client.getState();
       const curSess = getActiveSession(s);
+      const git = gitOfChat(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
       const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${getCurrentAutonomyLevel(s)}|${curSess.reasoningEffort ?? ''}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${keyOf(st.drivers)}|${vals}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${getCurrentAutonomyLevel(s)}|${curSess.reasoningEffort ?? ''}|${keyOf(s.decisionModel)}|${tick}|${git ? folderInGitLine(git) : ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${keyOf(st.drivers)}|${vals}`;
     }
     case 'autonomy': {
       const lvl = getCurrentAutonomyLevel(s);
@@ -586,8 +589,7 @@ function buildWorkspaceModalLayerUncached(
       activeTheme: theme,
       contextUsedTokens: usedTok,
       contextWindow: ctxData.contextWindow,
-      gitBranch: curSess.branchName,
-      gitDirty: s.gitDirty,
+      git: gitOfChat(s),
       sessionCount: listedChats(st).length,
       mcpServerCount: wm.mcpServerCount,
       modulesEnabled: wm.modulesEnabled,
@@ -844,16 +846,21 @@ function drawFrame(s: TuiSessionState): void {
   const news = s.assistant.listed(s);
 
   const keys = mainKeys(s.keybindings);
+  const git = gitOfChat(s);
+  const autonomyLevel = getCurrentAutonomyLevel(s);
+  // The service may have said it of the level before.
+  const fallback = s.decisionModel.fallbackActive && s.decisionModel.level === autonomyLevel ? s.decisionModel : undefined;
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
       model: cur.model ?? contextUse?.model,
       permissionMode: effectivePermMode,
-      autonomyLevel: getCurrentAutonomyLevel(s),
+      autonomyLevel,
       isLimited: st.rights !== undefined,
       keys,
-      gitBranch: cur.branchName,
-      gitDirty: s.gitDirty && !cur.machine,
+      gitBranch: branchOf(git) ?? cur.branchName,
+      isBranchOfFolder: cur.branchName === undefined,
+      gitDirty: hasChanges(git),
       // The chat that is open is not one of its own agents.
       activeFleetCount: runningAgents(st.fleet).filter(({ sessionId }) => sessionId !== s.activeSessionId).length,
       pendingApprovals: pendingApprovals.length,
@@ -868,8 +875,8 @@ function drawFrame(s: TuiSessionState): void {
       browser: browserInHeader(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
-      fallbackLevel: s.decisionModel.fallbackActive ? s.decisionModel.effectiveLevel : undefined,
-      isFallbackFault: s.decisionModel.fallbackActive && s.decisionModel.decisionModelFails,
+      fallbackLevel: fallback?.effectiveLevel,
+      isFallbackFault: fallback?.decisionModelFails,
       ...(files
         ? {
             throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,

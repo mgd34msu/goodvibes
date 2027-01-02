@@ -1,6 +1,7 @@
 /** What GoodVibes knows about the person as pages of the terminal app: name, address and time zone, and the notes, each of which the agent is told or not. */
 import {
   addOwnerNote,
+  deleteOwnerNote,
   loadOwnerDetails,
   loadOwnerNotes,
   NOTE_ABOUT,
@@ -9,7 +10,7 @@ import {
   OWNER_DETAILS_TOLD,
   OWNER_MODULE,
   saveOwnerDetails,
-  takeBackOwnerNote,
+  undoOwnerNoteChange,
   whyNotDone,
   whyNotLoaded,
   type NoteAbout,
@@ -47,7 +48,7 @@ const ASKED_COLUMNS = 120;
 /** In a smaller window a row has room for the note only. */
 const COLUMNS_FOR_KIND = 60;
 /** Rows of the first page above the notes, when the details could be loaded. */
-const ABOVE = 4;
+const ABOVE = 5;
 
 const inRow = (text: string): string => oneLine(firstChars(text, ROW_CHARS));
 
@@ -201,6 +202,7 @@ class AboutYouScreen extends PagesScreen<Page> {
             this.open({ at: 'new' });
           },
         },
+        { id: 'undo', label: 'Undo the last change', run: () => this.undo() },
         ...headed(total === 1 ? '1 note' : `${total.toLocaleString()} notes`, this.rowsOf(rows ?? [])),
         ...(problem === undefined && notesProblem !== undefined ? [again] : []),
       ],
@@ -252,9 +254,17 @@ class AboutYouScreen extends PagesScreen<Page> {
     });
   }
 
+  private undo(): void {
+    this.work('Undoing', async () => {
+      const { said } = await undoOwnerNoteChange(this.callOwner);
+      void this.notes.reload();
+      return said;
+    });
+  }
+
   private delete(note: OwnerNote): void {
     this.work('Deleting', async () => {
-      await takeBackOwnerNote(this.callOwner, note.id);
+      await deleteOwnerNote(this.callOwner, note.id);
       const { page } = this;
       if (!this.isOver() && page.at === 'delete' && page.note.id === note.id) this.back(2);
       void this.notes.reload();

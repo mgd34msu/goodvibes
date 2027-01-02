@@ -9,6 +9,7 @@ import {
   defineModule,
   notAllowed,
   PermissionModeSchema,
+  projectsToWorkIn,
   RECORDINGS_CHANGED,
   SCHEDULE_NODE_PREFIX,
   type GoodVibesModule,
@@ -804,7 +805,7 @@ export function populateOptInCatalog(deps: {
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
       const caller = requestPrincipalStorage.getStore();
-      const projects = sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = projectsToWorkIn(sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id)));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
     getProjectRoots: () => {
@@ -1186,7 +1187,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       return mailNotices.arrived(notice);
     },
-    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onEmailAccounts: (accounts, inSettings) => mailNotices.accountsChanged(accounts, inSettings),
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
@@ -1336,6 +1337,8 @@ export async function registerCoreAndBuiltinModules(deps: {
     outsidePrograms,
   } = deps;
 
+  const keysFromEnvironment = () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink });
+
   // Core kernel RPC module composed from cohesive domain submodules
   const coreModule = defineModule({
     manifest: {
@@ -1349,7 +1352,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     setup(ctx) {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
-      registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerProviderRpcs(monitoredCtx, daemonCtx, undefined, keysFromEnvironment);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerAgentModelRpcs(monitoredCtx, daemonCtx);
       registerAgentCopyRpcs(monitoredCtx, daemonCtx);
@@ -1392,7 +1395,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   secrets.onChanged = () => shared.changed();
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => useChangedKeys([changedKey]),
-    namesInEnvironment: () => namesInEnvironment({ nativeDriver, pluginHost: daemonCtx.pluginHost, github, sink }),
+    namesInEnvironment: keysFromEnvironment,
   }));
   const rawVcsGitModule = createVcsGitModule({
     requireOsContainment: requireGitOsContainment,

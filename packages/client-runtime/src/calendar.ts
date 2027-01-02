@@ -26,6 +26,9 @@ export interface CalendarEvent extends EventDates {
   readonly accountId?: string | undefined;
   /** The other calendar the event is kept in: only there can it be changed. */
   readonly keptIn?: string | undefined;
+  readonly calendarId?: string | undefined;
+  /** The address of the one who invites. */
+  readonly organizer?: string | undefined;
   readonly attendees?: ReadonlyArray<{
     readonly email: string;
     readonly name?: string | undefined;
@@ -88,6 +91,12 @@ export function eventRepeats({ rrule, rdates, recurrenceId, seriesUid }: Calenda
   return Boolean(rrule || rdates?.length || recurrenceId || seriesUid);
 }
 
+/** Where an event belongs, for the reader: another calendar, or the one that was named when it was imported. Undefined for all others. */
+export function calendarLine({ keptIn, calendarId = '' }: CalendarEvent): string | undefined {
+  if (keptIn) return `Kept in ${keptIn}, where it can be changed.`;
+  return ['', 'primary', 'imported'].includes(calendarId) ? undefined : `Calendar: ${calendarId}`;
+}
+
 /** What an event says of its repetition when only its first date is known. */
 export function repeatProblem({ unreadRule, rrule = '' }: CalendarEvent): string | undefined {
   return unreadRule ? `It repeats, but its other dates can't be worked out from its rule: ${rrule}` : undefined;
@@ -106,30 +115,60 @@ export function invitedLines({ attendees = [] }: CalendarEvent): string[] {
   return attendees.map(({ name, email, status }) => `${name && name !== email ? `${name} (${email})` : email}: ${ANSWER_TEXTS[status]}`);
 }
 
-/** Said when GoodVibes knows no address of the person's own to answer an invitation with. */
+/** Said where no address of the person's own that GoodVibes knows is invited. */
 export const OWN_ADDRESS = {
-  wanted: 'Enter your own address, the one you were invited with. Saved under About You, it is used for every invitation.',
-  first: 'Enter your own address first, so that the answer is yours.',
+  wanted: 'Enter the address you were invited with. Saved under About You, it is used for every invitation sent to it.',
+  first: 'Enter the address you were invited with first, so that the answer is yours.',
 } as const;
 
-/** The address an invitation is answered with: one of the person's own, before all others one that is invited. Undefined when none is known. */
+const isSameAddress = (one: string, other: string): boolean => one.trim().toLowerCase() === other.trim().toLowerCase();
+
+/** The address an invitation is answered with: the one of the person's own that is invited. Undefined when none is, as with an account that goes by a user name. */
 export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string | undefined {
-  const own = [
+  return [
     ...accounts.filter(({ id }) => id === ev.accountId),
     ...accounts.filter(({ id }) => id !== ev.accountId),
     { emailOrUser: ownerEmail },
-  ].map(({ emailOrUser }) => emailOrUser.trim()).filter(Boolean);
-  const invited = ev.attendees?.map(({ email }) => email.trim()) ?? [];
-  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0];
+  ].map(({ emailOrUser }) => emailOrUser.trim()).find((own) => ev.attendees?.some(({ email }) => isSameAddress(email, own)));
 }
+
+/** What is said at the field for the person's address. `addresses` are those the shown invitations are answered with when it is left empty. */
+export function answeringHelp(addresses: ReadonlyArray<string | undefined>): string {
+  const own = new Set(addresses);
+  const isMissing = own.delete(undefined);
+  if (own.size === 0) return OWN_ADDRESS.wanted;
+  if (own.size === 1 && !isMissing) return `Left empty: ${[...own][0]}`;
+  return `Left empty: the address of yours that is invited.${isMissing ? ' Where none is, enter the one you were invited with.' : ''}`;
+}
+
+/** The addresses of which one can be the person's own: all that are invited but the organizer's. */
+export const invitedAddresses = ({ attendees = [], organizer = '' }: CalendarEvent): string[] =>
+  attendees.map(({ email }) => email).filter((email) => !isSameAddress(email, organizer));
 
 /** What an address has answered to an invitation. */
 export function answerOf({ attendees }: CalendarEvent, address: string | undefined): EventAnswer | 'NEEDS-ACTION' | undefined {
   return attendees?.find(({ email }) => email.toLowerCase() === address?.toLowerCase())?.status;
 }
 
-export async function answerInvitation(client: Caller, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
-  await client.call('calendar.rsvp', { eventId: id, attendeeEmail: address, status });
+/** Whether the person can answer for one date or for all: of a series whose rule can't be read there is only the one. */
+export const hasDatesToAnswer = (ev: CalendarEvent): boolean => eventRepeats(ev) && !ev.unreadRule;
+
+/** What an answer can be for, where `hasDatesToAnswer`. */
+export const ANSWERED_DATES = [['date', 'Only this date'], ['series', 'The whole series']] as const;
+type AnsweredDates = (typeof ANSWERED_DATES)[number][0];
+
+/** Answers an invitation, and says whether the organizer hears of it. Of a repeating event `scope` is what the answer is for. */
+export async function answerInvitation(
+  client: Caller, ev: CalendarEvent, address: string, [status, label]: (typeof EVENT_ANSWERS)[number], scope: AnsweredDates,
+): Promise<string> {
+  const isOfMany = hasDatesToAnswer(ev);
+  const { isSent } = await client.call<{ isSent: boolean }>('calendar.rsvp', {
+    eventId: ev.id, attendeeEmail: address, status, ...(isOfMany ? { scope } : {}),
+  });
+  const what = !isOfMany ? `"${ev.title}"` : scope === 'series' ? `all dates of "${ev.title}"` : `"${ev.title}" on ${eventWhen(ev)}`;
+  return isSent
+    ? `Answered "${label}" to ${what}`
+    : `Your answer "${label}" to ${what} is kept here only. GoodVibes can't send it to the organizer of this event, so tell them yourself.`;
 }
 
 /** Deletes an event; of one that repeats this date or the whole series. False when it was gone already. */
@@ -376,28 +415,33 @@ export async function loadCalendarEvents(client: Caller, fromIso: string, toIso:
   return { events: [...events.values()], isPartial, notRead: [...notRead.values()] };
 }
 
-/** Import the text of a calendar file, in several calls when it is too large for one. */
-export async function importIcs(client: Caller, ics: string, calendarId: string | undefined): Promise<number> {
-  const send = async (text: string, part?: object): Promise<number> => {
-    const res = await client.call<{ imported?: number }>('calendar.importIcs', {
-      ics: text,
+/**
+ * Imports the text of a calendar file, in several calls when it is too large for one. What came of it, for the reader, and
+ * whether something of it is missing.
+ */
+export async function importIcs(client: Caller, ics: string, calendarId: string | undefined): Promise<{ readonly said: string; readonly isPartly: boolean }> {
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const count = Math.max(1, Math.ceil(ics.length / CHARS_PER_CALL));
+  let got: { readonly imported?: number; readonly leftOut?: number; readonly isCutOff?: boolean } = {};
+  for (let index = 0; index < count; index += 1) {
+    got = await client.call('calendar.importIcs', {
+      ics: ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL),
       ...(calendarId ? { calendarId } : {}),
       // The file may give times without a zone: they are on the clock of the person reading this page.
       timeZone: deviceTimeZone(),
-      ...(part ? { part } : {}),
+      ...(count > 1 ? { part: { id, index, count } } : {}),
     });
-    return res.imported ?? 0;
-  };
-  if (ics.length <= CHARS_PER_CALL) return send(ics);
-  const file = {
-    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-    count: Math.ceil(ics.length / CHARS_PER_CALL),
-  };
-  let imported = 0;
-  for (let index = 0; index < file.count; index += 1) {
-    imported = await send(ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL), { ...file, index });
   }
-  return imported;
+  const { imported = 0, leftOut = 0, isCutOff = false } = got;
+  const isPartly = leftOut > 0 || isCutOff;
+  return {
+    said: [
+      `${syncedText('the file', imported)}${isPartly ? '.' : ''}`,
+      ...(leftOut > 0 ? [`${leftOut} more in it could not be read and ${leftOut === 1 ? 'is' : 'are'} missing here.`] : []),
+      ...(isCutOff ? ['The file is cut off, so events can be missing.'] : []),
+    ].join(' '),
+    isPartly,
+  };
 }
 
 /** What stands in the form for an event: what is known of one that is changed, or an hour from the next full one on. */

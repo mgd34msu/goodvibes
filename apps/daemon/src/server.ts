@@ -17,6 +17,7 @@ import {
   PLUGIN_LOGGED,
   PLUGIN_STATUS,
   PROGRAM_NAMES,
+  projectsToWorkIn,
   RefusedError,
   SCHEDULES_AND_WATCHERS,
   unrefTimer,
@@ -1047,7 +1048,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     ): ProjectRecord => {
       const caller = requestPrincipalStorage.getStore();
       const allProjects = sink.listProjects();
-      const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const allowed = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = projectsToWorkIn(allowed);
       if (explicitProjectId && explicitProjectId.trim()) {
         // Also the folder of the assistant, which nothing picks by itself
         const found = sink.getProject(explicitProjectId.trim());
@@ -1058,12 +1060,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (hint?.sessionId) {
         const sess = sink.getSession(hint.sessionId);
         if (sess) {
-          const bySess = projects.find((p) => p.id === sess.projectId);
+          const bySess = allowed.find((p) => p.id === sess.projectId);
           if (bySess) return bySess;
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        const holding = projectOfFolder(hint.cwd, projects, []) ?? projectOfFolder(hint.cwd, allowed, sink.listSessions());
         if (holding) return holding;
       }
       if (projects.length === 1) {
@@ -1101,7 +1103,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return process.cwd();
       }
       try {
-        const projects = sink.listProjects();
+        const projects = projectsToWorkIn(sink.listProjects());
         if (projects.length === 1) {
           return projects[0]!.path;
         }

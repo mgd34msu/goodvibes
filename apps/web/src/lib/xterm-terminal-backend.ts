@@ -69,6 +69,10 @@ class XtermTerminalBackend implements TerminalBackend {
     }
   }
 
+  resize(cols: number, rows: number): void {
+    this.term.resize(cols, rows);
+  }
+
   fit(): { readonly cols: number; readonly rows: number } | null {
     if (this.disposed) return null;
     try {

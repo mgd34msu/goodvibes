@@ -1497,6 +1497,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       cols: 100,
       rows: 30,
       open: () => {},
+      resize: () => {},
       fit: () => ({ cols: 100, rows: 30 }),
       focus: () => {},
       setTheme: () => {},

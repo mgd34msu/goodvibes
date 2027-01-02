@@ -9,7 +9,6 @@
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
-    "@goodvibes/policy": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "zod": "^3.24.2"
   }

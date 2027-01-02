@@ -1034,6 +1034,15 @@ export function App() {
     putInBox(sid, activeEnvId, service, { text, failure, sentAt });
   };
 
+  /** Puts a text from another page into the message box of the open chat, to write a message with it. */
+  const putInChat = async (text: string): Promise<void> => {
+    const service = clientRef.current?.getState().serviceId;
+    const sentAt = performance.now();
+    navigate('chat');
+    const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+    putInBox(activeSessionId, activeEnvId, service, { text, sentAt, isAdded: true });
+  };
+
   /**
    * Opens a chat that the service has made, asked for when the page was at `askedAt`. Who has opened another chat since then
    * stays there. On another page the new one is only chosen. False when it isn't in front of the person.
@@ -1758,7 +1767,8 @@ export function App() {
               state={state}
               activeCwd={activeCwd}
               onNotify={notify}
-              onInsertPrompt={(text) => void sendToChat(text)}
+              onSendToChat={(text) => void sendToChat(text)}
+              onPutInChat={(text) => void putInChat(text)}
             />
           )))}
 

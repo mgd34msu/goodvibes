@@ -2,14 +2,12 @@ import { readPrivateJson, writePrivateJsonAtomic } from '../private-state-file.t
 import { segmentGraphemes } from './width.ts';
 import {
   buildTuiShortcutSections,
-  buildTuiShortcutsHelpLines,
   MODAL_KEY_CONTEXTS,
   type GeneratedShortcutSection,
 } from './modal-key-contexts.ts';
 
 export {
   buildTuiShortcutSections,
-  buildTuiShortcutsHelpLines,
   MODAL_KEY_CONTEXTS,
   type GeneratedShortcutSection,
 };

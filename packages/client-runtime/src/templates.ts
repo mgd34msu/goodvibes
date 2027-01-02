@@ -11,7 +11,21 @@ export interface SavedTemplate {
   readonly body: string;
   /** What is to be filled in, also in the templates it takes in. */
   readonly variables: readonly string[];
+  /** The names of the templates that take it in and would find no other by its name. Missing when there are none. */
+  readonly neededBy?: readonly string[] | undefined;
   readonly updatedAt: number;
+}
+
+/** So many are named in a question. */
+const NAMED_TAKERS = 5;
+
+/** Which templates can't be used any more once this one is deleted, as a sentence. Empty when there are none. */
+export function lostWithTemplate({ neededBy = [] }: Pick<SavedTemplate, 'neededBy'>): string {
+  if (neededBy.length === 0) return '';
+  const names = neededBy.slice(0, NAMED_TAKERS).map((name) => `"${name}"`);
+  const more = neededBy.length - names.length;
+  const all = new Intl.ListFormat('en').format(more > 0 ? [...names, `${more} more`] : names);
+  return `${all} ${neededBy.length === 1 ? 'takes' : 'take'} it in and can't be used without it.`;
 }
 
 /** With a project only its own and those of all projects. */

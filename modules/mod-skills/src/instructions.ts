@@ -1,4 +1,5 @@
 /** Tells instructions, which can become a skill, from the other replies by their form. */
+import { createHash } from 'node:crypto';
 
 const HEADING = /^(?:#{1,6}\s+\S|\*\*[^*]+\*\*:?$)/;
 /** `1. …`, `1) …`, `Step 1: …`, also as a heading or in bold. */
@@ -33,24 +34,36 @@ function isDirection(point: string): boolean {
   return word !== undefined && DIRECTIONS.has(word.toLowerCase());
 }
 
-/** Whether a reply has numbered steps below a heading, or a list of directions. What stands in code blocks doesn't count. */
-export function isInstructions(reply: string): boolean {
+/** The same for texts that differ only in their spaces and line breaks. */
+export function hashOfText(text: string): string {
+  return createHash('sha256').update(text.normalize('NFC').replace(/\s+/g, ' ').trim()).digest('hex');
+}
+
+/** The lines of a reply, without those in code blocks. */
+export function linesOutsideCode(reply: string): string[] {
   let block: string | undefined;
-  let hasHeading = false;
-  let steps = 0;
-  const points: string[] = [];
+  const lines: string[] = [];
   for (const written of reply.split('\n')) {
     const line = written.trim();
     const [, marks, language = ''] = CODE_BLOCK.exec(line) ?? [];
     if (block !== undefined) {
       if (marks?.startsWith(block) && !language) block = undefined;
-      continue;
-    }
-    if (marks !== undefined) {
+    } else if (marks !== undefined) {
       // Instructions can be written down in one as a whole
       if (!/^(?:md|markdown)$/i.test(language)) block = marks;
-      continue;
+    } else if (line) {
+      lines.push(line);
     }
+  }
+  return lines;
+}
+
+/** Whether a reply has numbered steps below a heading, or a list of directions. */
+export function isInstructions(reply: string): boolean {
+  let hasHeading = false;
+  let steps = 0;
+  const points: string[] = [];
+  for (const line of linesOutsideCode(reply)) {
     const step = STEP.exec(line)?.[1];
     if (step !== undefined && !TELLS.test(beginningOf(step))) steps += 1;
     if (HEADING.test(line)) hasHeading = true;

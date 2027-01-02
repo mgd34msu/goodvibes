@@ -12,6 +12,7 @@ import {
   jiraProjectsOf,
   jiraSearchFor,
   jiraSignInOf,
+  jiraStatusWithAllFields,
   jiraTitleProblem,
   jiraTypeOf,
   jiraValueOf,
@@ -45,10 +46,12 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 /** What the fields of Jira are filled in for. */
 type Form = 'new' | 'status';
 type Page =
-  | { readonly at: 'start' | 'new' | 'types' | 'fields' | 'signIn' }
+  | { readonly at: 'start' | 'new' | 'types' | 'signIn' }
   | { readonly at: 'item'; readonly item: JiraIssue }
   | { readonly at: 'statuses'; readonly item: JiraIssue; readonly statuses: IssueStatuses }
-  | { readonly at: 'status'; readonly item: JiraIssue; readonly choice: IssueStatusChoice }
+  | { readonly at: 'status'; readonly item: JiraIssue; choice: IssueStatusChoice }
+  /** Those that could be taken into the form, and those that stand there. */
+  | { readonly at: 'fields'; readonly fields: readonly JiraIssueField[]; readonly form: Form }
   | { readonly at: 'options'; readonly field: JiraIssueField; readonly form: Form };
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
@@ -185,17 +188,13 @@ class JiraScreen extends PagesScreen<Page> {
         }));
       }
       case 'statuses': return page.statuses.view((choice) => {
-        if (choice.fields.length === 0) {
-          this.changeStatus(page.item, choice);
-          return;
-        }
-        this.forStatus = {};
-        this.open({ at: 'status', item: page.item, choice });
+        if (choice.fields.length === 0) this.changeStatus(page.item, choice);
+        else this.openStatus(page.item, choice);
       });
       case 'status': return this.statusView(page.item, page.choice);
       case 'new': return this.newView();
       case 'types': return this.typesView();
-      case 'fields': return this.fieldsView();
+      case 'fields': return this.fieldsView(page.fields, page.form);
       case 'options': return this.optionsView(page.field, page.form);
       case 'signIn': return this.signInView();
     }
@@ -266,7 +265,8 @@ class JiraScreen extends PagesScreen<Page> {
 
   private fieldRow(field: JiraIssueField, form: Form): Row<unknown> {
     const { id, kind, isRequired } = field;
-    const label = isRequired ? field.name : `${field.name} (optional)`;
+    // For a status, these only stand there once Jira needs more than it said.
+    const label = isRequired || form === 'status' ? field.name : `${field.name} (optional)`;
     const value = this.valuesIn(form)[id] ?? '';
     const whenEmpty = isRequired ? 'missing' : 'empty';
     if (field.options) {
@@ -281,19 +281,34 @@ class JiraScreen extends PagesScreen<Page> {
     return this.field({ id: `field:${id}`, label, value, help: jiraFieldHelp(field), whenEmpty, isLong: kind === 'long' }, (text) => this.put(form, id, text));
   }
 
+  /** What is shown of these fields in a form, with a row for the others. */
+  private fieldRows(fields: readonly JiraIssueField[], form: Form): readonly Row<unknown>[] {
+    const { shown, others } = jiraFieldsShown(fields, this.valuesIn(form), this.added);
+    return [
+      ...shown.map((field) => this.fieldRow(field, form)),
+      ...(others.length > 0 ? [{ id: 'more', label: 'Another field…', run: () => this.open({ at: 'fields', fields, form }) }] : []),
+    ];
+  }
+
+  private openStatus(item: JiraIssue, choice: IssueStatusChoice): void {
+    this.forStatus = {};
+    this.added = [];
+    this.open({ at: 'status', item, choice });
+  }
+
   private statusView(item: JiraIssue, choice: IssueStatusChoice): View<unknown> {
     return {
       title: `${item.key} to ${choice.status}`,
       lines: [],
       rows: [
-        ...choice.fields.map((field) => this.fieldRow(field, 'status')),
+        ...this.fieldRows(choice.fields, 'status'),
         { id: 'change', label: 'Change it', decides: true, run: () => this.changeStatus(item, choice) },
       ],
     };
   }
 
   private changeStatus(item: JiraIssue, choice: IssueStatusChoice): void {
-    const { list, forStatus } = this;
+    const { list, forStatus, page } = this;
     const missing = jiraFieldsMissing(choice.fields, forStatus);
     if (missing.length > 0) {
       this.say(failedNotice(`Jira needs this too: ${missing.join(', ')}.`));
@@ -301,7 +316,14 @@ class JiraScreen extends PagesScreen<Page> {
     }
     const back = this.backFromHere(choice.fields.length > 0 ? 2 : 1);
     this.work('Changing the status', async () => {
-      await changeJiraStatus(this.ask, item, choice, forStatus);
+      await changeJiraStatus(this.ask, item, choice, forStatus).catch(async (err: unknown) => {
+        const whole = await jiraStatusWithAllFields(this.ask, item, choice, err);
+        if (whole && !this.isOver()) {
+          if (page.at === 'status') this.keepingRows(() => { page.choice = whole; });
+          else if (this.page === page) this.openStatus(item, whole);
+        }
+        throw err;
+      });
       if (this.forStatus === forStatus) this.forStatus = {};
       list.replace({ ...item, status: choice.status });
       back();
@@ -313,7 +335,6 @@ class JiraScreen extends PagesScreen<Page> {
     const { typed, types, fields } = this;
     const { known, failure } = types ?? {};
     const issueType = known && jiraTypeOf(known, typed.type);
-    const { shown, others } = jiraFieldsShown(fields?.known ?? [], typed.values ?? {}, this.added);
     return {
       title: 'New issue on Jira',
       lines: failure
@@ -343,8 +364,7 @@ class JiraScreen extends PagesScreen<Page> {
           this.field({ id: 'parent', label: 'Issue it belongs to', value: typed.parent ?? '', help: 'Its key, as ENG-12.' }, (parent) => this.fillIn({ parent })),
         ] : []),
         this.field({ id: 'title', label: 'Title', value: typed.title, help: JIRA_TITLE_HELP }, (title) => this.fillIn({ title })),
-        ...shown.map((field) => this.fieldRow(field, 'new')),
-        ...(others.length > 0 ? [{ id: 'more', label: 'Another field…', run: () => this.open({ at: 'fields' }) }] : []),
+        ...this.fieldRows(fields?.known ?? [], 'new'),
         ...(failure ? [{ id: 'again', label: 'Load the types again', run: () => this.readTypes() }] : []),
         ...(fields?.failure ? [{ id: 'fieldsAgain', label: 'Load the other fields again', run: () => this.readFields() }] : []),
         { id: 'create', label: 'Create it', decides: true, run: () => this.create(issueType?.isSubtask === true) },
@@ -377,11 +397,11 @@ class JiraScreen extends PagesScreen<Page> {
     return all.filter(({ name }) => name.toLowerCase().includes(query));
   }
 
-  private fieldsView(): View<unknown> {
-    const { others } = jiraFieldsShown(this.fields?.known ?? [], this.typed.values ?? {}, this.added);
+  private fieldsView(fields: readonly JiraIssueField[], form: Form): View<unknown> {
+    const { others } = jiraFieldsShown(fields, this.valuesIn(form), this.added);
     const found = this.found(others);
     return {
-      title: 'Another field of the new issue',
+      title: form === 'new' ? 'Another field of the new issue' : 'Another field for the new status',
       lines: found.length === 0 ? [{ text: 'No field has this in its name.' }] : [],
       search: this.screen.search,
       rows: found.map((field) => ({
@@ -391,9 +411,9 @@ class JiraScreen extends PagesScreen<Page> {
           this.added = [...this.added, field.id];
           this.back();
           // It stands on the form now, and is what the person wants to fill in.
-          const { rows } = this.view({ at: 'new' });
+          const { rows } = this.view(this.page);
           this.screen.selectedIndex = Math.max(0, rows.findIndex(({ id }) => id === `field:${field.id}`));
-          this.fieldRow(field, 'new').run?.(undefined);
+          this.fieldRow(field, form).run?.(undefined);
         },
       })),
     };

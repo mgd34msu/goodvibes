@@ -35,6 +35,7 @@ import {
   foldersSchema,
   handoffTree,
   staysBehind,
+  topsOfPacked,
   withPacked,
   type DescribedFolders,
   type FileOfChat,
@@ -105,8 +106,8 @@ export interface OlderChat {
   readonly body: string;
   readonly messageCount: number;
   readonly agentCount: number;
-  /** Whether the files in the folder of the chat go along. */
-  readonly filesWent: boolean;
+  /** The tops of the worktrees that go along with their files. */
+  readonly worktreesWent: readonly string[];
   /** What does not go along. */
   readonly warnings: readonly string[];
 }
@@ -303,7 +304,7 @@ export async function chatForOlder(
     body: JSON.stringify(envelope),
     messageCount: messagesOf.get(sessionId)!.length,
     agentCount: sessions.length - 1,
-    filesWent: own !== undefined,
+    worktreesWent: topsOfPacked(described, packed),
     warnings,
   };
 }

@@ -22,6 +22,7 @@ import {
   lacksCommits,
   PreparedSchema,
   staysBehind,
+  topsOfPacked,
   type FileHere,
   type FileOfChat,
   type Prepare,
@@ -50,8 +51,8 @@ export interface ChatMove {
   readonly targetProjectId?: string | undefined;
   /** Whether the files and the history of its folders go along. */
   readonly includeGit: boolean;
-  /** Runs once the chat is there, before anything else can happen with it here. */
-  readonly afterwards: (moved: MovedChat) => Promise<void>;
+  /** Runs once the chat is there, before anything else can happen with it here. What it answers is said along with what stayed behind. */
+  readonly afterwards: (moved: MovedChat) => Promise<readonly string[]>;
 }
 
 export interface MovedChat {
@@ -60,9 +61,9 @@ export interface MovedChat {
   readonly totalBytes: number;
   readonly messageCount: number;
   readonly subagentCount: number;
-  /** Whether the files in the folder of the chat went along. */
-  readonly filesWent: boolean;
-  /** What stayed behind, as both computers say it. */
+  /** The tops of the worktrees that went along with their files. */
+  readonly worktreesWent: readonly string[];
+  /** What stayed behind. */
   readonly warnings: readonly string[];
   /** What the other computer says of the chat it has now. */
   readonly remote: unknown;
@@ -114,7 +115,7 @@ type KeptHistories = Readonly<Record<string, KeptHistory>>;
 
 interface Round {
   readonly chat: WrittenChat;
-  readonly filesWent: boolean;
+  readonly worktreesWent: readonly string[];
   /** What of it still has to go. */
   readonly left: readonly FileHere[];
 }
@@ -297,8 +298,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       if (err instanceof FileGoneError) return [chat.file];
       throw err;
     });
-    const worktree = described.sessions[sessionId]!.place.worktree;
-    return { chat, left, filesWent: [...packed.values()].some(({ worktrees }) => worktrees.some(({ id }) => id === worktree)) };
+    return { chat, left, worktreesWent: topsOfPacked(described, packed) };
   };
 
   const takenIn = async <T>(moving: Moving, asked: Promise<T>): Promise<T> => {
@@ -310,7 +310,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
 
   /** Sends all of it at once, as far as an earlier version takes it. */
   const sendToOlder = async ({ sessionId, targetProjectId, includeGit }: ChatMove, moving: Moving, other: OtherComputer): Promise<MovedChat> => {
-    const { id, body, messageCount, agentCount, warnings, filesWent } = await chatForOlder(daemon, { sessionId, targetProjectId, includeGit, signal: moving.stop.signal });
+    const { id, body, messageCount, agentCount, warnings, worktreesWent } = await chatForOlder(daemon, { sessionId, targetProjectId, includeGit, signal: moving.stop.signal });
     const sha256 = createHash('sha256').update(body).digest('hex');
     moving.isUnderWay = true;
     const remote = await takenIn(moving, other.upload('/api/handoff/upload', body, { 'x-handoff-sha256': sha256 }));
@@ -319,7 +319,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       totalBytes: Buffer.byteLength(body),
       messageCount,
       subagentCount: agentCount,
-      filesWent,
+      worktreesWent,
       warnings: [...new Set([...warnings, ...remoteWarnings(remote)])],
       remote,
     };
@@ -347,7 +347,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
           throw err;
         });
         if (!round || round === 'older' || round.left.length > 0) return undefined;
-        const { chat, filesWent } = round;
+        const { chat, worktreesWent } = round;
         let remote: unknown;
         try {
           remote = await takenIn(moving, other.call('session.handoff.commit', { sha256: chat.file.sha256 }));
@@ -364,15 +364,19 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
           totalBytes: chat.files.reduce((sum, { sizeBytes }) => sum + sizeBytes, chat.file.sizeBytes),
           messageCount: chat.messageCount,
           subagentCount: chat.agentCount,
-          filesWent,
+          worktreesWent,
           warnings: [...new Set([...chat.warnings, ...remoteWarnings(remote)])],
           remote,
         };
       }
       call?.goesThrough();
-      await move.afterwards(moved);
-      return moved;
+      const alsoBehind = await move.afterwards(moved);
+      return { ...moved, warnings: [...moved.warnings, ...alsoBehind] };
     };
+
+    /** With the chat and its agents locked, each before those it has started. */
+    const whileLocked = <T>(work: () => Promise<T>): Promise<T> => handoffTree(sink.listSessions(), sessionId)
+      .reduceRight<() => Promise<T>>((inner, { id }) => () => withKeyedLock(daemon.sessionMutationLocks, id, inner), work)();
 
     for (;;) {
       if (isWorking(sessionId)) show(moving, { isWaiting: true }, true);
@@ -380,7 +384,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       if (moving.shown.isWaiting) show(moving, { isWaiting: false }, true);
       assertCanMove(sessionId);
       const round = await sendRound(move, moving, other, folder);
-      const moved = await withKeyedLock(daemon.sessionMutationLocks, sessionId, () => finish(round === 'older'));
+      const moved = await whileLocked(() => finish(round === 'older'));
       if (moved) {
         await removeTree(folder).catch(() => {});
         return moved;

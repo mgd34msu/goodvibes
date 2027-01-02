@@ -1311,9 +1311,10 @@ export class ChannelManager implements MessageTaker {
       return other && other.id !== id ? `What you write there arrives through the channel "${this.named(other.id).label}", which leads to the same chat.` : undefined;
     }
     if (kind !== 'slack' || this.isListenerConnecting(id)) return undefined;
-    return isSlackPerson(target)
-      ? 'GoodVibes only sends there so far. What you write arrives once one of you has sent a first message there.'
-      : 'GoodVibes only sends there so far. What you write arrives once it has sent a first message there, or once the Slack app has the permission channels:read.';
+    const isOfPerson = isSlackPerson(target);
+    // The first message of a person brings the person's ID, and that of the chat.
+    if (isOfPerson && !target.trim().startsWith('@')) return undefined;
+    return `GoodVibes only sends there so far. What you write arrives once it has sent a first message there${isOfPerson ? '' : ', or once the Slack app has the permission channels:read'}.`;
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
@@ -1344,8 +1345,8 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** What is written in a chat while the user has it stopped is not for GoodVibes. Slack, Discord and ntfy begin anew after that. */
-  private noteTurned(channelId: string): void {
-    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId));
+  private noteTurned(channelId: string, from?: number): void {
+    if (!this.disposed && this.readProfileRow(channelId)?.kind === 'telegram') this.heard.turned(channelId, !this.isListenerWanted(channelId), from);
   }
 
   private setTelegramBot(token: string): string {
@@ -1842,6 +1843,9 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return { started, skipped };
     this.isRunning = true;
     this.bringWaiting();
+    // Up to 4.7.1, nothing was noted when the user stopped one. Everything was fetched before that, so what waits came after it.
+    const inTelegram = this.db.query<{ id: string }, []>("SELECT id FROM mod_channel_profiles WHERE kind = 'telegram'").all();
+    for (const { id } of inTelegram) this.noteTurned(id, 0);
     const rows = this.db.query<{ id: string }, []>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
     const isListening = await Promise.all(rows.map(({ id }) => this.listen(id)));
     rows.forEach(({ id }, idx) => (isListening[idx] ? started : skipped).push(id));
@@ -2783,6 +2787,8 @@ export class ChannelManager implements MessageTaker {
       ? Math.max(1_000, Math.min(Math.floor(rawInterval), TELEGRAM_POLL_MAX_BACKOFF_MS))
       : TELEGRAM_POLL_MS;
     let consecutiveFailures = 0;
+    /** Before this, with another token or in an earlier run of GoodVibes, Telegram could not be asked. */
+    let wasDeaf = this.health.isDeaf(channelId);
     const pauseMs = (): number => {
       if (!this.options?.sharing?.countEarlier()) return baseIntervalMs;
       return this.isHandingOver || this.earlierFetches.isWatched() ? HURRIED_POLL_MS : Math.min(baseIntervalMs, BESIDE_EARLIER_POLL_MS);
@@ -2816,7 +2822,7 @@ export class ChannelManager implements MessageTaker {
             const isRefused = err instanceof TelegramPollHttpError
               ? err.status === 401 || err.status === 403
               : err instanceof Error && err.message === NOT_A_TELEGRAM_TOKEN;
-            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS });
+            this.noteFailure(this.named(channelId), safeMsg, { isForGood: isRefused, countsWithinMs: 2 * TELEGRAM_POLL_MAX_BACKOFF_MS, isOfListening: true });
             this.noteTrouble(channelId, safeMsg, !isRefused);
             if (isRefused) {
               // No more polls with this token, until another one is saved.
@@ -2849,8 +2855,9 @@ export class ChannelManager implements MessageTaker {
     this.telegramLoops.set(channelId, {
       worksAgain: () => {
         this.noteTrouble(channelId);
-        if (consecutiveFailures === 0) return;
+        if (consecutiveFailures === 0 && !wasDeaf) return;
         consecutiveFailures = 0;
+        wasDeaf = false;
         this.noteSuccess(this.named(channelId));
         moveNext(pauseMs());
       },

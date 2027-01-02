@@ -562,9 +562,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <MemoryProvenanceChip
           client={client}
           enabled={showMemoryProvenance}
-          content={m.content}
           turnInjection={turnInjection}
-          tools={m.tools}
         />
       )}
     </>

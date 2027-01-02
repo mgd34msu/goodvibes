@@ -33,21 +33,6 @@ import {
   MemoryUsageTracker,
   formatConsolidationReceipt,
 } from './scheduler.ts';
-import {
-  exportReplicableMemories as exportReplicableMemoriesFromDb,
-  ingestReplicatedMemory as ingestReplicatedMemoryIntoDb,
-  ingestReplicatedTombstone as ingestReplicatedTombstoneIntoDb,
-  nextMemoryLamportRev,
-  recordMemoryTombstone,
-  type ExportReplicableMemoriesOptions,
-  type IngestReplicatedMemoryOptions,
-  type MemoryReplicationExportBatch,
-  type MemoryReplicationIngestResult,
-  type ReplicatedMemoryEntry,
-  type ReplicatedMemoryTombstone,
-} from './replication.ts';
-
-export * from './replication.ts';
 
 export type MemoryClass = 'preference' | 'fact' | 'procedure' | 'project' | 'decision' | 'constraint' | 'incident';
 export type MemoryReviewState = 'fresh' | 'reviewed' | 'stale' | 'contradicted';
@@ -74,8 +59,6 @@ export interface MemoryRecord {
   readonly lastInjectedAt?: number | undefined;
   readonly lastReferencedAt?: number | undefined;
   readonly revision: string;
-  readonly originNodeId?: string | undefined;
-  readonly lamportRev?: number | undefined;
   readonly updatedAt: number;
   /** Why the user may want to look at it. Missing once they did, and for what nobody needs to look at. */
   readonly toReview?: string | undefined;
@@ -110,8 +93,8 @@ export interface MemoryConsolidationReceipt {
   readonly scope: string;
   /** How many memories there are. The titles and texts of all were compared. */
   readonly scanned: number;
-  readonly merged: number;
-  readonly archived: number;
+  /** How many it marked as out of date. They stay in the list. */
+  readonly outOfDate: number;
   readonly proposalsCreated: number;
   /** With a decision model: how many this run compared by meaning, how many are left for the next, and what went wrong. */
   readonly compared?: number | undefined;
@@ -127,6 +110,28 @@ export interface MemoryConsolidationProposal {
   readonly secondaryId?: string | undefined;
   readonly summary: string;
   readonly createdAt: number;
+}
+
+/** With the texts it was made for. One of them can change while the others are still compared. */
+interface FoundProposal extends MemoryConsolidationProposal {
+  readonly fingerprint?: string | undefined;
+}
+
+type MemoryVersion = Pick<MemoryRecord, 'id' | 'revision'>;
+
+function fingerprintOf(a: MemoryVersion, b: MemoryVersion): string {
+  const [first, second] = a.id <= b.id ? [a, b] : [b, a];
+  return `${first.id}:${first.revision}|${second.id}:${second.revision}`;
+}
+
+/** What a suggestion about memories was asked to do, and can't. */
+export class SuggestionGoneError extends Error {
+  constructor(isDecided: boolean) {
+    super(isDecided
+      ? 'This suggestion was decided already.'
+      : 'This suggestion is gone, because one of its memories was changed or deleted.');
+    this.name = 'SuggestionGoneError';
+  }
 }
 
 export interface MemoryVectorStats extends EntryVectorStats {
@@ -154,8 +159,6 @@ interface RawMemoryRow {
   last_injected_at: number | null;
   last_referenced_at: number | null;
   revision: string;
-  origin_node_id?: string | null;
-  lamport_rev?: number | null;
   updated_at: number;
 }
 
@@ -222,6 +225,7 @@ type TextsRow = Pick<RawMemoryRow, 'title' | 'content' | 'tags_json'>;
 const SWITCHED_OFF = 'The memory was switched off meanwhile, or GoodVibes stopped.';
 const STANDING_COLUMNS = 'm.id, m.confidence, m.review_state, m.valid_from, m.valid_until, m.updated_at';
 const TEXT_COLUMNS = 'm.title, m.content, m.tags_json';
+const MEMORY_TEXTS = { table: 'mod_memories', text: 'title || char(10) || content || char(10) || tags_json' };
 
 function standingOf(r: StandingRow): MemoryStanding {
   return {
@@ -286,8 +290,6 @@ function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
     ...(r.last_injected_at !== null && r.last_injected_at !== undefined ? { lastInjectedAt: r.last_injected_at } : {}),
     ...(r.last_referenced_at !== null && r.last_referenced_at !== undefined ? { lastReferencedAt: r.last_referenced_at } : {}),
     revision: r.revision || computeContentRevision(r.title, r.content, tags),
-    ...(r.origin_node_id ? { originNodeId: r.origin_node_id } : {}),
-    ...(typeof r.lamport_rev === 'number' && Number.isFinite(r.lamport_rev) ? { lamportRev: r.lamport_rev } : {}),
   };
 }
 
@@ -310,6 +312,8 @@ function isVisibleToSession(
 const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_TERMS = 24;
 const MAX_KEPT_RANKINGS = 8;
+/** So many of the memories to look through are put in order by the decision model. */
+const JUDGED_FOR_REVIEW = 16;
 const MAX_CONSOLIDATION_RUNS = 200;
 /** These hold for what is typed or called in, which is refused beyond them. Nothing that comes in is cut. */
 const MAX_MEMORY_TITLE_CHARS = 512;
@@ -413,6 +417,12 @@ function memoryFilter({ scope, scopeId, visibleSessionId, includeExpired, now }:
   return { sql: clauses.join(' AND '), params };
 }
 
+/** Which memories are meant: those of one place, or what one chat may see. All of them when left out. */
+type MemoriesOf = Pick<Parameters<typeof memoryFilter>[0], 'scope' | 'scopeId' | 'visibleSessionId'>;
+
+const allOf = ({ scope, scopeId, visibleSessionId }: MemoriesOf): EntryFilter =>
+  memoryFilter({ scope, scopeId, visibleSessionId, includeExpired: true, now: 0 });
+
 function nonOwnerWriterOf(record: MemoryRecord): string | undefined {
   return record.writtenBy && record.writtenBy !== 'owner' ? record.writtenBy : undefined;
 }
@@ -460,7 +470,6 @@ function extractBoundedSearchTerms(query: string): string[] {
 
 export class MemoryStore {
   private readonly vectors: EntryVectors;
-  private readonly nodeId: string;
   private readonly writeLarge: (write: () => void) => void;
   /** Called when a memory comes, changes or goes, or when something was looked through or decided. Not when one is used. */
   onListChanged: (() => void) | undefined;
@@ -468,13 +477,14 @@ export class MemoryStore {
   private readonly rankings = new Map<string, readonly RankedHit[]>();
   /** Those of the searches by words. They come with what is typed, and in one map would push out the order a model gave. */
   private readonly rankingsByWords = new Map<string, readonly RankedHit[]>();
+  /** The order of the first memories to look through, as the decision model gave it. */
+  private readonly reviewOrders = new Map<string, readonly string[]>();
   private readonly reads: TableReads;
 
   constructor(
     private readonly db: Database,
     options?: {
       readonly embeddingProvider?: EmbeddingProvider | undefined;
-      readonly nodeId?: string | undefined;
       /** Does one large write, so that nothing else waits for the disk because of it. */
       readonly writeLarge?: ((write: () => void) => void) | undefined;
       /** Does many writes, one small piece of `writes` after the other. */
@@ -483,7 +493,6 @@ export class MemoryStore {
       readonly readApart?: ReadApart | undefined;
     },
   ) {
-    this.nodeId = options?.nodeId?.trim() || 'local';
     this.reads = new TableReads(db, 'mod_memories', options?.readApart);
     this.writeLarge = options?.writeLarge ?? ((write) => write());
     runSchemaMigrations(this.db, 'mod-memory', MOD_MEMORY_MIGRATIONS, {
@@ -593,15 +602,14 @@ export class MemoryStore {
     const writtenBy = input.writtenBy?.trim();
     const revision = computeContentRevision(title, content, tags);
     const updatedAt = Date.now();
-    const lamportRev = scope === 'session' ? 0 : nextMemoryLamportRev(this.db);
 
     const write = (): void => void this.db.query(`
       INSERT INTO mod_memories (
         id, scope, scope_id, title, content, tags_json,
         cls, confidence, review_state, stale_reason, provenance_json, written_by,
-        valid_from, valid_until, revision, origin_node_id, lamport_rev, updated_at
+        valid_from, valid_until, revision, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         scope = excluded.scope,
         scope_id = excluded.scope_id,
@@ -617,8 +625,6 @@ export class MemoryStore {
         valid_from = excluded.valid_from,
         valid_until = excluded.valid_until,
         revision = excluded.revision,
-        origin_node_id = excluded.origin_node_id,
-        lamport_rev = excluded.lamport_rev,
         updated_at = excluded.updated_at
     `).run(
       id,
@@ -636,15 +642,10 @@ export class MemoryStore {
       validFrom,
       validUntil,
       revision,
-      this.nodeId,
-      lamportRev,
       updatedAt,
     );
     if (content.length > LARGE_WRITE_CHARS) this.writeLarge(write);
     else write();
-    if (scope !== 'session') {
-      this.db.query('DELETE FROM mod_memory_tombstones WHERE memory_id = ?').run(id);
-    }
     this.onListChanged?.();
 
     const record = this.get(id)!;
@@ -783,34 +784,38 @@ export class MemoryStore {
         // The index can't answer, so the texts themselves are looked through
       }
     }
-    const lowerTerms = terms.map((t) => t.toLowerCase());
-    const most = lowerTerms.length === 0 && limit !== 'all' ? limit : READ_AT_ONCE;
-    const found: Array<{ readonly memory: MemoryStanding; readonly matched: number }> = [];
-    for (let last: { readonly at: number; readonly row: number } | undefined; ;) {
-      const rows = await this.reads.rows<StandingRow & Partial<TextsRow> & { readonly row: number }>(`
-        SELECT ${STANDING_COLUMNS}, m.rowid AS row${lowerTerms.length > 0 ? `, ${TEXT_COLUMNS}` : ''}
-        FROM mod_memories m
-        WHERE ${where}${last ? ' AND (m.updated_at, m.rowid) < (?, ?)' : ''}
-        ORDER BY m.updated_at DESC, m.rowid DESC
-        LIMIT ?`, [...params, ...(last ? [last.at, last.row] : []), most], signal);
-      const read: number = await doInSteps((function* () {
-        let count = 0;
+    const most = limit === 'all' ? -1 : limit;
+    const lastChangedFirst = `FROM mod_memories m WHERE ${where} ORDER BY m.updated_at DESC, m.rowid DESC`;
+    if (terms.length === 0) {
+      const rows = await this.reads.rows<StandingRow>(`SELECT ${STANDING_COLUMNS} ${lastChangedFirst} LIMIT ?`, [...params, most], signal);
+      return doInSteps((function* () {
+        const inOrder: Array<{ readonly memory: MemoryStanding; readonly score: number }> = [];
         for (const row of rows) {
-          count += 1;
-          last = { at: row.updated_at, row: row.row };
-          const text = `${row.title} ${row.content} ${parseStringArrayJson(row.tags_json).join(' ')}`.toLowerCase();
-          const matched = lowerTerms.filter((t) => text.includes(t)).length;
-          if (matched > 0 || lowerTerms.length === 0) found.push({ memory: standingOf(row), matched });
+          inOrder.push({ memory: standingOf(row), score: 1 / (1 + inOrder.length) });
           yield;
         }
-        return count;
+        return inOrder;
       })(), signal, pace);
-      if (limit !== 'all' || read < most) break;
     }
+    const holding = await this.reads.rowsWithParts(MEMORY_TEXTS, { sql: `SELECT m.rowid AS r ${lastChangedFirst}`, params }, terms, signal);
+    const scores = await doInSteps((function* () {
+      const best = (yield* sortedInSteps(holding, (a, b) => b.held - a.held)).slice(0, limit === 'all' ? undefined : limit);
+      return new Map(best.map(({ r, held }) => [r, held / terms.length]));
+    })(), signal, pace);
+    if (scores.size === 0) return [];
+    const rows = await this.reads.rows<StandingRow & { readonly row: number }>(
+      `SELECT ${STANDING_COLUMNS}, m.rowid AS row FROM mod_memories m WHERE m.rowid IN (SELECT value FROM json_each(?))`, [JSON.stringify([...scores.keys()])], signal,
+    );
     return doInSteps((function* () {
-      if (lowerTerms.length === 0) return found.map(({ memory }, idx) => ({ memory, score: 1 / (1 + idx) }));
-      const inOrder = yield* sortedInSteps(found, (a, b) => b.matched - a.matched || b.memory.updatedAt - a.memory.updatedAt);
-      return inOrder.slice(0, limit === 'all' ? undefined : limit).map(({ memory, matched }) => ({ memory, score: matched / lowerTerms.length }));
+      const found = new Map<number, MemoryStanding>();
+      for (const row of rows) {
+        found.set(row.row, standingOf(row));
+        yield;
+      }
+      return [...scores].flatMap(([row, score]) => {
+        const memory = found.get(row);
+        return memory ? [{ memory, score }] : [];
+      });
     })(), signal, pace);
   }
 
@@ -1033,14 +1038,10 @@ export class MemoryStore {
     `).run();
   }
 
-  /** Deletes a memory with its vectors. What is left is a mark, so that a copy on another machine doesn't bring it back. */
+  /** Deletes a memory with its vectors. */
   private remove(id: string): boolean {
     this.vectors.forget(id);
-    const existing = this.db.query<{ scope: string }, [string]>('SELECT scope FROM mod_memories WHERE id = ?').get(id);
-    if (!existing) return false;
-    this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id);
-    if (existing.scope !== 'session') recordMemoryTombstone(this.db, id, this.nodeId);
-    return true;
+    return this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id).changes > 0;
   }
 
   delete(id: string): boolean {
@@ -1057,35 +1058,26 @@ export class MemoryStore {
     return deleted;
   }
 
-  exportReplicableMemories(
-    sinceLamportRev = 0,
-    options?: ExportReplicableMemoriesOptions,
-  ): MemoryReplicationExportBatch {
-    return exportReplicableMemoriesFromDb(this.db, sinceLamportRev, {
-      defaultOriginNodeId: this.nodeId,
-      ...options,
-    });
+  /** A chat was deleted, and what counted only in that chat goes with it. */
+  deleteOfChat(sessionId: string): void {
+    this.deleteAll(this.db.query<{ id: string }, [string]>("SELECT id FROM mod_memories WHERE scope = 'session' AND scope_id = ?").all(sessionId));
   }
 
-  async ingestReplicatedMemory(
-    entry: ReplicatedMemoryEntry,
-    options?: IngestReplicatedMemoryOptions & { readonly reembed?: boolean | undefined },
-  ): Promise<MemoryReplicationIngestResult> {
-    const res = ingestReplicatedMemoryIntoDb(this.db, entry, options);
-    if (res.applied) this.onListChanged?.();
-    if (res.applied && res.needsReembed && options?.reembed !== false) {
-      const rec = this.get(res.memoryId);
-      if (rec) {
-        await this.indexRecords([rec]).catch(() => {});
-      }
-    }
-    return res;
+  /** The same for the chats that were deleted while nobody listened. */
+  deleteOfDeletedChats(): void {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deleted_sessions'").get()) return;
+    this.deleteAll(this.db.query<{ id: string }, []>(`
+      SELECT id FROM mod_memories
+      WHERE scope = 'session' AND scope_id IN (SELECT id FROM deleted_sessions) AND scope_id NOT IN (SELECT id FROM sessions)`).all());
   }
 
-  ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone, options?: { readonly authenticatedSenderId?: string | undefined }): MemoryReplicationIngestResult {
-    const res = ingestReplicatedTombstoneIntoDb(this.db, tombstone, options);
-    if (res.applied) this.onListChanged?.();
-    return res;
+  private deleteAll(memories: ReadonlyArray<{ readonly id: string }>): void {
+    if (memories.length === 0) return;
+    this.db.transaction(() => {
+      for (const { id } of memories) this.remove(id);
+      this.pruneConsolidationProposals();
+    })();
+    this.onListChanged?.();
   }
 
   recordInjected(ids: readonly string[], now = Date.now()): void {
@@ -1154,13 +1146,15 @@ export class MemoryStore {
   }
 
   /** How many memories wait to be looked through. */
-  toReview(): number {
-    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM mod_memories WHERE ${TO_REVIEW}`).get()?.n ?? 0;
+  toReview(of: MemoriesOf = {}): number {
+    const { sql, params } = allOf(of);
+    return this.db.query<{ n: number }, (string | number | null)[]>(`SELECT COUNT(*) AS n FROM mod_memories m WHERE ${TO_REVIEW} AND ${sql}`).get(...params)?.n ?? 0;
   }
 
-  listToReview(limit = 100, offset = 0): MemoryRecord[] {
-    return this.db.query<RawMemoryRow, [number, number]>(`SELECT * FROM mod_memories WHERE ${TO_REVIEW} ORDER BY ${REVIEW_ORDER} LIMIT ? OFFSET ?`)
-      .all(limit, offset).map(rowToMemoryRecord);
+  listToReview(limit = 100, offset = 0, of: MemoriesOf = {}): MemoryRecord[] {
+    const { sql, params } = allOf(of);
+    return this.db.query<RawMemoryRow, (string | number | null)[]>(`SELECT * FROM mod_memories m WHERE ${TO_REVIEW} AND ${sql} ORDER BY ${REVIEW_ORDER} LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset).map(rowToMemoryRecord);
   }
 
   /** The user looked at it, and it is right. */
@@ -1171,32 +1165,42 @@ export class MemoryStore {
     return this.get(id);
   }
 
-  async reviewQueue(opts?: {
+  /** One page of those to look through, the most urgent first. With a decision model the first ones are in the order it gives them. */
+  async reviewQueue(opts: MemoriesOf & {
     readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<MemoryRecord[]> {
-    if (opts?.signal?.aborted) return [];
-    const rawLimit = opts?.limit !== undefined && Number.isFinite(opts.limit) ? opts.limit : 20;
-    const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
-    const candidateCap = Math.max(limit * 4, 200);
-    const rows = this.db.query<RawMemoryRow, [number]>(`
-      SELECT *
-      FROM mod_memories
-      WHERE ${TO_REVIEW}
-      ORDER BY ${REVIEW_ORDER}
-      LIMIT ?
-    `).all(candidateCap);
-    const candidates = rows.map(rowToMemoryRecord);
-    const port = opts?.judgmentPort;
-    if (!port || candidates.length <= 1) {
-      return candidates.slice(0, limit);
-    }
+  } = {}): Promise<MemoryRecord[]> {
+    if (opts.signal?.aborted) return [];
+    const limit = clampMemoryInt(opts.limit, 20, 1, 100);
+    const offset = clampMemoryInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    const port = opts.judgmentPort;
+    if (!port || offset >= JUDGED_FOR_REVIEW) return this.listToReview(limit, offset, opts);
+    const first = this.listToReview(JUDGED_FOR_REVIEW, 0, opts);
+    const key = JSON.stringify([opts.scope, opts.scopeId, opts.visibleSessionId === undefined ? 'every session' : [opts.visibleSessionId]]);
+    // The pages after the first go on in the order the first one had
+    const known = offset > 0 ? this.reviewOrders.get(key) : undefined;
+    const isKnown = known?.length === first.length && first.every(({ id }) => known.includes(id));
+    const ordered = isKnown
+      ? [...first].sort((a, b) => known.indexOf(a.id) - known.indexOf(b.id))
+      : await this.mostUrgentFirst(first, port, opts.signal);
+    if (opts.signal?.aborted) return [];
+    this.reviewOrders.delete(key);
+    this.reviewOrders.set(key, ordered.map(({ id }) => id));
+    const oldest = this.reviewOrders.keys().next().value;
+    if (this.reviewOrders.size > MAX_KEPT_RANKINGS && oldest !== undefined) this.reviewOrders.delete(oldest);
+    return [...ordered, ...this.listToReview(limit, ordered.length, opts)].slice(offset, offset + limit);
+  }
+
+  /** In the order of the decision model. None when it was stopped. */
+  private async mostUrgentFirst(records: readonly MemoryRecord[], port: JudgmentPort, parentSignal: AbortSignal | undefined): Promise<readonly MemoryRecord[]> {
+    if (records.length <= 1) return records;
     const scored: Array<{ rec: MemoryRecord; priority: number }> = [];
-    for (const rec of candidates.slice(0, 16)) {
-      if (opts.signal?.aborted) return [];
+    for (const rec of records) {
+      if (parentSignal?.aborted) return [];
       try {
-        const run = await withCallLimit(port, CALL_LIMIT_MS, opts.signal, (signal) => memoryReviewPriorityBattery.run(
+        const run = await withCallLimit(port, CALL_LIMIT_MS, parentSignal, (signal) => memoryReviewPriorityBattery.run(
           port,
           {
             record: {
@@ -1208,7 +1212,7 @@ export class MemoryStore {
           },
           { site: 'mod-memory.review-queue', signal },
         ));
-        if (opts.signal?.aborted) return [];
+        if (parentSignal?.aborted) return [];
         const needsReview = run.readings.needs_review;
         run.recordAction(`memory:review-priority:${needsReview.outcome}:${needsReview.verdict}`);
         scored.push({ rec, priority: needsReview.probability });
@@ -1216,9 +1220,8 @@ export class MemoryStore {
         scored.push({ rec, priority: rec.reviewState === 'contradicted' ? 0.9 : 0.5 });
       }
     }
-    if (opts.signal?.aborted) return [];
-    scored.sort((a, b) => b.priority - a.priority);
-    return [...scored.map((s) => s.rec), ...candidates.slice(scored.length)].slice(0, limit);
+    if (parentSignal?.aborted) return [];
+    return scored.sort((a, b) => b.priority - a.priority).map(({ rec }) => rec);
   }
 
   /** Memories that nobody changed for 90 days, and those that were given to the agent five times or more and never used. */
@@ -1250,7 +1253,7 @@ export class MemoryStore {
     readonly now?: number | undefined;
   }): Generator<void, {
     readonly receipt: MemoryConsolidationReceipt;
-    readonly proposals: readonly MemoryConsolidationProposal[];
+    readonly proposals: readonly FoundProposal[];
     readonly now: number;
   }> {
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
@@ -1280,7 +1283,7 @@ export class MemoryStore {
       yield;
     }
 
-    const proposals: MemoryConsolidationProposal[] = [];
+    const proposals: FoundProposal[] = [];
 
     const seenPairs = new Set<string>();
     for (const ids of byTitle.values()) {
@@ -1303,6 +1306,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary,
           createdAt: now,
+          fingerprint: fingerprintOf(primary, secondary),
         });
       }
     }
@@ -1326,6 +1330,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary: `"${primary.title}" and "${secondary.title}" say the same, word for word`,
           createdAt: now,
+          fingerprint: fingerprintOf(primary, secondary),
         });
       }
     }
@@ -1349,8 +1354,7 @@ export class MemoryStore {
       createdAt: now,
       scope: opts?.scope ?? 'all',
       scanned: orderById.size,
-      merged: 0,
-      archived: 0,
+      outOfDate: 0,
       proposalsCreated: proposals.length,
     };
 
@@ -1390,8 +1394,7 @@ export class MemoryStore {
           createdAt: now,
           scope: opts?.scope ?? 'all',
           scanned: 0,
-          merged: 0,
-          archived: 0,
+          outOfDate: 0,
           proposalsCreated: 0,
         },
         proposals: [],
@@ -1401,7 +1404,7 @@ export class MemoryStore {
     let step = steps.next();
     for (; !step.done; step = steps.next()) await nextTurn();
     const base = step.value;
-    const proposals: MemoryConsolidationProposal[] = [...base.proposals];
+    const proposals: FoundProposal[] = [...base.proposals];
     let receipt = base.receipt;
     let comparison: Comparison | undefined;
     let spaceId = '';
@@ -1437,6 +1440,7 @@ export class MemoryStore {
           secondaryId: secondary.id,
           summary: `"${item.title}" and "${other.title}" mean the same`,
           createdAt: now,
+          fingerprint: fingerprintOf(item, other),
         });
       }
       problem = comparison.problem ?? problem;
@@ -1463,15 +1467,13 @@ export class MemoryStore {
   }
 
   private computePairFingerprint(idA: string, idB: string): string | null {
-    const [firstId, secondId] = idA <= idB ? [idA, idB] : [idB, idA];
-    const first = this.versionOf(firstId);
-    const second = this.versionOf(secondId);
-    if (!first || !second) return null;
-    return `${firstId}:${first.revision}|${secondId}:${second.revision}`;
+    const a = this.versionOf(idA);
+    const b = this.versionOf(idB);
+    return a && b ? fingerprintOf({ id: idA, revision: a.revision }, { id: idB, revision: b.revision }) : null;
   }
 
   private computeConsolidationPlan(
-    proposals: readonly MemoryConsolidationProposal[],
+    proposals: readonly FoundProposal[],
     staleOptions?: {
       readonly scope?: 'global' | 'project' | 'session' | undefined;
       readonly now: number;
@@ -1480,7 +1482,9 @@ export class MemoryStore {
     readonly staleTargets: readonly { readonly id: string; readonly reason: string }[];
     readonly freshProposals: readonly MemoryConsolidationProposal[];
   } {
-    const staleTargets = !staleOptions ? [] : this.listStale(staleOptions.scope, staleOptions.now)
+    const stale = staleOptions ? this.listStale(staleOptions.scope, staleOptions.now) : [];
+    const staleIds = new Set(stale.map(({ id }) => id));
+    const staleTargets = stale
       .filter(({ isMarked }) => !isMarked)
       .map(({ id, isUnused }) => ({ id, reason: isUnused ? NEVER_USED : 'Inactive >90 days' }));
 
@@ -1522,14 +1526,16 @@ export class MemoryStore {
       if (!primary) return false;
       const secondary = p.secondaryId !== undefined ? this.versionOf(p.secondaryId) : undefined;
       if (p.secondaryId !== undefined && !secondary) return false;
+      if (p.kind === 'stale' && staleOptions && !staleIds.has(p.primaryId)) return false;
 
       const key = canonicalProposalKey(p.kind, p.primaryId, p.secondaryId);
       if (pendingKeys.has(key)) return false;
       if (p.secondaryId && secondary) {
+        const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
+        if (currentFingerprint !== p.fingerprint) return false;
         const kept = latestKeptByKey.get(key);
         if (kept) {
           const timestampsUnchanged = primary.updated_at <= kept.watermark && secondary.updated_at <= kept.watermark;
-          const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
           const revisionsUnchanged = kept.fingerprint === null || currentFingerprint === kept.fingerprint;
           if (timestampsUnchanged && revisionsUnchanged) {
             return false;
@@ -1538,14 +1544,14 @@ export class MemoryStore {
       }
       pendingKeys.add(key);
       return true;
-    });
+    }).map(({ fingerprint: _, ...proposal }) => proposal);
 
     return { staleTargets, freshProposals };
   }
 
   private persistConsolidation(
     receipt: MemoryConsolidationReceipt,
-    proposals: readonly MemoryConsolidationProposal[],
+    proposals: readonly FoundProposal[],
     dryRun?: boolean,
     staleOptions?: {
       readonly scope?: 'global' | 'project' | 'session' | undefined;
@@ -1562,7 +1568,7 @@ export class MemoryStore {
       return {
         receipt: {
           ...receipt,
-          archived: receipt.archived + plan.staleTargets.length,
+          outOfDate: plan.staleTargets.length,
           proposalsCreated: plan.freshProposals.length,
         },
         proposals: plan.freshProposals,
@@ -1570,29 +1576,28 @@ export class MemoryStore {
     }
     const runTx = this.db.transaction(() => {
       const plan = this.computeConsolidationPlan(proposals, staleOptions);
-      let markedStale = receipt.archived;
+      let outOfDate = 0;
       for (const target of plan.staleTargets) {
         const res = this.db.query(
           "UPDATE mod_memories SET review_state = 'stale', stale_reason = ? WHERE id = ? AND review_state != 'stale'",
         ).run(target.reason, target.id);
-        if (res.changes > 0) markedStale += 1;
+        if (res.changes > 0) outOfDate += 1;
       }
 
       const freshProposals = plan.freshProposals;
       const persistedReceipt: MemoryConsolidationReceipt = {
         ...receipt,
-        archived: markedStale,
+        outOfDate,
         proposalsCreated: freshProposals.length,
       };
       this.db.query(
-        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, merged, archived, proposals_created, compared, to_compare, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, out_of_date, proposals_created, compared, to_compare, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(
         persistedReceipt.id,
         persistedReceipt.createdAt,
         persistedReceipt.scope,
         persistedReceipt.scanned,
-        persistedReceipt.merged,
-        persistedReceipt.archived,
+        persistedReceipt.outOfDate,
         persistedReceipt.proposalsCreated,
         persistedReceipt.compared ?? null,
         persistedReceipt.toCompare ?? null,
@@ -1630,7 +1635,7 @@ export class MemoryStore {
   } {
     const runRows = this.db.query<
       {
-        id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number;
+        id: string; created_at: number; scope: string; scanned: number; out_of_date: number; proposals_created: number;
         compared: number | null; to_compare: number | null; problem: string | null;
       },
       [number, number]
@@ -1650,8 +1655,7 @@ export class MemoryStore {
         createdAt: r.created_at,
         scope: r.scope,
         scanned: r.scanned,
-        merged: r.merged,
-        archived: r.archived,
+        outOfDate: r.out_of_date,
         proposalsCreated: r.proposals_created,
         ...(r.compared === null ? {} : { compared: r.compared }),
         ...(r.to_compare === null ? {} : { toCompare: r.to_compare }),
@@ -1689,21 +1693,19 @@ export class MemoryStore {
         { id: string; kind: string; primary_id: string; secondary_id: string | null; status: string },
         [string]
       >('SELECT id, kind, primary_id, secondary_id, status FROM mod_memory_consolidation_proposals WHERE id = ?').get(proposalId);
-      if (!prop) throw new Error(`Consolidation proposal not found: ${proposalId}`);
-      if (prop.status !== 'pending') {
-        throw new Error(`Consolidation proposal "${proposalId}" is already ${prop.status}`);
-      }
+      if (!prop) throw new SuggestionGoneError(false);
+      if (prop.status !== 'pending') throw new SuggestionGoneError(true);
+      const now = Date.now();
+      // Written down before the memories change, as that takes back what still waits about them
+      const decide = (status: 'merged' | 'deleted', goneId: string): void => void this.db.query(
+        "UPDATE mod_memory_consolidation_proposals SET status = ?, decided_at = ? WHERE status = 'pending' AND (id = ? OR primary_id = ? OR secondary_id = ?)",
+      ).run(status, now, proposalId, goneId, goneId);
       if (action === 'merge') {
-        if (!prop.secondary_id) {
-          throw new Error(`Consolidation proposal "${proposalId}" has no secondary record to merge`);
-        }
+        if (!prop.secondary_id) throw new Error('This suggestion is about one memory, so there is nothing to merge.');
         const primary = this.get(prop.primary_id);
         const secondary = this.get(prop.secondary_id);
-        if (!primary || !secondary) {
-          throw new Error(
-            `Cannot merge consolidation proposal "${proposalId}": referenced memory record no longer exists`,
-          );
-        }
+        if (!primary || !secondary) throw new SuggestionGoneError(false);
+        decide('merged', secondary.id);
         // The merged memory has the title of the first; the title of the second stays in the text
         const mergedContent = [
           primary.content,
@@ -1731,26 +1733,16 @@ export class MemoryStore {
           ...(primary.validUntil !== undefined ? { validUntil: primary.validUntil } : {}),
         });
         this.remove(secondary.id);
-        const now = Date.now();
-        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE id = ?").run(now, proposalId);
-        this.db.query(
-          "UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-        ).run(now, prop.secondary_id, prop.secondary_id);
         this.pruneConsolidationProposals();
         return { ok: true, status: 'merged' };
       }
       if (action === 'delete') {
         const deletedId = this.deletedByProposal(prop);
+        decide('deleted', deletedId);
         this.remove(deletedId);
-        const now = Date.now();
-        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE id = ?").run(now, proposalId);
-        this.db.query(
-          "UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-        ).run(now, deletedId, deletedId);
         this.pruneConsolidationProposals();
         return { ok: true, status: 'deleted' };
       }
-      const now = Date.now();
       const keptFingerprint = prop.secondary_id
         ? this.computePairFingerprint(prop.primary_id, prop.secondary_id)
         : null;
@@ -1783,6 +1775,8 @@ export function createMemoryModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
     readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
+    /** The agent of this chat has looked up these memories. */
+    readonly onFound?: ((sessionId: string, found: { readonly memories: readonly Pick<MemoryRecord, 'id' | 'title' | 'scope'>[] }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
@@ -1798,6 +1792,7 @@ export function createMemoryModule(
   let disposed = false;
   let generation = 0;
   let disposeController: AbortController | null = null;
+  let stopListening: (() => void) | undefined;
 
   const getStore = (): MemoryStore => {
     if (!store) {
@@ -1840,7 +1835,6 @@ export function createMemoryModule(
       storageNs?.registerOwnedTables([
         'mod_memories', 'mod_memory_consolidation_runs', 'mod_memory_consolidation_proposals',
         'mod_memory_vectors', 'mod_memory_meta', 'mod_memories_fts', 'mod_memory_vec0',
-        'mod_memory_tombstones',
       ]);
       disposed = false;
       generation += 1;
@@ -1852,6 +1846,11 @@ export function createMemoryModule(
       usageTracker?.dispose();
       const s = getStore();
       s.onListChanged = () => ctx.listChanged?.('memory');
+      s.deleteOfDeletedChats();
+      stopListening?.();
+      stopListening = ctx.subscribeEvents?.(({ event }) => {
+        if (event.type === 'session.deleted') s.deleteOfChat(event.sessionId);
+      }, { domains: ['session'] });
       const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
       const untilStopped = (call: RpcCall | undefined): AbortSignal =>
         call ? AbortSignal.any([activeDisposeController.signal, call.signal]) : activeDisposeController.signal;
@@ -2240,11 +2239,15 @@ export function createMemoryModule(
             if (!trimmedSessionId) return;
             options?.onUntrustedRead?.({ sessionId: trimmedSessionId, origin: `memory:${writer}`, content: `${record.title}: ${record.content}` });
           };
+          const tellFound = (records: readonly MemoryRecord[]): void => {
+            if (trimmedSessionId) options?.onFound?.(trimmedSessionId, { memories: records.map(({ id, title, scope }) => ({ id, title, scope })) });
+          };
           const offset = parsed.offset ?? 0;
           const id = parsed.id?.trim();
           if (id) {
             const record = activeStore.get(id);
             if (!record || !isVisible(record)) return { output: `There is no memory with the id ${id}.`, isError: true };
+            tellFound([record]);
             const writer = nonOwnerWriterOf(record);
             const room = Math.max(MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, MAX_MEMORY_SEARCH_TOOL_OUTPUT_CHARS - MEMORY_SEARCH_TOOL_FRAME_CHARS - record.title.length);
             if (!writer) return { output: `[${record.id} | ${record.cls}] ${record.title}\n${textPiece(record.content, offset, room)}`, detail: record.title };
@@ -2253,19 +2256,17 @@ export function createMemoryModule(
             const safeContent = textPiece(sanitizeUntrustedToolText(record.content), offset, room);
             return { output: untrustedMemoryBlock(`${untrustedMemoryTag(record, writer)} ${safeTitle}: ${safeContent}`), detail: safeTitle };
           }
-          const reviewed = parsed.toReview
-            ? (await activeStore.reviewQueue({ limit: 100, judgmentPort: options?.judgmentPort?.(), signal: activeDisposeController.signal })).filter(isVisible)
-            : undefined;
-          const { hits: rawHits, total }: { readonly hits: ReadonlyArray<Pick<MemorySearchHit, 'record' | 'closestPiece'> & { readonly retrievalMode: string }>; readonly total: number } = reviewed ? {
-            hits: reviewed.slice(offset, offset + (parsed.limit ?? 10)).map((record) => ({ record, retrievalMode: record.toReview ?? 'reviewed' })),
-            total: reviewed.length,
-          } : await activeStore.searchPage(parsed.query ?? '', {
+          const page = {
+            ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
             limit: parsed.limit ?? 10,
             offset,
-            ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
             judgmentPort: options?.judgmentPort?.(),
             signal: activeDisposeController.signal,
-          });
+          };
+          const { hits: rawHits, total }: { readonly hits: ReadonlyArray<Pick<MemorySearchHit, 'record' | 'closestPiece'> & { readonly retrievalMode: string }>; readonly total: number } = parsed.toReview ? {
+            hits: (await activeStore.reviewQueue(page)).map((record) => ({ record, retrievalMode: record.toReview ?? 'reviewed' })),
+            total: activeStore.toReview(page),
+          } : await activeStore.searchPage(parsed.query ?? '', page);
           if (!isActive()) {
             throw new Error(SWITCHED_OFF);
           }
@@ -2305,8 +2306,9 @@ export function createMemoryModule(
               if (!add(trustedLines, `- [${record.id} | ${record.cls} | ${retrievalMode}] ${title}: ${content}`)) break;
             }
           }
+          tellFound(hits.slice(0, shown).map(({ record }) => record));
           const next = offset + shown;
-          const place = `Memories ${offset + 1}-${next} of ${total}, ${reviewed ? 'most urgent' : 'best match'} first.`;
+          const place = `Memories ${offset + 1}-${next} of ${total}, ${parsed.toReview ? 'most urgent' : 'best match'} first.`;
           const parts = [next < total ? `${place} The next ones: offset ${next}.` : place];
           if (trustedLines.length > 0) parts.push(trustedLines.join('\n'));
           if (untrustedLines.length > 0) parts.push(untrustedMemoryBlock(untrustedLines.join('\n')));
@@ -2322,6 +2324,8 @@ export function createMemoryModule(
       generation += 1;
       disposeController?.abort(new Error(SWITCHED_OFF));
       disposeController = null;
+      stopListening?.();
+      stopListening = undefined;
       scheduler?.stop();
       scheduler = null;
       usageTracker?.dispose();

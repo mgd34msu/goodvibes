@@ -193,9 +193,7 @@ CREATE TABLE IF NOT EXISTS mod_memories (
   referenced_count INTEGER NOT NULL DEFAULT 0,
   last_injected_at INTEGER,
   last_referenced_at INTEGER,
-  revision TEXT NOT NULL DEFAULT '',
-  origin_node_id TEXT,
-  lamport_rev INTEGER NOT NULL DEFAULT 0
+  revision TEXT NOT NULL DEFAULT ''
 );
 `;
 

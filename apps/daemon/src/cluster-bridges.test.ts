@@ -10,7 +10,6 @@ import {
   ClusterService,
   FakeClusterClock,
   MemoryClusterMesh,
-  MemoryReplicationBridge,
   SessionReplicationManager,
   settingsInParts,
   assertNoRawSecretInReplica,
@@ -176,10 +175,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         live: {
           daemonStopped: false,
           ciWatchService: null,
-          ownerProfileStore: null,
           optInRuntimes: {
             remoteAccess: null,
-            memory: null,
             workflows: null,
             knowledge: null,
             skills: null,
@@ -192,7 +189,6 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
               ClusterJobLeaseManager,
               computeEffectiveSessionPermissionMode,
               getWorkerAuthToken,
-              MemoryReplicationBridge,
               sendMeshExecutionFrame,
               SessionReplicationManager,
               settingsInParts,
@@ -376,10 +372,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       live: {
         daemonStopped: false,
         ciWatchService: null,
-        ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,
-          memory: null,
           workflows: null,
           knowledge: null,
           skills: null,
@@ -392,7 +386,6 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
             ClusterJobLeaseManager,
             computeEffectiveSessionPermissionMode,
             getWorkerAuthToken,
-            MemoryReplicationBridge,
             sendMeshExecutionFrame,
             SessionReplicationManager,
             settingsInParts,
@@ -654,10 +647,8 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       live: {
         daemonStopped: false,
         ciWatchService: null,
-        ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,
-          memory: null,
           workflows: null,
           knowledge: null,
           skills: null,
@@ -670,7 +661,6 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
             ClusterJobLeaseManager,
             computeEffectiveSessionPermissionMode,
             getWorkerAuthToken,
-            MemoryReplicationBridge,
             sendMeshExecutionFrame,
             SessionReplicationManager,
             settingsInParts,

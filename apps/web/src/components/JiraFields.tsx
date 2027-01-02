@@ -1,4 +1,4 @@
-/** What else a new issue on Jira holds: what Jira needs there, and what the person wants to add. */
+/** What else a new issue on Jira or a new status of one holds: what Jira needs there, and what the person wants to add. */
 import {
   jiraFieldHelp,
   jiraFieldsShown,
@@ -45,9 +45,13 @@ function Choices({ field, label, value, onValue }: {
   );
 }
 
-function OneField({ field, entered, onValue }: { readonly field: JiraIssueField; readonly entered: string; readonly onValue: (value: string) => void }) {
-  const { kind, isRequired, options = [] } = field;
-  const label = isRequired ? field.name : `${field.name} (optional)`;
+function OneField({ field, label, entered, onValue }: {
+  readonly field: JiraIssueField;
+  readonly label: string;
+  readonly entered: string;
+  readonly onValue: (value: string) => void;
+}) {
+  const { kind, options = [] } = field;
   if (kind === 'choices') return <Choices field={field} label={label} value={jiraValueOf(field, entered)} onValue={onValue} />;
   if (kind === 'choice') {
     return (
@@ -82,8 +86,10 @@ function OneField({ field, entered, onValue }: { readonly field: JiraIssueField;
   );
 }
 
-export function JiraFields({ fields, values, added, onValue, onAdd }: {
+export function JiraFields({ fields, isForStatus = false, values, added, onValue, onAdd }: {
   readonly fields: readonly JiraIssueField[];
+  /** What Jira doesn't say it needs only stands there once it needs more than it said. */
+  readonly isForStatus?: boolean | undefined;
   readonly values: JiraFieldValues;
   /** The IDs of those the person took in. */
   readonly added: readonly string[];
@@ -93,9 +99,17 @@ export function JiraFields({ fields, values, added, onValue, onAdd }: {
   const { shown, others } = jiraFieldsShown(fields, values, added);
   return (
     <>
-      {shown.map((field) => <OneField key={field.id} field={field} entered={values[field.id] ?? ''} onValue={(value) => onValue(field.id, value)} />)}
+      {shown.map((field) => (
+        <OneField
+          key={field.id}
+          field={field}
+          label={field.isRequired || isForStatus ? field.name : `${field.name} (optional)`}
+          entered={values[field.id] ?? ''}
+          onValue={(value) => onValue(field.id, value)}
+        />
+      ))}
       {others.length > 0 && (
-        <select className="gv-select" style={{ maxWidth: '100%', alignSelf: 'flex-start' }} aria-label="Fill in another field of the new issue" value="" onChange={(event) => onAdd(event.target.value)}>
+        <select className="gv-select" style={{ maxWidth: '100%', alignSelf: 'flex-start' }} aria-label="Fill in another field" value="" onChange={(event) => onAdd(event.target.value)}>
           <option value="">Another field…</option>
           {others.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>

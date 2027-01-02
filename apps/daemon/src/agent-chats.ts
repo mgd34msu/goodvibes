@@ -19,7 +19,7 @@ import { isRestrictedDevicePrincipal } from './principal-isolation.ts';
 
 /** What an app does in a chat that it has open. */
 const IN_CHAT: ReadonlySet<string> = new Set([
-  'autonomy.get', 'autonomy.set', 'compaction.restore', 'compaction.snapshots', 'exposure.clear', 'exposure.list',
+  'agents.bringIn', 'autonomy.get', 'autonomy.set', 'compaction.restore', 'compaction.snapshots', 'exposure.clear', 'exposure.list',
   'git.checkpoint.create', 'git.checkpoint.restore', 'knowledge.turnInjections', 'mcp.apps.callTool', 'mcp.apps.ofCall',
   'mcp.apps.readResource', 'mcp.apps.updateModelContext', 'memory.turnInjections', 'permissions.rules.add', 'permissions.setMode',
   'queue.delete', 'queue.edit', 'session.addFile', 'session.agentRuns', 'session.attachedPdf', 'session.attachedPicture',

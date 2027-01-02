@@ -360,14 +360,14 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       // Rollback updateEntry -> must write pre-rollback safety entry BEFORE restoring v1Body in draft state
       const rb = reg.rollbackSkill(updateEntry.entryId, { actor: 'operator', reason: 'v2 regression' });
       expect(rb.rolledBackEntryId).toBe(updateEntry.entryId);
-      expect(rb.preRollbackEntry.action).toBe('pre-rollback');
-      expect(rb.preRollbackEntry.prevSha256).toBe(updateEntry.nextSha256);
-      expect(rb.preRollbackEntry.nextSha256).toBe(updateEntry.nextSha256);
-      expect(rb.rollbackEntry.action).toBe('rollback');
-      expect(rb.rollbackEntry.seq).toBeGreaterThan(rb.preRollbackEntry.seq);
-      expect(rb.rollbackEntry.prevSha256).toBe(updateEntry.nextSha256);
-      expect(rb.rollbackEntry.nextSha256).toBe(createEntry.nextSha256);
-      expect(rb.rollbackEntry.rollbackOfEntryId).toBe(updateEntry.entryId);
+      expect(rb.preRollbackEntry?.action).toBe('pre-rollback');
+      expect(rb.preRollbackEntry?.prevSha256).toBe(updateEntry.nextSha256);
+      expect(rb.preRollbackEntry?.nextSha256).toBe(updateEntry.nextSha256);
+      expect(rb.rollbackEntry?.action).toBe('rollback');
+      expect(rb.rollbackEntry?.seq).toBeGreaterThan(rb.preRollbackEntry!.seq);
+      expect(rb.rollbackEntry?.prevSha256).toBe(updateEntry.nextSha256);
+      expect(rb.rollbackEntry?.nextSha256).toBe(createEntry.nextSha256);
+      expect(rb.rollbackEntry?.rollbackOfEntryId).toBe(updateEntry.entryId);
       expect(rb.skill?.reviewState).toBe('draft');
       expect(rb.skill?.description).toBe('Ops v1');
 

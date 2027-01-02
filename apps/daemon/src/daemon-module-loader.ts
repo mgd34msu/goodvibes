@@ -116,7 +116,7 @@ import { createPurchaseHost } from './purchase-host.ts';
 import { isRemoteAccessOn } from './remote-access-state.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
-import { registerAgentModelRpcs } from './rpc-agent-models.ts';
+import { registerAgentCopyRpcs, registerAgentModelRpcs } from './rpc-agent-models.ts';
 import { registerAllowedOriginRpcs } from './rpc-allowed-origins.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
@@ -864,12 +864,16 @@ export function populateOptInCatalog(deps: {
     },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
-      daemonCtx.clusterBridges?.onMemoryReady(h);
       if (h) ensurePersistentTurnInjectionHistory();
     },
     onKnowledgeReady: (st) => {
       live.knowledgeStore = st;
       if (st) ensurePersistentTurnInjectionHistory();
+    },
+    onFound: (sessionId, found) => {
+      const turnId = sink.getSession(sessionId)?.activeTurnId;
+      // It only says what stood behind a reply, so a search doesn't fail because of it
+      if (turnId) void daemonCtx.getTurnInjectionHistory().then((history) => history.addFound(sessionId, turnId, found)).catch(() => {});
     },
     isIdle: isDaemonIdle,
     onObserveReady: (svc) => { live.observeService = svc; },
@@ -1160,7 +1164,7 @@ export function populateOptInCatalog(deps: {
     onConsolidationReceipt: (_receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
-        title: 'Memories put in order',
+        title: 'Memories looked through',
         body: formatted,
         about: 'memories',
         requiredAnyScopes: ['admin'],
@@ -1336,6 +1340,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerAgentModelRpcs(monitoredCtx, daemonCtx);
+      registerAgentCopyRpcs(monitoredCtx, daemonCtx);
       registerDecisionModelRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);

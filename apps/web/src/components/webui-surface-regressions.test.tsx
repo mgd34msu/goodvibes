@@ -1513,7 +1513,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
 
       // LibraryView skill preview close button aria-label
       await act(async () => {
-        root.render(<LibraryView client={client} state={EMPTY_STATE} activeCwd="/tmp/repo" onInsertPrompt={noop} onNotify={noop} />);
+        root.render(<LibraryView client={client} state={EMPTY_STATE} activeCwd="/tmp/repo" onSendToChat={noop} onPutInChat={noop} onNotify={noop} />);
         await flushMicrotasks();
       });
       await act(async () => {
@@ -1611,7 +1611,8 @@ describe('Skills in the library', () => {
             client={client}
             state={EMPTY_STATE}
             activeCwd="/tmp/repo"
-            onInsertPrompt={noop}
+            onSendToChat={noop}
+            onPutInChat={noop}
             onNotify={(msg, tone) => notifications.push({ msg, tone })}
           />,
         );

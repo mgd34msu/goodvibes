@@ -6,6 +6,8 @@ import {
   loadOwnerNotes,
   NOTE_ABOUT,
   NOTE_TOLD,
+  noteTold,
+  noteToldChoices,
   otherClockText,
   OWNER_DETAILS_TOLD,
   OWNER_MODULE,
@@ -40,7 +42,6 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const NEW_NOTE: OwnerNoteDraft = { section: 'preferences', text: '', disclosure: 'auto' };
 const KINDS = Object.keys(NOTE_ABOUT) as readonly NoteAbout[];
-const TOLD = Object.keys(NOTE_TOLD) as ReadonlyArray<OwnerNoteDraft['disclosure']>;
 /** More than fits into a row of the widest window. */
 const ROW_CHARS = 200;
 /** So much of a note tells which one is about to be deleted. */
@@ -127,7 +128,8 @@ class AboutYouScreen extends PagesScreen<Page> {
       case 'told': return {
         title: 'Tell the agent',
         lines: [{ text: 'What the agent is told goes along with every message.' }],
-        rows: TOLD.map((disclosure) => this.choice(disclosure, NOTE_TOLD[disclosure], disclosure === this.draft.disclosure, { disclosure })),
+        rows: noteToldChoices(this.draft.section)
+          .map((disclosure) => this.choice(disclosure, NOTE_TOLD[disclosure], disclosure === noteTold(this.draft), { disclosure })),
       };
       case 'note': return {
         title: 'Note about you',
@@ -222,20 +224,14 @@ class AboutYouScreen extends PagesScreen<Page> {
   }
 
   private newView(): View {
-    const { section, text, disclosure } = this.draft;
-    const isAddress = section === 'addresses';
+    const { section, text } = this.draft;
     return {
       title: 'New note',
       lines: [],
       rows: [
         this.field({ id: 'text', label: 'Note', value: text, help: 'Something about you.', isLong: true }, (typed) => { this.draft = { ...this.draft, text: typed }; }),
         { id: 'kind', label: 'About', detail: NOTE_ABOUT[section], run: () => this.open({ at: 'kind' }) },
-        {
-          id: 'told',
-          label: 'Tell the agent',
-          detail: isAddress ? `${NOTE_TOLD.closed}, as it is an address` : NOTE_TOLD[disclosure],
-          ...(isAddress ? {} : { run: () => this.open({ at: 'told' }) }),
-        },
+        { id: 'told', label: 'Tell the agent', detail: NOTE_TOLD[noteTold(this.draft)], run: () => this.open({ at: 'told' }) },
         ...(text.trim() ? [{ id: 'save', label: 'Save it', decides: true, run: () => this.save() }] : []),
       ],
     };

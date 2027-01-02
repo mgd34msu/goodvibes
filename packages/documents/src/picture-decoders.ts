@@ -1,7 +1,7 @@
 /** Reads the pictures `Bun.Image` does not read on every system. Loaded only by the worker that does it. */
 import avifWasm from '@jsquash/avif/codec/dec/avif_dec.wasm' with { type: 'file' };
 import heifWasm from 'libheif-js/libheif-wasm/libheif.wasm' with { type: 'file' };
-import { whatAvifSays, type AvifPieces, type AvifSaid } from './avif-file.ts';
+import { whatAvifSays, type AvifPieces, type AvifSaid, type PicturePart } from './avif-file.ts';
 import { heicPixels } from './heif.ts';
 import { partOfProgram } from './packed-files.ts';
 import type { Picture, PicturePage } from './pictures.ts';
@@ -129,26 +129,41 @@ async function heic(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
   return [await pictureOf(heicPixels(await start({ wasmBinary: await partOfProgram(heifWasm) }), bytes, maxSide), maxSide, true)];
 }
 
-/** Reads a large AVIF, which is made of pieces, one row of them after the other. */
-async function avifOfPieces({ width, height, pieces }: AvifSaid & { readonly pieces: AvifPieces }, decode: (file: Uint8Array) => Promise<Pixels>, maxSide: number): Promise<Pixels> {
-  const { columns, rows, pieceWidth, pieceHeight } = pieces;
+const wholeOf = ({ width, height }: Pick<Pixels, 'width' | 'height'>): PicturePart => ({ left: 0, top: 0, width, height });
+
+/** Reads what is to be seen of a large AVIF, which is made of pieces, one row of them after the other. */
+async function avifOfPieces(said: AvifSaid & { readonly pieces: AvifPieces }, decode: (file: Uint8Array) => Promise<Pixels>, maxSide: number): Promise<Pixels> {
+  const { columns, pieceWidth, pieceHeight, file } = said.pieces;
+  const { left, top, width, height } = said.cropped ?? wholeOf(said);
+  const [right, bottom] = [left + width, top + height];
   const kept = new KeptPixels(width, height, { maxSide, otherBytes: pieceWidth * pieceHeight * AVIF_BYTES + width * pieceHeight * 4 });
-  for (let row = 0; row < rows && row * pieceHeight < height; row += 1) {
-    const count = Math.min(pieceHeight, height - row * pieceHeight);
-    const lines = kept.next(count);
-    for (let column = 0; column < columns && column * pieceWidth < width; column += 1) {
-      const piece = await decode(pieces.file(row * columns + column));
+  for (let row = Math.floor(top / pieceHeight); row * pieceHeight < bottom; row += 1) {
+    const above = row * pieceHeight;
+    const [first, end] = [Math.max(top, above), Math.min(bottom, above + pieceHeight)];
+    const lines = kept.next(end - first);
+    for (let column = Math.floor(left / pieceWidth); column * pieceWidth < right; column += 1) {
+      const piece = await decode(file(row * columns + column));
       if (piece.width !== pieceWidth || piece.height !== pieceHeight) throw new UnreadablePicture('It is damaged.');
-      const left = column * pieceWidth;
-      const size = Math.min(pieceWidth, width - left) * 4;
-      for (let line = 0; line < count; line += 1) {
-        const from = line * pieceWidth * 4;
-        lines.set(piece.rgba.subarray(from, from + size), (line * width + left) * 4);
+      const before = column * pieceWidth;
+      const from = Math.max(left, before);
+      const size = (Math.min(right, before + pieceWidth) - from) * 4;
+      for (let y = first; y < end; y += 1) {
+        const at = ((y - above) * pieceWidth + from - before) * 4;
+        lines.set(piece.rgba.subarray(at, at + size), ((y - first) * width + from - left) * 4);
       }
     }
     kept.add(lines);
   }
   return kept.pixels;
+}
+
+function partOf(all: Pixels, { left, top, width, height }: PicturePart): Pixels {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    const at = ((top + y) * all.width + left) * 4;
+    rgba.set(all.rgba.subarray(at, at + width * 4), y * width * 4);
+  }
+  return { width, height, rgba };
 }
 
 async function avif(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
@@ -168,7 +183,8 @@ async function avif(bytes: Uint8Array, maxSide: number): Promise<Picture[]> {
     if (said.width * said.height <= MOST_IN_ONE_PIECE) throw err;
     throw new UnreadablePicture(`It has ${said.width.toLocaleString('en-US')} x ${said.height.toLocaleString('en-US')} pixels in one piece, more than can be read of an AVIF.`, { cause: err });
   });
-  return [await pictureOf(keptOf(whole, { maxSide }), maxSide, true, said.orientation)];
+  const seen = said.cropped && whole.width === said.width && whole.height === said.height ? partOf(whole, said.cropped) : whole;
+  return [await pictureOf(keptOf(seen, { maxSide }), maxSide, true, said.orientation)];
 }
 
 const reasonOf = (err: unknown): string => (err instanceof UnreadablePicture ? err.message : 'It is damaged.');

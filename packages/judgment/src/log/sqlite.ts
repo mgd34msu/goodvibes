@@ -259,17 +259,6 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
     return id;
   }
 
-  recordWithNotes(entry: NewDecisionEntry, notes: readonly DecisionNote[]): DecisionId {
-    const id = Bun.randomUUIDv7() as DecisionId;
-    const stored = splitQuestions(entry);
-    this.#synced.transaction(() => {
-      this.#insertQuestions.run({ hash: stored.hash, questions: stored.questions });
-      this.#insert.run(toParams(id, stored));
-      for (const note of notes) this.#note(id, note);
-    }).immediate();
-    return id;
-  }
-
   attach(id: string, note: DecisionNote): void {
     this.flushNotes();
     this.#note(id, note);

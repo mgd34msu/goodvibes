@@ -1,7 +1,7 @@
 {
   "name": "@goodvibes/judgment",
   "version": "4.7.1",
-  "description": "The level 0 Jev foundation: judgment port, typed readings, batteries, patterns, compound patterns, decision log and calibration.",
+  "description": "How GoodVibes asks a decision model: judgment port, typed readings, batteries, decision log and calibration.",
   "keywords": [
     "goodvibes",
     "judgment",
@@ -35,11 +35,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./decisions": {
-      "bun": "./src/decisions.ts",
-      "types": "./dist/decisions.d.ts",
-      "import": "./dist/decisions.js"
-    },
     "./testing": {
       "bun": "./src/testing/index.ts",
       "types": "./dist/testing/index.d.ts",
@@ -51,10 +46,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "bun ../../scripts/test.ts test",
-    "probe": "bun run scripts/probe.ts",
-    "proof": "bun run scripts/proof.ts",
-    "calibrate": "bun run scripts/calibrate.ts"
+    "test": "bun ../../scripts/test.ts test"
   },
   "dependencies": {
     "@goodvibes/sandbox": "workspace:*"

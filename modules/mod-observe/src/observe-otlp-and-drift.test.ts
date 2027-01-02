@@ -1,14 +1,13 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { homedir, userInfo } from 'node:os';
-import { isoTime, SqliteDecisionLog, type AnsweredEntry, type DecisionEntry, type DecisionId, type DecisionLog, type DecisionVolumeEntry } from '@goodvibes/judgment';
+import { isoTime, SqliteDecisionLog, type AnsweredEntry, type DecisionEntry, type DecisionId, type DecisionLog, type DecisionQuery, type DecisionVolumeEntry } from '@goodvibes/judgment';
 import {
   buildOtlpDeltaMetricsPayload,
   buildOtlpTracesPayload,
   computeJudgmentAccuracy,
   computeJudgmentDrift,
   createObserveModule,
-  evaluateVolumeBreaches,
   JudgmentVolumeMonitor,
   LoggedDecisions,
   loggedReading,
@@ -17,6 +16,7 @@ import {
   OtlpExporter,
   sanitizeTelemetryAttributes,
   type JudgmentVolumeAlert,
+  type JudgmentVolumeLog,
 } from './index.ts';
 
 const ASKED_AT = Date.parse('2026-12-01T12:20:00.000Z');
@@ -991,7 +991,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     }
   });
 
-  test('regression: evaluateVolumeBreaches deduplicates logicalRequestId and tallies lineage/callsWithoutAttemptEvidence accurately', () => {
+  test('regression: JudgmentVolumeMonitor deduplicates logicalRequestId and tallies lineage/callsWithoutAttemptEvidence accurately', async () => {
     const vol1: DecisionVolumeEntry = {
       id: 'dec_v1' as DecisionId,
       at: isoTime(new Date(ASKED_AT)),
@@ -1020,7 +1020,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       id: 'dec_no_lineage',
       battery: 'bat_a',
       model: 'm1',
-      at: '2026-01-01T00:00:00.000Z',
+      at: vol1.at,
       outcome: 'act',
       probability: 0.9,
       action: 'go',
@@ -1030,7 +1030,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
         id: 'dec_lineage',
         battery: 'bat_a',
         model: 'm1',
-        at: '2026-01-01T00:01:00.000Z',
+        at: vol1.at,
         outcome: 'act',
         probability: 0.9,
         action: 'go',
@@ -1050,33 +1050,33 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       id: 'dec_lineage_dup' as DecisionId,
     };
 
-    const entries: readonly (DecisionVolumeEntry | DecisionEntry)[] = [
-      vol1,
-      volDup,
-      entryNoLineage,
-      entryWithLineage,
-      entryWithLineageDup,
-    ];
+    const breachesOf = async (log: JudgmentVolumeLog, [decisions, wire, unknown]: readonly [number, number, number]) => {
+      const monitor = new JudgmentVolumeMonitor({
+        log,
+        settings: {
+          budgets: [
+            { name: 'decisions', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: decisions },
+            { name: 'wire', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: wire },
+            { name: 'unknown', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: unknown },
+          ],
+        },
+        now: () => ASKED_AT + 1_000,
+      });
+      const alert = await monitor.check();
+      monitor.dispose();
+      return alert.kind === 'budget-exceeded' ? alert.breaches.map(({ actual }) => actual) : alert.kind;
+    };
+    const within = <T extends { readonly at: string }>(entries: readonly T[]) =>
+      ({ since = '', until = '' }: DecisionQuery = {}): readonly T[] => entries.filter(({ at }) => at >= since && at < until);
 
-    // Unique logical decisions: req_dup (1) + dec_no_lineage (1) + req_lineage (1) = 3
-    // Wire attempts (high-water-mark per logicalRequestId to prevent undercounting):
-    //   max(vol1=2, volDup=5) + entryNoLineage (0) + entryWithLineage (1 dispatched:true) = 6
-    // Unknown dispatch (high-water-mark per logicalRequestId):
-    //   max(vol1=1+1=2, volDup=5+1=6) + entryNoLineage (1) + entryWithLineage (1 undefined + 2 omitted = 3) = 10
-    const breaches = evaluateVolumeBreaches(entries, [
-      { name: 'decisions-cap', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 2 },
-      { name: 'wire-cap', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 5 },
-      { name: 'unknown-cap', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 9 },
-      { name: 'decisions-ok', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 3 },
-      { name: 'wire-ok', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 6 },
-      { name: 'unknown-ok', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 10 },
-    ]);
-
-    expect(breaches).toEqual([
-      { budget: 'decisions-cap', kind: 'decisions', actual: 3, maximum: 2 },
-      { budget: 'wire-cap', kind: 'wireAttempts', actual: 6, maximum: 5 },
-      { budget: 'unknown-cap', kind: 'unknownDispatchAttempts', actual: 10, maximum: 9 },
-    ]);
+    // The largest number written of one request counts: wire max(2, 5), unknown max(1 + 1, 5 + 1).
+    const volumes: JudgmentVolumeLog = { query: () => [], queryVolume: within([vol1, volDup]) };
+    expect(await breachesOf(volumes, [0, 4, 5])).toEqual([1, 5, 6]);
+    expect(await breachesOf(volumes, [1, 5, 6])).toBe('recovered');
+    // Without lineage one attempt is unknown; with it one was sent, and one and the two left out are unknown.
+    const whole: JudgmentVolumeLog = { query: within([entryNoLineage, entryWithLineage, entryWithLineageDup]) };
+    expect(await breachesOf(whole, [1, 0, 3])).toEqual([2, 1, 4]);
+    expect(await breachesOf(whole, [2, 1, 4])).toBe('recovered');
   });
 
   test('regression: ObserveService.dispose() prevents OTLP/volume timer resurrection and post-dispose enqueues', async () => {

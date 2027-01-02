@@ -40,8 +40,6 @@ export interface ScoreReading {
   readonly outcome: Outcome;
 }
 
-export type Reading = YesNoReading | ChoiceReading | ScoreReading;
-
 /** Whether a yes/no probability leans yes: yes is the likelier side. Ties lean yes. */
 export const leansYes = (p: number): boolean => p >= 0.5;
 

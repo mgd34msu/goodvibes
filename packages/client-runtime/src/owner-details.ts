@@ -24,7 +24,7 @@ export interface OwnerDetails {
 export type OwnerDetailsChange = Pick<OwnerDetails, 'displayName' | 'email' | 'timezone' | 'bio' | 'links'>;
 
 /** Who gets to know the details. */
-export const OWNER_DETAILS_TOLD = 'The agent is told only your time zone. Your name and address are left out of chats you export and of the file you can save for support.';
+export const OWNER_DETAILS_TOLD = 'The agent is told your time zone, but not your name or email. Both are left out of chats you export and of the file you can save for support.';
 
 export async function loadOwnerDetails(call: ProgramRpcCall): Promise<OwnerDetails> {
   const { profile } = await call('owner.get', {}) as { readonly profile: OwnerDetails | null };

@@ -25,7 +25,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
 | `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, what the decision model is asked about actions, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and the list of which key belongs to the service and which to an app (`credential-scope.ts`) |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
-| `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
+| `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service; otherwise a `0600` file), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
 | `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
 
 ### 2. Unified `AgentDriver` Layer (`packages/driver-*`)

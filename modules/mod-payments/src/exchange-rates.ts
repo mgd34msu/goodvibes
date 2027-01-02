@@ -50,8 +50,15 @@ export class ExchangeRates {
     private readonly db: Database,
     /** When the user's day began. */
     private readonly startOfDay: () => number,
+    /** New rates are kept now. */
+    private readonly onRead: () => void,
     private readonly readRates: (stop: AbortSignal) => Promise<string> = readEcbRates,
   ) {}
+
+  /** No rates that still count are kept, and today's couldn't be read. Otherwise the bank has none for a currency that is missing. */
+  couldNotBeRead(): boolean {
+    return this.keptToUsd('EUR') === undefined && !this.areOfToday();
+  }
 
   /**
    * What one unit of the currency is in dollars, or nothing when the bank has no rate for it from the last seven days. A purchase
@@ -70,7 +77,8 @@ export class ExchangeRates {
     return this.stop.signal.aborted ? undefined : this.keptToUsd(currency);
   }
 
-  private keptToUsd(currency: string): number | undefined {
+  /** As `toUsd`, but only from the rates that are here already. */
+  keptToUsd(currency: string): number | undefined {
     const kept = this.db.query<{ to_usd: number; rate_day: string }, [string]>('SELECT to_usd, rate_day FROM mod_payment_exchange_rates WHERE currency = ?').get(currency);
     return kept && Date.now() - Date.parse(kept.rate_day) < COUNTS_FOR_MS ? kept.to_usd : undefined;
   }
@@ -98,5 +106,6 @@ export class ExchangeRates {
       const add = this.db.query('INSERT INTO mod_payment_exchange_rates (currency, to_usd, rate_day, read_at) VALUES (?, ?, ?, ?)');
       for (const [currency, toUsd] of rates.toUsd) add.run(currency, toUsd, rates.day, Date.now());
     })();
+    this.onRead();
   }
 }

@@ -2,12 +2,13 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
+  calendarDayIn, chatsOf, defineModule, startOfDayIn, unrefTimer, userTimeZone, type GoodVibesModule, type SharedListHandle, type ShareList,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { redactPaymentCards } from '@goodvibes/redaction';
+import { NEXT_TRY_MS, regularJob } from '@goodvibes/sandbox';
 import { MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
 import { BankChecks, joinCode, type BankCheck } from './bank-checks.ts';
 import { BrowserCheckoutDriver, type SubmitOrderResult } from './browser-checkout-driver.ts';
@@ -236,7 +237,7 @@ export class PaymentVaultStore {
     /** Missing for an amount in a currency without an exchange rate: the limits don't count it. */
     amountUsd: number | undefined,
     now = new Date(),
-    options?: { readonly reservedUsd?: number | undefined },
+    options?: { readonly reservedUsd?: number | undefined; readonly couldRatesNotBeRead?: boolean | undefined },
   ): { readonly allowed: boolean; readonly reason: string; readonly resolvedAmountUsd?: number | undefined } {
     const profile = this.listProfiles().find((p) => p.id === profileId);
     if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
@@ -245,7 +246,8 @@ export class PaymentVaultStore {
       return { allowed: false, reason: `The card ending in ${profile.last4} has expired (${profile.expMonth}/${profile.expYear})` };
     }
     if (amountUsd === undefined) {
-      return { allowed: true, reason: 'There is no exchange rate for this currency, so the amount doesn\'t count toward the limit of the card' };
+      const why = options?.couldRatesNotBeRead ? 'The exchange rates could not be read just now' : 'There is no exchange rate for this currency';
+      return { allowed: true, reason: `${why}, so the amount doesn't count toward the limit of the card` };
     }
     if (amountUsd <= 0 || !Number.isFinite(amountUsd)) {
       return { allowed: false, reason: 'Invalid transaction amount' };
@@ -671,6 +673,7 @@ export function createPaymentsModule(
       windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
         onTransition: (win) => {
           waits?.settle(win);
+          if (win.state === 'approved' || win.state === 'filling') readMissingRate(win);
           if (win.state === 'awaiting_security_code') return;
           const wasAtBank = bankChecks.get(win.id) !== undefined;
           endBankCheck(win.id);
@@ -680,6 +683,7 @@ export function createPaymentsModule(
         onChanged: () => {
           options?.purchaseHost?.changed();
           tellOthers();
+          watchTime();
         },
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
         onAnsweredByChannel: (win, text) => options?.purchaseHost?.tellByChannel(win, text, true),
@@ -718,8 +722,15 @@ export function createPaymentsModule(
   /** The rates never come from the agent, which could put an amount below the limits with them. */
   const getExchangeRates = (): ExchangeRates => {
     const s = getStore();
-    exchangeRates ??= new ExchangeRates(db, () => s.startOfToday(), options?.readExchangeRates);
+    exchangeRates ??= new ExchangeRates(db, () => s.startOfToday(), () => {
+      getWindows().addMissingRates((currency) => exchangeRates?.keptToUsd(currency));
+      waits?.limitsCame();
+    }, options?.readExchangeRates);
     return exchangeRates;
+  };
+  /** Once more before it is ordered, without keeping the order waiting: with a rate the limits count it after all. */
+  const readMissingRate = (win: PurchaseWindowRecord): void => {
+    if (isWithoutRate(win)) void getExchangeRates().toUsd(win.currency).catch(() => { /* It is ordered without one. */ });
   };
 
   // Per-window and per-(session, page) in-flight locks to serialize fillCard vs submit and block half-filled checkouts.
@@ -808,6 +819,27 @@ export function createPaymentsModule(
       }
     }
     pruneStalePartialFillLocks();
+  };
+
+  const purchasesInHand = (): ReadonlySet<string> => new Set([...inFlightFillWindows, ...inFlightSubmitWindows, ...bankChecks.openIds()]);
+  let isRunning = false;
+  let nextEnd: ReturnType<typeof setTimeout> | undefined;
+  const setNextEnd = regularJob('Looking when the time of a purchase is up', (waitWhenOver: number) => {
+    clearTimeout(nextEnd);
+    const at = isRunning ? getWindows().nextEnd(purchasesInHand()) : undefined;
+    if (at === undefined) return;
+    const left = at - Date.now();
+    nextEnd = setTimeout(endOverdue, left > 0 ? left : waitWhenOver);
+    unrefTimer(nextEnd);
+  });
+  const watchTime = (): void => { setNextEnd(0); };
+  const endThem = regularJob('Ending the purchases whose time is up', () => {
+    if (getWindows().endOverdue(purchasesInHand()) > 0) pruneStalePartialFillLocks();
+  });
+  /** A purchase that wasn't made in its time is over, and the lists say so at once. */
+  const endOverdue = (): void => {
+    endThem();
+    setNextEnd(NEXT_TRY_MS);
   };
 
   const clearPartialFillLocksOnCleanFill = (windowId: string, pageKey: string): void => {
@@ -930,6 +962,7 @@ export function createPaymentsModule(
         deleteCard: (profileId) => { deleteCard(profileId); },
         dropOrder: (windowId) => settleOrder(windowId, 'cancelled', 'The order was not placed.'),
         onPut: () => {
+          waits?.limitsCame();
           ctx.listChanged?.('payments');
           options?.purchaseHost?.changed();
         },
@@ -944,6 +977,8 @@ export function createPaymentsModule(
         return purchase.windowId;
       };
       const { cutOffOrders } = w.runRecoverySweep();
+      isRunning = true;
+      watchTime();
       if (cutOffOrders.length > 0) options?.purchaseHost?.tellCutOffOrders(cutOffOrders.map((win) => {
         const wasAtBank = win.resolutionNote === BANK_CUT_OFF;
         return {
@@ -966,8 +1001,12 @@ export function createPaymentsModule(
           shopRule: (merchantDomain, profileId) => s.shopRule(merchantDomain, profileId),
           checkCard,
           cardOf: (profileId) => s.getProfile(profileId),
+          whyNoRate: (currency) => getExchangeRates().couldNotBeRead()
+            ? 'The exchange rates could not be read just now'
+            : `There is no exchange rate for ${currency}`,
         }, options.purchaseHost);
       }
+      for (const win of w.listAgentWaits()) readMissingRate(win);
       const askedAgain = waits?.resume() ?? Promise.resolve();
       options?.onReady?.({
         store: s,
@@ -1021,13 +1060,14 @@ export function createPaymentsModule(
           }
           return getStore().checkSpendCap(p.profileId, amountUsd, new Date(), {
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
+            couldRatesNotBeRead: amountUsd === undefined && getExchangeRates().couldNotBeRead(),
           });
         },
       });
       ctx.registerRpc({
         method: 'payments.recordPurchase',
         riskClass: 'admin',
-        description: 'Record a purchase of the user, so it counts toward the card\'s daily and monthly limit',
+        description: 'Record a purchase of the user, so it counts toward the card\'s limit for the day',
         inputSchema: z.object({
           profileId: z.string().min(1),
           merchant: z.string().trim().min(1),
@@ -1531,6 +1571,8 @@ export function createPaymentsModule(
         }).optional(),
         handler: async (p) => {
           const sessionId = chats.ofCall(p?.sessionId);
+          // While the computer slept, the time went on and no timer ran.
+          endOverdue();
           const manager = getWindows();
           const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
           const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
@@ -1627,8 +1669,7 @@ export function createPaymentsModule(
         description: 'Run checkout crash-recovery sweep marking expired or interrupted checkouts safely',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          const activeInFlight = new Set<string>([...inFlightFillWindows, ...inFlightSubmitWindows, ...bankChecks.openIds()]);
-          const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: activeInFlight });
+          const res = getWindows().runRecoverySweep(Date.now(), { excludeWindowIds: purchasesInHand() });
           pruneStalePartialFillLocks();
           return res;
         },
@@ -1753,6 +1794,7 @@ export function createPaymentsModule(
         } finally {
           inFlightFillWindows.delete(p.windowId);
           inFlightFillPages.delete(pageKey);
+          watchTime();
         }
       };
 
@@ -1915,7 +1957,7 @@ export function createPaymentsModule(
           db.transaction(() => {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit', `Submitting order via ref ${p.submitRef}`);
             getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', ORDER_SENT);
-            getStore().countWindowOrder(win, true);
+            getStore().countWindowOrder(liveWin, true);
           })();
           bankChecks.watch(p.windowId, p.sessionId);
           const canAnswer = [p.pageId, ...driver.pagesLeadingTo(p.pageId, p.sessionId, decision.approvedDomain)];
@@ -2007,6 +2049,7 @@ export function createPaymentsModule(
         } finally {
           inFlightSubmitWindows.delete(p.windowId);
           inFlightSubmitPages.delete(pageKey);
+          watchTime();
         }
       };
 
@@ -2323,6 +2366,7 @@ export function createPaymentsModule(
           runPaymentTool(toolCtx, async () => {
             const sid = chatOfTool(toolCtx);
             const parsed = toolWindowStatusSchema.parse(input ?? {});
+            endOverdue();
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
               // Any session can look for an open order, since none buys the same again before it is settled.
@@ -2461,6 +2505,8 @@ export function createPaymentsModule(
       });
     },
     dispose() {
+      isRunning = false;
+      clearTimeout(nextEnd);
       for (const list of shared) list.stop();
       shared = [];
       for (const windowId of bankChecks.openIds()) endBankCheck(windowId);

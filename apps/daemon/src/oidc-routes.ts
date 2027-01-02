@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   firstChars,
   notAllowed,
+  partsNotRead,
   UserWorkspaceRoleSchema,
   type ModuleContext,
   type UserWorkspaceRole,
@@ -213,6 +214,12 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const svc = new OidcSsoServiceCtor(cfg, {
       secrets: {
         get: (key) => daemon.secrets.get(key),
+        read: async (key) => {
+          if (daemon.secrets.get(key) === undefined) return undefined;
+          const value = await daemon.secrets.resolveRefAsync(key, {}).catch(() => undefined);
+          if (value === undefined) throw new Error(partsNotRead('GoodVibes', ['clientSecret'], [daemon.secrets.outsideKey(key, {})]));
+          return value;
+        },
         set: (key, value) => {
           if (key === OIDC_CLIENT_SECRET_KEY) {
             daemon.secrets.set('oidc.clientSecret', value, 'daemon-needed');

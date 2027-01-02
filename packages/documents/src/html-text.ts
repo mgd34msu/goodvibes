@@ -1,6 +1,8 @@
 /** What an HTML mail or a page of the web says, as plain text. */
 import { changedInSteps, doAtOnce, textPieces } from '@goodvibes/sandbox/cooperative-scheduling';
-import { decodeHTML, decodeHTMLAttribute } from 'entities/decode';
+import { decodeHTML } from 'entities/decode';
+import { ATTRIBUTES, attribute } from './html-attribute.ts';
+import { countsDownFromItsLength, entriesOfLists, openList, signOfEntry, type HtmlList } from './html-lists.ts';
 import { saysItself, shownAddress } from './links.ts';
 
 /** What stands in them is never shown. */
@@ -8,7 +10,7 @@ const HIDDEN = /^(?:script|style|title)$/;
 /** On a page of the web, these are pictures, other pages, and what somebody could choose. */
 const HIDDEN_ON_PAGE = /^(?:svg|template|iframe|noframes|select|datalist)$/;
 /** They stand on lines of their own. */
-const BLOCK = /^(?:address|article|aside|body|center|dd|div|dt|fieldset|figcaption|figure|footer|form|header|hr|li|main|nav|section|table|tr)$/;
+const BLOCK = /^(?:address|article|aside|body|center|dd|div|dt|fieldset|figcaption|figure|footer|form|header|hr|main|nav|section|table|tr)$/;
 const BLOCK_ON_PAGE = /^(?:caption|details|dialog|hgroup|legend|search|summary)$/;
 /** With an empty line before and behind them. */
 const PARAGRAPH = /^(?:p|h[1-6]|ul|ol|dl|blockquote|pre)$/;
@@ -26,15 +28,8 @@ const SEEN = new RegExp(`[^${UNSEEN}${SPACE}]`);
 const PICTURE = '\ufdd0';
 const SAID = new RegExp(`[^${UNSEEN}${SPACE}${PICTURE}]`);
 
-/** `name="value"`, with or without quotes, or only a name. The first one is that of the tag. */
-const ATTRIBUTES = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-
-function attribute(tag: string, name: string): string | undefined {
-  for (const [, found, a, b, c] of tag.matchAll(ATTRIBUTES)) {
-    if (found!.toLowerCase() === name) return decodeHTMLAttribute(a ?? b ?? c ?? '');
-  }
-  return undefined;
-}
+/** A border that can be seen, in the style of a cell. */
+const CELL_BORDER = /(?:^|;)\s*border(?:-(?:top|right|bottom|left|style))?\s*:(?!(?:[^;]*\s)?0(?:px|pt)?(?:[\s;]|$))[^;]*\b(?:solid|dashed|dotted|double)\b/i;
 
 /** Whether nothing stands in it, as in `<svg class="gap"/>`. In `<svg class=gap/>` the sign belongs to the value. */
 function endsItself(tag: string): boolean {
@@ -143,8 +138,8 @@ function addressOn(page: URL, href: string): string | undefined {
   return isSame || href.trim() === '' || href.trim() === '#' ? undefined : shownAddress(to.href);
 }
 
-/** What stands before an entry of a list or a heading. */
-const SIGNS = /^\s*(?:(?:-|\d+\.|#+) )*/;
+/** What stands before an entry of a list, a heading or a cell. */
+const SIGNS = /^\s*(?:(?:-|\||-?[\da-z]+\.|#+) )*/i;
 
 /** A text from which marks are taken out, without the empty line or the second space they would leave. */
 export class TextWithoutMarks {
@@ -180,6 +175,11 @@ class Page {
   private isEmptyLine = false;
   /** Comes before the next thing that can be seen. */
   private sign = '';
+  /**
+   * The open cell of a table whose rows are lines of their own: how many cells began since something was written, and
+   * after how many line ends the next thing in this one comes.
+   */
+  private cell: { before: number; ends: 0 | 1 | 2; hasText: boolean } | undefined;
 
   get isInLine(): boolean {
     return this.ends === 0;
@@ -190,6 +190,29 @@ class Page {
     this.sign = sign;
   }
 
+  /** Go on in the next cell of the row. Lines at the end of the last one are left out. */
+  nextCell(isFirst: boolean): void {
+    this.cell = { before: isFirst ? 0 : (this.cell?.before ?? 0) + 1, ends: 0, hasText: false };
+  }
+
+  endRow(): void {
+    this.cell = undefined;
+  }
+
+  /** Write what comes before the next text in the cell. */
+  private beginInCell(): void {
+    const { cell } = this;
+    if (!cell) return;
+    if (cell.before > 0) {
+      this.text += `${this.endsInSpace ? '' : ' '}${'| '.repeat(cell.before)}`;
+      this.ends = 0;
+      this.endsInSpace = true;
+    } else if (cell.hasText) {
+      while (this.ends < cell.ends) this.line();
+    }
+    this.cell = { before: 0, ends: 0, hasText: true };
+  }
+
   words(raw: string): void {
     const words = raw.replaceAll(PICTURE, '').replace(SPACES, ' ');
     if (!SEEN.test(words)) {
@@ -197,6 +220,7 @@ class Page {
       else if (words.includes(' ')) this.space();
       return;
     }
+    this.beginInCell();
     this.text += this.sign + (this.endsInSpace ? words.trimStart() : words);
     this.sign = '';
     this.ends = 0;
@@ -210,8 +234,12 @@ class Page {
     const said = text.trimEnd().length;
     const ends = text.slice(said).split('\n').length - 1;
     if (said > 0) {
+      this.beginInCell();
       this.text += this.sign;
       this.sign = '';
+    } else if (this.cell && ends > 0) {
+      this.block(1);
+      return;
     }
     this.text += text;
     this.ends = said > 0 ? ends : this.ends + ends;
@@ -220,6 +248,7 @@ class Page {
   }
 
   picture(): void {
+    if (this.cell) this.cell.hasText = true;
     this.text += this.endsInSpace ? `${PICTURE} ` : ` ${PICTURE} `;
     this.ends = 0;
     this.isEmptyLine = false;
@@ -232,16 +261,25 @@ class Page {
     this.endsInSpace = true;
   }
 
-  line(): void {
+  private line(): void {
     this.text += '\n';
     this.ends += 1;
     this.endsInSpace = true;
     this.isEmptyLine = false;
   }
 
+  endLine(): void {
+    if (this.cell) this.cell.ends = this.cell.ends === 0 ? 1 : 2;
+    else this.line();
+  }
+
   /** Go on in a new line, or behind an empty one. */
   block(ends: 1 | 2): void {
     if (this.sign) return;
+    if (this.cell) {
+      if (this.cell.ends < ends) this.cell.ends = ends;
+      return;
+    }
     if (this.isEmptyLine) this.line();
     while (this.ends < ends) this.line();
   }
@@ -276,8 +314,24 @@ export interface PageText {
 
 interface ReadOptions extends HtmlTextOptions {
   readonly showsPictures?: boolean;
-  /** Where a page of the web comes from. Its headings, lists and tables are shown as such. */
+  /** Where a page of the web comes from. Its headings and all its tables are shown as such. */
   readonly from?: URL;
+}
+
+/** An open table. */
+interface OpenTable {
+  /** Whether it holds data, or only puts parts of the page beside each other. Undefined while nothing has shown it. */
+  use: 'data' | 'layout' | undefined;
+  /** Its open row has a cell. */
+  hasCell: boolean;
+}
+
+function openTable(tag: string): OpenTable {
+  const border = attribute(tag, 'border');
+  const use = /^(?:presentation|none)$/i.test(attribute(tag, 'role')?.trim() ?? '') ? 'layout'
+    : border !== undefined && !/^\s*0/.test(border) ? 'data'
+    : undefined;
+  return { use, hasCell: false };
 }
 
 /** After so many tags of a page or so much of it, something else has its turn. */
@@ -291,9 +345,10 @@ function* read(
 ): Generator<void, PageText & { readonly title: string; readonly again: ReadonlySet<string> }> {
   let from = options.from;
   let title = '';
-  /** The lists that are open. One with numbers has that of its last entry. */
-  const lists: { number: number | undefined }[] = [];
-  let hasCell = false;
+  const lists: HtmlList[] = [];
+  let entries: ReadonlyMap<number, number> | undefined;
+  /** The first one is for cells without a table. */
+  const tables: [OpenTable, ...OpenTable[]] = [{ use: undefined, hasCell: false }];
   let tags = 0;
   const page = new Page();
   const parts: string[] = [];
@@ -318,7 +373,7 @@ function* read(
     if (!hasText) page.words(alt);
     withText.add(address);
     const said = page.text.replaceAll(PICTURE, '');
-    if (!saysItself(from ? said.replace(SIGNS, '') : said, address)) page.behind(`<${address}>`);
+    if (!saysItself(said.replace(SIGNS, ''), address)) page.behind(`<${address}>`);
   };
 
   /** The element inside which spaces and lines count, and how many of its name are open. */
@@ -382,7 +437,7 @@ function* read(
         link = { address, alts: from ? [attribute(tag, 'aria-label')?.trim() ?? ''] : [] };
       }
     } else if (name === 'br') {
-      page.line();
+      page.endLine();
     } else if (name === 'img') {
       const picture = options.showsPictures ? /^cid:(.*)$/is.exec(attribute(tag, 'src') ?? '')?.[1] : undefined;
       const alt = attribute(tag, 'alt')?.trim() ?? '';
@@ -397,28 +452,38 @@ function* read(
     } else if (name === 'base' && from) {
       from = URL.parse(attribute(tag, 'href') ?? '', from.href) ?? from;
     } else if (name === 'td' || name === 'th') {
-      if (from && !isClosing && hasCell && page.isInLine) page.words(' | ');
+      const table = tables.at(-1)!;
+      if (!isClosing && (name === 'th' || CELL_BORDER.test(attribute(tag, 'style') ?? ''))) table.use ??= 'data';
+      if (table.use === 'data') {
+        if (!isClosing) page.nextCell(!table.hasCell);
+      } else if (from && !isClosing && table.hasCell && page.isInLine) page.words(' | ');
       else page.space();
-      if (!isClosing) hasCell = true;
+      if (!isClosing) table.hasCell = true;
     } else if (PARAGRAPH.test(name)) {
       // Outlook writes every line as a paragraph without space around it.
       if (!isClosing) gap = name === 'p' && /\bMso|margin(?:-top|-bottom)?\s*:\s*0/i.test(tag) ? 1 : 2;
       const isList = name === 'ul' || name === 'ol';
-      if (from && isList && isClosing) lists.pop();
-      page.block(from && lists.length > 0 ? 1 : gap);
-      if (from && isList && !isClosing) lists.push({ number: name === 'ol' ? 0 : undefined });
-      if (from && /^h\d$/.test(name)) page.begin(isClosing ? '' : `${'#'.repeat(Number(name[1]))} `);
-    } else if (BLOCK.test(name) || (from && BLOCK_ON_PAGE.test(name))) {
-      if (name === 'li' && from) {
-        page.begin('');
-        page.block(1);
-        const list = lists.at(-1);
-        if (list?.number !== undefined && !isClosing) list.number += 1;
-        if (!isClosing) page.begin(`${'  '.repeat(Math.max(0, lists.length - 1))}${list?.number === undefined ? '-' : `${list.number}.`} `);
-      } else {
-        page.block(1);
+      if (isList && isClosing) lists.pop();
+      page.block(lists.length > 0 ? 1 : gap);
+      if (isList && !isClosing) {
+        if (countsDownFromItsLength(name, tag)) entries ??= yield* entriesOfLists(html, open);
+        lists.push(openList(name, tag, entries?.get(open)));
       }
-      if (name === 'tr') hasCell = false;
+      if (from && /^h\d$/.test(name)) page.begin(isClosing ? '' : `${'#'.repeat(Number(name[1]))} `);
+    } else if (name === 'li') {
+      page.begin('');
+      page.block(1);
+      const sign = isClosing ? '' : signOfEntry(lists.at(-1), tag);
+      if (sign) page.begin(`${'  '.repeat(Math.max(0, lists.length - 1))}${sign}`);
+    } else if (BLOCK.test(name) || (from && BLOCK_ON_PAGE.test(name))) {
+      if (name === 'tr' || name === 'table') page.endRow();
+      page.block(1);
+      if (name === 'tr') tables.at(-1)!.hasCell = false;
+      else if (name === 'table' && !isClosing) {
+        // What has a table in it isn't one of data.
+        if (tables.at(-1)!.hasCell) tables.at(-1)!.use = 'layout';
+        tables.push(openTable(tag));
+      } else if (name === 'table' && tables.length > 1) tables.pop();
     }
     open = html.indexOf('<', at);
   }
@@ -461,8 +526,8 @@ export interface WebPageText {
 }
 
 /**
- * The title and the text of a page of the web, in steps for `doInSteps`: headings begin with `#`, the entries of lists with
- * `-` or their number, and `|` stands between the cells of a table. Links have their whole address.
+ * The title and the text of a page of the web, in steps for `doInSteps`. Headings begin with `#`, `|` stands between the
+ * cells of every table, and links have their whole address.
  */
 export function* webPageText(html: string, url: string): Generator<void, WebPageText> {
   const { title, text } = yield* read(html, { from: new URL(url) }, new Set());
@@ -470,8 +535,9 @@ export function* webPageText(html: string, url: string): Generator<void, WebPage
 }
 
 /**
- * The text of a page. Where a link goes stands behind its words, `the offer <https://shop.example/offer>`, unless they
- * are the address already. A link that is only a picture is left out when another one goes to the same place.
+ * The text of a page. The entries of lists begin with `-` or their number, and `|` stands between the cells of a table with
+ * data. Where a link goes stands behind its words, `the offer <https://shop.example/offer>`, unless they are the address
+ * already. A link that is only a picture is left out when another one goes to the same place.
  */
 export function stripHtmlToText(html: string, options: HtmlTextOptions = {}): string {
   return doAtOnce(readPage(html, options)).text;

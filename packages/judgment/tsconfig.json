@@ -1,7 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   // The published build: JavaScript and declarations for src only, which the
-  // package's `types` and `import` conditions name. Tests and scripts are the
+  // package's `types` and `import` conditions name. Tests are the
   // tsconfig.tests.json project, so no test file lands in dist.
   "compilerOptions": {
     "rootDir": "src",

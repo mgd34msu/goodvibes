@@ -101,6 +101,8 @@ export interface PurchaseLimits {
   readonly shopRule: (merchantDomain: string, profileId: string) => { readonly merchantPattern: string; readonly maxAmountUsd: number } | null;
   readonly checkCard: (win: PurchaseWindowRecord) => { readonly allowed: boolean; readonly reason: string };
   readonly cardOf: (profileId: string) => { readonly last4: string } | null;
+  /** As the beginning of a sentence, such as "There is no exchange rate for TWD". */
+  readonly whyNoRate: (currency: string) => string;
 }
 
 const NO_ANSWER = 'No answer came in time, so the agent buys it by itself.';
@@ -217,6 +219,11 @@ export class PurchaseWaits {
     });
     if (changed.length > 0) this.host.changed();
     return changed;
+  }
+
+  /** A limit or a card came from another machine of the group, or was removed there, or the exchange rates came. */
+  limitsCame(): void {
+    this.decisions.keep(() => { this.limitsChanged(); });
   }
 
   /** The user answered without confirming or declining, so it is not bought until they do. */
@@ -401,7 +408,7 @@ export class PurchaseWaits {
     if (buysAt !== undefined) return `${what} If you don't answer by ${this.host.timeOf(buysAt)}, the agent buys it by itself.`;
     const rule = buysWithoutAnswer(this.host.levelOf(win.sessionId)) ? this.exceededRule(win) : null;
     const until = `It is only bought if you confirm it by ${this.host.timeOf(win.expiresAt)}.`;
-    if (isWithoutRate(win)) return `${what} There is no exchange rate for ${win.currency}, so your limits don't count this purchase. ${until}`;
+    if (isWithoutRate(win)) return `${what} ${this.limits.whyNoRate(win.currency)}, so your limits don't count this purchase. ${until}`;
     return rule ? `${what} Your rule for ${rule.merchantPattern} goes up to $${rule.maxAmountUsd.toFixed(2)}. ${until}` : `${what} ${until}`;
   }
 

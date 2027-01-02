@@ -76,6 +76,8 @@ export interface McpOAuthClientRegistration {
   readonly clientId: string;
   readonly clientSecret?: string | undefined;
   readonly clientSecretExpiresAt?: number | undefined;
+  /** The user entered the secret, and it can be only its place in a password manager. One that a service gave is taken as it is. */
+  readonly isSecretEntered?: boolean | undefined;
   readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
   readonly redirectUris: readonly string[];
 }
@@ -91,6 +93,7 @@ export interface McpOAuthTokenRecord {
   readonly clientId: string;
   readonly clientSecret?: string | undefined;
   readonly clientSecretExpiresAt?: number | undefined;
+  readonly isSecretEntered?: boolean | undefined;
   readonly tokenEndpoint: string;
   readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
   /** The host of the token endpoint, when the user allowed signing in at the server's own private address. */
@@ -103,6 +106,8 @@ export interface OAuthFetchOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Gives the client secret that the user entered itself. Throws and says why when a password manager doesn't give it. */
+  readonly readClientSecret?: ((kept: string) => Promise<string>) | undefined;
 }
 
 /**
@@ -692,13 +697,13 @@ const refusesToRegister = (status: number): boolean => status >= 400 && status <
 /** A client that the user registered by hand, with its secret if it has one. */
 export function ownMcpOAuthClient(
   { token_endpoint_auth_methods_supported: ways }: AuthorizationServerMetadata,
-  { clientId, clientSecret, redirectUri }: { readonly clientId: string; readonly clientSecret?: string | undefined; readonly redirectUri: string },
+  { clientId, clientSecret, isSecretEntered, redirectUri }: Pick<McpOAuthClientRegistration, 'clientId' | 'clientSecret' | 'isSecretEntered'> & { readonly redirectUri: string },
 ): McpOAuthClientRegistration {
   // A service that names no way takes the secret in the header (RFC 8414).
   const isInForm = ways?.includes('client_secret_post') === true && !ways.includes('client_secret_basic');
   return {
     clientId,
-    ...(clientSecret ? { clientSecret } : {}),
+    ...(clientSecret ? { clientSecret, ...(isSecretEntered ? { isSecretEntered } : {}) } : {}),
     tokenEndpointAuthMethod: !clientSecret ? 'none' : isInForm ? 'client_secret_post' : 'client_secret_basic',
     redirectUris: [redirectUri],
   };
@@ -788,13 +793,13 @@ export function verifyOAuthCallbackIssuer(
   }
 }
 
-function applyClientAuth(
+async function applyClientAuth(
   headers: Record<string, string>,
   form: URLSearchParams,
-  authMethod: 'none' | 'client_secret_basic' | 'client_secret_post',
-  clientId: string,
-  clientSecret?: string,
-): void {
+  { tokenEndpointAuthMethod: authMethod, clientId, clientSecret: kept, isSecretEntered }: Omit<McpOAuthClientRegistration, 'redirectUris'>,
+  readClientSecret: OAuthFetchOptions['readClientSecret'],
+): Promise<void> {
+  const clientSecret = kept !== undefined && isSecretEntered && readClientSecret ? await readClientSecret(kept) : kept;
   if (authMethod === 'client_secret_basic' && clientSecret !== undefined) {
     const encoded = Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`, 'utf8').toString('base64');
     headers['Authorization'] = `Basic ${encoded}`;
@@ -877,7 +882,7 @@ export async function exchangeMcpOAuthCode(
     redirect_uri: params.redirectUri,
     resource,
   });
-  applyClientAuth(headers, form, params.registration.tokenEndpointAuthMethod, params.registration.clientId, params.registration.clientSecret);
+  await applyClientAuth(headers, form, params.registration, opts?.readClientSecret);
 
   const { status, json } = await fetchSafeOAuthJson(params.asMetadata.token_endpoint, {
     ...opts,
@@ -902,6 +907,7 @@ export async function exchangeMcpOAuthCode(
     clientId: params.registration.clientId,
     ...(params.registration.clientSecret !== undefined ? { clientSecret: params.registration.clientSecret } : {}),
     ...(params.registration.clientSecretExpiresAt !== undefined ? { clientSecretExpiresAt: params.registration.clientSecretExpiresAt } : {}),
+    ...(params.registration.isSecretEntered ? { isSecretEntered: true } : {}),
     tokenEndpoint: params.asMetadata.token_endpoint,
     tokenEndpointAuthMethod: params.registration.tokenEndpointAuthMethod,
     ...(opts?.approvedPrivateHosts?.has(tokenHost) ? { privateHost: tokenHost } : {}),
@@ -1093,7 +1099,7 @@ export async function refreshMcpOAuthTokens(
         refresh_token: active.refreshToken!,
         resource: active.resource,
       });
-      applyClientAuth(headers, form, active.tokenEndpointAuthMethod, active.clientId, active.clientSecret);
+      await applyClientAuth(headers, form, active, opts?.readClientSecret);
       const privateHost = allowedPrivateHost(active);
       const { status, json } = await fetchSafeOAuthJson(active.tokenEndpoint, {
         ...opts,

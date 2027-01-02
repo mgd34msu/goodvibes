@@ -376,26 +376,3 @@ export function statisticalDriftOf(
     drifted: allFindings.length > 0,
   };
 }
-
-/** Plain-text summary of statistical drift metrics and alerts. */
-export function formatStatisticalDriftReport(report: StatisticalDriftReport): string {
-  if (report.batteries.length === 0) {
-    return 'statistical drift: no answered decisions in window';
-  }
-  const lines: string[] = [
-    `statistical drift: ${report.drifted ? `DRIFT DETECTED (${report.findings.length} finding(s))` : 'steady'}  models ${report.observedModels.join(', ') || '-'}`,
-  ];
-  for (const row of report.batteries) {
-    const accStr = row.rollingAccuracy === null ? '-' : `${(row.rollingAccuracy * 100).toFixed(1)}%`;
-    const eceStr = row.ece === null ? '-' : row.ece.toFixed(3);
-    const brierStr = row.brierScore === null ? '-' : row.brierScore.toFixed(3);
-    const shiftStr = row.modelAliasShift ? ' MODEL-SHIFT' : '';
-    lines.push(
-      `  ${row.battery}  calls=${row.calls}  truth=${row.truthChecks}  accuracy=${accStr}  ECE=${eceStr}  Brier=${brierStr}  models=${row.observedModels.join(', ')}${shiftStr}`,
-    );
-    for (const finding of row.findings) {
-      lines.push(`    [${finding.severity.toUpperCase()}] ${finding.kind}: ${finding.message}`);
-    }
-  }
-  return lines.join('\n');
-}

@@ -14,7 +14,6 @@ import {
   createSystemOnePort,
   defineBattery,
   oneOf,
-  probeLocalLogprobsTarget,
   rated,
   SqliteDecisionLog,
   STAKES_BANDS,
@@ -857,20 +856,19 @@ describe('Shell AST, System One Batteries, Local Logprobs & Autonomy', () => {
 
     try {
       const portAc = new AbortController();
-      const cfg = {
+      const port = createSystemOnePort({
         signal: portAc.signal,
         endpoint: {
-          kind: 'local' as const,
+          kind: 'local',
           baseURL: `http://127.0.0.1:${server.port}/v1`,
           apiKey: '',
-          authentication: 'none' as const,
-          adapter: 'openai-logprobs' as const,
+          authentication: 'none',
+          adapter: 'openai-logprobs',
         },
         model: 'qwen2.5-7b-instruct',
         timeoutMs: 5_000,
         retry: {},
-      };
-      const port = createSystemOnePort(cfg);
+      });
 
       const testBat = defineBattery({
         name: 'test.local-logprobs',
@@ -897,17 +895,6 @@ describe('Shell AST, System One Batteries, Local Logprobs & Autonomy', () => {
       expect(run.readings.quality.outcome).toBe('act');
       expect(run.readings.quality.level).toBe(3);
 
-      // Probe succeeds when valid logprobs are returned, and blocks cloud metadata SSRF
-      const probeOk = await probeLocalLogprobsTarget(cfg);
-      expect(probeOk.ok).toBe(true);
-      expect(probeOk.supportsLogprobs).toBe(true);
-      const probeMetadata = await probeLocalLogprobsTarget({
-        ...cfg,
-        endpoint: { ...cfg.endpoint, baseURL: 'http://169.254.169.254/latest/meta-data' },
-      });
-      expect(probeMetadata.ok).toBe(false);
-      expect(probeMetadata.reason).toContain('never connects');
-
       // Single-letter choice keys `['b', 'a']` do not collide with assigned option letters A/B
       const letterBat = defineBattery({
         name: 'test.letter-choice',
@@ -924,9 +911,6 @@ describe('Shell AST, System One Batteries, Local Logprobs & Autonomy', () => {
 
       // Missing logprobs MUST fail closed (never fabricate probabilities)
       mode = 'no-logprobs';
-      const probeMissing = await probeLocalLogprobsTarget(cfg);
-      expect(probeMissing.ok).toBe(false);
-      expect(probeMissing.supportsLogprobs).toBe(false);
       await expect(testBat.run(port, { v: 1 })).rejects.toThrow();
 
       // Insufficient valid token mass (< 0.65) MUST fail closed
@@ -3302,7 +3286,6 @@ describe('Shell AST, System One Batteries, Local Logprobs & Autonomy', () => {
       let askedQuestionNames: string[] = [];
       const capturePort: JudgmentPort = {
         model: 'mock-jev',
-        health: () => [],
         async ask(request) {
           askedQuestionNames = Object.keys(request.questions);
           const answers = Object.fromEntries(

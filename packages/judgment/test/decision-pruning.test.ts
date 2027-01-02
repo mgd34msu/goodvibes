@@ -30,12 +30,17 @@ describe('deleting old decisions', () => {
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     using log = new SqliteDecisionLog(join(dir, 'decisions.db'));
 
-    const old = Array.from({ length: 60 }, (_, index) => log.recordWithNotes(answered(OLD, index % 2 ? 'Shared?' : 'Only asked long ago?'), [action('allow')]));
+    const record = (entry: NewDecisionEntry, ...notes: readonly DecisionNote[]) => {
+      const id = log.record(entry);
+      for (const note of notes) log.attach(id, note);
+      return id;
+    };
+    const old = Array.from({ length: 60 }, (_, index) => record(answered(OLD, index % 2 ? 'Shared?' : 'Only asked long ago?'), action('allow')));
     const kept = [
-      log.recordWithNotes(answered(OLD, 'Shared?'), [action('allow'), truth]),
-      log.recordWithNotes(answered(OLD, 'Allowed by the user?'), [action('ask'), action(OWNER_ANSWERS.approved)]),
-      log.recordWithNotes(answered(OLD, 'Refused by the user?'), [action('ask'), action(OWNER_ANSWERS.denied)]),
-      log.recordWithNotes(answered(NEW, 'Shared?'), [action('allow')]),
+      record(answered(OLD, 'Shared?'), action('allow'), truth),
+      record(answered(OLD, 'Allowed by the user?'), action('ask'), action(OWNER_ANSWERS.approved)),
+      record(answered(OLD, 'Refused by the user?'), action('ask'), action(OWNER_ANSWERS.denied)),
+      record(answered(NEW, 'Shared?'), action('allow')),
     ];
     const asBefore = kept.map((id) => log.get(id));
     const there = (): number => old.filter((id) => log.get(id) !== undefined).length;

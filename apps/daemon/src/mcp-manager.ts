@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { firstChars, isAtServerOf, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, partsNotRead, StoppedError, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   formAsQuestions,
@@ -389,6 +389,13 @@ export async function resolveMcpRecordSecretRefs(
 
 /** What a reference leads to can't be read at the moment. The server has not failed by that. */
 class McpKeyNotReadError extends Error {}
+
+/** Reads the secret of an app the user registered for a server, as they can have entered only its place in 1Password. */
+export const clientSecretReader = (secrets: EncryptedSecretsStore) => async (kept: string): Promise<string> => {
+  const value = await secrets.resolveSecretStringAsync(kept).catch(() => undefined);
+  if (value === undefined) throw new McpKeyNotReadError(partsNotRead('GoodVibes', ['clientSecret'], [secrets.outsideKey(kept, {})]));
+  return value;
+};
 
 /** Takes the tools of a server from the agent. */
 export function withdrawMcpTools(tools: ToolRegistry, entry: McpClientEntry | undefined): void {
@@ -1299,6 +1306,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               allowHttp: true,
               ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
               loadLatestToken: storedSignIn.load,
+              readClientSecret: clientSecretReader(secrets),
             },
           })
         : new McpStdioPluginClient({

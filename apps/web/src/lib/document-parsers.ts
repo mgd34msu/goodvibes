@@ -1,7 +1,10 @@
 import {
+  officeTextPieces,
   parseDocxDocument,
   parsePptxDocument,
+  partsOf,
   readXlsx,
+  type ArchiveOptions,
   type Keeps,
   type OfficeKind,
   type ParsedDocxDocument,
@@ -30,13 +33,8 @@ function withinMemory(): Keeps {
   };
 }
 
-/** Reads a file to show it. Of an Excel file `show` gets what there is so far, again and again. Rejects when `signal` ends it. */
-export async function readDocument(
-  kind: OfficeKind,
-  bytes: Uint8Array,
-  show: (document: ParsedDocumentArtifact) => void,
-  signal: AbortSignal,
-): Promise<void> {
+/** So that reading takes neither all memory nor all turns. */
+function carefully(): Pick<ArchiveOptions, 'keeps' | 'pause'> {
   let turnAt = performance.now();
   const pause = (): Promise<void> | undefined => {
     if (performance.now() - turnAt < TURN_MS) return undefined;
@@ -47,7 +45,24 @@ export async function readDocument(
       });
     });
   };
-  const options = { keeps: withinMemory(), signal, pause };
+  return { keeps: withinMemory(), pause };
+}
+
+/** All that a file says. Rejects with the reason when it says nothing. */
+export async function textOfDocument(kind: OfficeKind, bytes: Uint8Array): Promise<string> {
+  let text = '';
+  for await (const piece of officeTextPieces(kind, partsOf(bytes), carefully())) text += piece;
+  return text;
+}
+
+/** Reads a file to show it. Of an Excel file `show` gets what there is so far, again and again. Rejects when `signal` ends it. */
+export async function readDocument(
+  kind: OfficeKind,
+  bytes: Uint8Array,
+  show: (document: ParsedDocumentArtifact) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const options = { ...carefully(), signal };
   if (kind !== 'xlsx') {
     show(await (kind === 'docx' ? parseDocxDocument : parsePptxDocument)(bytes, options));
     return;

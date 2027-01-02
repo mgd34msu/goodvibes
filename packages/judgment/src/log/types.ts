@@ -1,4 +1,4 @@
-import type { DecisionContext, EntryType, JsonValue, JudgmentLineage } from '../port/types.ts';
+import type { DecisionContext, JsonValue, JudgmentLineage } from '../port/types.ts';
 import type { JudgmentErrorKind, JudgmentFailureReason } from '../port/errors.ts';
 import type { FixtureCheck } from '../batteries/decision.ts';
 
@@ -6,8 +6,6 @@ import type { FixtureCheck } from '../batteries/decision.ts';
 export type DecisionId = string & { readonly __decisionId: true };
 /** An ISO 8601 timestamp. */
 export type IsoTime = string & { readonly __isoTime: true };
-/** SHA-256 of a state's canonical JSON, in hex. */
-export type StateHash = string & { readonly __stateHash: true };
 
 export const isoTime = (date: Date): IsoTime => date.toISOString() as IsoTime;
 
@@ -24,9 +22,6 @@ export interface CallRecord {
   readonly at: IsoTime;
   readonly context: DecisionContext;
   readonly requestedModel: string;
-  /** Optional answered-call commitment requested for an independent saved
-   * proof. The state itself is not stored; audit-only and failed calls omit it. */
-  readonly stateHash?: StateHash;
   readonly questions: JsonValue;
   /** The evaluator rules every question of the call shared, stated once for the call (a battery's context). */
   readonly sharedContext?: string;
@@ -165,8 +160,6 @@ export interface DecisionSummary {
 export interface DecisionLog {
   /** Appends an entry and returns its id. Throws when the write fails. */
   record(entry: NewDecisionEntry): DecisionId;
-  /** Optional on older/custom logs. Appends an answered entry and its notes in one write; throws and keeps nothing when it fails. */
-  recordWithNotes?(entry: NewDecisionEntry, notes: readonly DecisionNote[]): DecisionId;
   /** Appends a note to an answered entry without replacing earlier notes. Throws when there is no answered entry with that id or the write fails. */
   attach(id: string, note: DecisionNote): void;
   /**
@@ -189,26 +182,3 @@ export interface DecisionLog {
 
 /** The action notes for what the user answered when the decision led to a question. */
 export const OWNER_ANSWERS = { approved: 'owner:approved', denied: 'owner:denied' } as const;
-
-const isPlainObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  Object.prototype.toString.call(value) === '[object Object]';
-
-// The collator is pinned so the order, and so the stored state hash, does not
-// follow the process locale. en-US is what keys were ordered by when hashes were
-// first stored. Keys it ties (canonically equivalent spellings) fall back to
-// code units so insertion order never decides.
-const keyCollator = new Intl.Collator('en-US');
-const compareKeys = (a: string, b: string): number => keyCollator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
-
-const sortKeys = (value: Readonly<Record<string, unknown>>): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(value).sort(([a], [b]) => compareKeys(a, b)));
-
-/** Canonical JSON: object keys sorted, so equal states hash equally. */
-export function canonicalJson(value: EntryType | JsonValue | undefined): string {
-  if (value === undefined) return 'null';
-  return JSON.stringify(value, (_key, inner: unknown) => (isPlainObject(inner) ? sortKeys(inner) : inner));
-}
-
-export function hashState(state: EntryType): StateHash {
-  return Bun.CryptoHasher.hash('sha256', canonicalJson(state), 'hex') as StateHash;
-}

@@ -37,6 +37,14 @@ export const NOTE_TOLD: Readonly<Record<OwnerNoteDraft['disclosure'], string>> =
   closed: 'Never',
 };
 
+/** What can be chosen for a note about this. */
+export const noteToldChoices = (section: NoteAbout): ReadonlyArray<OwnerNoteDraft['disclosure']> =>
+  (section === 'addresses' ? ['open', 'closed'] : ['auto', 'open', 'closed']);
+
+/** What counts for a new note. An address is told only when that was chosen. */
+export const noteTold = ({ section, disclosure }: OwnerNoteDraft): OwnerNoteDraft['disclosure'] =>
+  (section === 'addresses' && disclosure === 'auto' ? 'closed' : disclosure);
+
 /** Some of the notes, the newest first, and how many there are in all. */
 export async function loadOwnerNotes(
   call: ProgramRpcCall,
@@ -53,12 +61,11 @@ export async function addOwnerNote(
 ): Promise<{ readonly note: OwnerNote; readonly said: string }> {
   const { classification, ...note } = await call('owner.notes.add', { section, text: text.trim(), ...(disclosure === 'auto' ? {} : { disclosure }) }) as
     OwnerNote & { readonly classification?: { readonly isPostalAddress: boolean } };
-  const isToBeTold = section !== 'addresses' && (disclosure === 'open' || (disclosure === 'auto' && section === 'preferences'));
-  if (note.disclosure === 'open' || !isToBeTold) return { note, said: 'Added the note' };
+  if (note.disclosure === 'open' || disclosure !== 'auto' || section !== 'preferences') return { note, said: 'Added the note' };
   const why = classification?.isPostalAddress === false
     ? ": the decision model couldn't say whether there is an address in it"
     : ', as there is an address in it';
-  return { note, said: `Added the note. The agent isn't told it${why}.` };
+  return { note, said: `Added the note. The agent isn't told it${why}. When it is to be told such a note, choose "${NOTE_TOLD.open}".` };
 }
 
 export async function deleteOwnerNote(call: ProgramRpcCall, noteId: string): Promise<void> {

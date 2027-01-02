@@ -10,7 +10,7 @@ import type { CardMaterialStore } from './card-material.ts';
 import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
-import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
+import { convertMinorUnitsToUsd, formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
 import type { SentOrder } from './shared-payments.ts';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 
@@ -352,6 +352,21 @@ export class PurchaseWindowManager {
         ).get(profileId, nowMs);
     const rawTotal = row?.total ?? 0;
     return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
+  }
+
+  /** Gives the purchases that aren't ordered yet and had no exchange rate the one there is now, so the limits count them. */
+  addMissingRates(rateOf: (currency: string) => number | undefined): void {
+    const without = this.db.query<{ id: string; currency: string; total_minor: number }, []>(
+      `SELECT id, currency, total_minor FROM mod_payment_windows
+       WHERE currency <> 'USD' AND fx_rate_to_usd IS NULL AND state IN ('pending_approval', 'approved', 'filling', 'filled')`,
+    ).all();
+    for (const { id, currency, total_minor: totalMinor } of without) {
+      const rate = rateOf(currency);
+      const amountUsd = convertMinorUnitsToUsd(totalMinor, currency, rate);
+      if (rate === undefined || amountUsd === null) continue;
+      this.db.query('UPDATE mod_payment_windows SET amount_usd = ?, fx_rate_to_usd = ? WHERE id = ?').run(amountUsd, rate, id);
+      this.listener?.onChanged();
+    }
   }
 
   private withoutCards(text: string, sessionId?: string): string {
@@ -1048,6 +1063,41 @@ export class PurchaseWindowManager {
   }
 
   /**
+   * The purchases that are over once their time is up, the next one first. What the agent waits for ends where the user is
+   * asked about it, and an order that was sent has no such time.
+   */
+  private withTime(): readonly { readonly id: string; readonly state: PurchaseWindowState; readonly expires_at: number }[] {
+    return this.db.query<{ id: string; state: PurchaseWindowState; expires_at: number }, []>(
+      `SELECT id, state, expires_at FROM mod_payment_windows
+       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')
+         AND NOT (agent_waits = 1 AND state = 'pending_approval')
+         AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)
+       ORDER BY expires_at`,
+    ).all();
+  }
+
+  /** When the time of the next purchase is up, without those something is being done with right now. */
+  nextEnd(busy: ReadonlySet<string>): number | undefined {
+    return this.withTime().find(({ id }) => !busy.has(id))?.expires_at;
+  }
+
+  /** Ends the purchases whose time is up. Gives how many that were. */
+  endOverdue(busy: ReadonlySet<string> | undefined, nowMs = Date.now()): number {
+    let count = 0;
+    for (const { id, state, expires_at: expiresAt } of this.withTime()) {
+      if (expiresAt > nowMs) break;
+      if (busy?.has(id)) continue;
+      try {
+        this.claimTransition(id, [state], 'expired', state === 'pending_approval' ? NOT_CONFIRMED_IN_TIME : NOT_ORDERED_IN_TIME);
+        count += 1;
+      } catch {
+        // Transitioned meanwhile.
+      }
+    }
+    return count;
+  }
+
+  /**
    * Settles what the last end of GoodVibes left behind:
    * - An order that was sent before the shop answered stays sent, and counts, until somebody has looked in the shop.
    * - A purchase whose card was only being filled in is approved as before: the page is gone with its card, and nothing
@@ -1081,22 +1131,7 @@ export class PurchaseWindowManager {
         // Transitioned meanwhile.
       }
     }
-    const expiredRows = this.db.query<{ id: string; state: PurchaseWindowState }, [number]>(
-      `SELECT id, state FROM mod_payment_windows
-       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?
-         AND NOT (agent_waits = 1 AND state = 'pending_approval')
-         AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
-    ).all(nowMs);
-    let expiredCount = 0;
-    for (const { id, state } of expiredRows) {
-      if (excluded?.has(id)) continue;
-      try {
-        this.claimTransition(id, [state], 'expired', state === 'pending_approval' ? NOT_CONFIRMED_IN_TIME : NOT_ORDERED_IN_TIME);
-        expiredCount += 1;
-      } catch {
-        // Transitioned meanwhile.
-      }
-    }
+    const expiredCount = this.endOverdue(excluded, nowMs);
 
     // The page of the bank went with the browser, so nothing more can come of its check here.
     for (const { id } of this.ordersAtBank()) {

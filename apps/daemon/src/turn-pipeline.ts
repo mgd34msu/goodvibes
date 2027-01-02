@@ -887,7 +887,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       isBeforeReply: true,
       signal,
     });
-    if (!answer.allowed) return { allow: false, decision: 'deny', ...(answer.answered ? { deniedByUser: true as const } :answer.reason ? { reason: answer.reason } : {}) };
+    if (!answer.allowed) return { allow: false, decision: 'deny', ...(answer.answered ? { deniedByUser: true as const } : answer.reason ? { reason: answer.reason } : {}) };
     approvedBeforeReply.set(turnId, deniedBy);
     return undefined;
   };

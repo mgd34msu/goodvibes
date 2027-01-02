@@ -1,5 +1,6 @@
 /** What tells who the owner is: the home folder, the user name and the values of the profile. */
 import type { ExportRedactionContext } from './index.ts';
+import { isOrdinaryName } from './ordinary-names.ts';
 import type { RedactionSpan } from './spans.ts';
 
 /** Next to one of these, a short value or a name is a part of another word. */
@@ -89,6 +90,22 @@ function homeFolders(folder: string): readonly Value[] {
   return ways.map((way) => hiding(way, `${way.slice(0, -name.length)}[REDACTED]`, 'never', 'names'));
 }
 
+/** In front of the name of a user, in a path or a setting. */
+const IN_FRONT_OF_USER = ['/home/', '/Users/', '\\\\Users\\\\', '\\Users\\', '/media/', 'USERNAME=', 'LOGNAME=', 'USER=', '~'];
+
+/** One that is an everyday word is only hidden where it can't be anything else than the name of a user. */
+function userNames(name: string): readonly Value[] {
+  const hidden = '[REDACTED]';
+  if (!isOrdinaryName(name)) return [hiding(name, hidden, 'names', 'names')];
+  return [
+    ...IN_FRONT_OF_USER.map((front) => hiding(`${front}${name}`, `${front}${hidden}`, 'never', 'names')),
+    hiding(`${name}@`, `${hidden}@`, 'names', 'never'),
+    // Whose a file is, as `ls` and `chown` write it
+    ...[' ', ':'].map((between) => hiding(`${name}${between}${name}`, `${hidden}${between}${hidden}`, 'names', 'names')),
+    hiding(`${name}  staff`, `${hidden}  staff`, 'names', 'names'),
+  ];
+}
+
 export class Identity {
   /** It rarely changes, and is asked for with every line of a log and every piece of a reply. */
   private static latest: { readonly key: string; readonly identity: Identity } | undefined;
@@ -116,7 +133,7 @@ export class Identity {
           return hiding(value, '[REDACTED_PROFILE]', joins, joins, ONE_WORD.test(value) && !isInSmallLetters(value));
         }),
       ...(homeDirectory ? homeFolders(homeDirectory) : []),
-      ...(user ? [hiding(user, '[REDACTED]', 'names', 'names')] : []),
+      ...(user ? userNames(user) : []),
     ];
     this.longest = Math.max(0, ...this.values.map(({ text }) => text.length));
     const firsts = this.values.map(({ text }) => escapeRegExp(String.fromCodePoint(text.codePointAt(0)!)));

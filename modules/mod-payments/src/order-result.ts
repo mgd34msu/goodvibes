@@ -2,13 +2,13 @@ import type { BankReading } from './bank-page.ts';
 import type { CheckoutBrowserEngine } from './fill-card.ts';
 import {
   extractMonetaryMinorValues,
-  formatMinorUnits,
   hasForeignCurrencyAmount,
   hasUnparseableMonetaryToken,
   stripInvisibleFormatChars,
   type MinorUnits,
 } from './money.ts';
 import type { NextStep, StepPage } from './checkout-next-step.ts';
+import type { OrderReading } from './order-answer-page.ts';
 
 export interface OrderAnswerTiming {
   /** How long a changed page has to stay the same before the decision model reads it. */
@@ -27,94 +27,8 @@ export const ORDER_OUTCOMES = {
   unclear: 'The shop\'s answer does not show whether it took the order.',
 } as const;
 
-export interface OrderReading {
-  readonly status: 'confirmed' | 'failed' | 'verification_required';
-  /** Only an order number says so, which a page may show before the order is through. */
-  readonly byOrderNumber?: boolean | undefined;
-}
-
-/** A payment service speaks of the payment only, and the order is through once that is. */
-export const PAID_RE =
-  /\bpayment\s+(?:(?:was|is|has\s+been)\s+)?(?:successful|successfully|complete|completed|received|approved|accepted)\b|\b(?:successfully|you(?:['’]ve|\s+have)?)\s+paid\b|\bzahlung\s+(?:war\s+|ist\s+)?erfolgreich\b|\bpaiement\s+(?:a\s+été\s+)?(?:réussi|accepté|effectué)|\bpago\s+(?:realizado|completado|aceptado)\b|\bpagamento\s+(?:completato|riuscito|effettuato)\b|\bbetaling\s+(?:is\s+)?(?:gelukt|geslaagd)\b/i;
-
-/** A shop also writes what happens "once your payment is received", so there a sentence has to say just that and nothing else. */
-const PAID_AT_SHOP_RE = new RegExp(
-  `^[^\\p{L}?]*(?:(?:thank\\s+you|thanks|success|merci|danke|vielen\\s+dank|gracias|grazie|bedankt)[^\\p{L}?]+)?(?:(?:your|the|ihre|die|votre|le|su|el|il|uw|je|de)\\s+)?(?:${PAID_RE.source})(?:[^\\p{L}?]*$|[^\\p{L}?]+(?:and|thank|thanks|we|und|et|y|e|en)\\b)`,
-  'iu',
-);
-
-/**
- * Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome.
- * `isService` is for what a payment service shows in the shop's place.
- */
-export function readOrderAnswer(title: string, text: string, isService = false): OrderReading | null {
-  const cleanTitleLower = stripInvisibleFormatChars(title).toLowerCase();
-  // Long empty stretches would take the expressions below very long.
-  const combined = stripInvisibleFormatChars(`${title}\n${text}`).toLowerCase().replace(/\s{2,}/g, (gap) => (gap.includes('\n') ? '\n' : ' '));
-  // Strip passive reCAPTCHA/hCaptcha/3DS legal footers ("Protected by reCAPTCHA...", "uses 3D Secure")
-  // and conditional support boilerplate ("if your card is declined, contact support") before evaluating
-  // active failure or 3DS/OTP verification cues so a draft `Order #...` on a failure/challenge page
-  // can never be misclassified as `'confirmed'`.
-  const combinedWithoutPassiveDisclosures = combined.replace(
-    /\b(?:protected|secured)\s+by\s+(?:re|h)?captcha\b|\b(?:re|h)?captcha[\s.,:;·—–-]*(?:privacy|terms|and\s+the\s+google)\b|\buses\s+(?:(?:re|h)?captcha|3-?d\s*secure)\b/gi,
-    ' ',
-  );
-  const combinedWithoutHelpDisclosures = combinedWithoutPassiveDisclosures.replace(
-    /\b(?:if|in\s+case)\s+(?:your\s+)?(?:card|payment|order|transaction)?\s*(?:is|was|gets|were)?\s*(?:declined|rejected|failed|fails|unsuccessful)[^.!?\n]*/gi,
-    ' ',
-  );
-  const hasNegatedConfirmation = /\b(?:not|never|unable\s+to\s+be)\s+(?:confirmed|placed|completed)\b/.test(combined);
-  const hasFailureOrVerifyTitle = /\b(?:payment\s+failed|declined|card\s+rejected|verify\s+purchase|3-?d\s*secure|security\s+verification)\b/.test(cleanTitleLower);
-  const hasActiveVerificationChallenge = /3-?d\s*secure|verify\s+(?:your\s+)?(?:purchase|identity|payment|card)|enter\s+(?:the\s+)?(?:\d-digit|verification|security|one-time)\s*code|one-time\s+(?:code|passcode|password)|\botp\b|captcha/.test(
-    combinedWithoutPassiveDisclosures,
-  );
-  const hasActivePaymentFailure = /\b(?:declined|payment\s+failed|could\s+not\s+be\s+processed|card\s+rejected|insufficient\s+funds)\b/.test(
-    combinedWithoutHelpDisclosures,
-  );
-  const hasStrongConfirmation =
-    !hasNegatedConfirmation
-    && !hasFailureOrVerifyTitle
-    && !hasActiveVerificationChallenge
-    && /thank\s+you\s+for\s+your\s+order|order\s+confirmed|your\s+order\s+(?:is|has\s+been)\s+(?:confirmed|placed|received)|receipt\s+emailed|purchase\s+complete/.test(combined);
-  // A page that thanks for the order and also speaks of a failed payment shows neither for certain.
-  if (hasStrongConfirmation) return hasActivePaymentFailure ? null : { status: 'confirmed' };
-  if (hasActiveVerificationChallenge) return { status: 'verification_required' };
-  if (hasActivePaymentFailure) return { status: 'failed' };
-  const isPaid = isService ? PAID_RE.test(combined) : combined.split(/[\n.!;]+/).some((sentence) => PAID_AT_SHOP_RE.test(sentence));
-  if (isPaid && !hasNegatedConfirmation && !hasFailureOrVerifyTitle) return { status: 'confirmed' };
-  const hasOrderRefConfirmation =
-    !hasNegatedConfirmation
-    && !hasFailureOrVerifyTitle
-    && /order\s*(?:#|number)\s*[:#]?\s*[a-z0-9-]{2,}/.test(combined);
-  return hasOrderRefConfirmation ? { status: 'confirmed', byOrderNumber: true } : null;
-}
-
 export const showsAmount = (text: string, amount: MinorUnits, currency: string): boolean =>
   extractMonetaryMinorValues(stripInvisibleFormatChars(text), currency).includes(amount);
-
-// A list of orders says so in its address or its heading; other pages of a shop speak of orders as well.
-const ORDERS_PATH_RE = /order|purchase|bestell|commande|pedido|compra|ordin[ei]|acquist/i;
-const ORDERS_HEADING_RE = /\b(?:your|my|recent|past|previous|all|no)\s+(?:orders|purchases)\b|\b(?:order|purchase)\s+history\b|\b(?:meine|ihre|deine)\s+bestellungen\b|\b(?:mes|vos)\s+commandes\b|\b(?:mis|tus)\s+(?:pedidos|compras)\b|\bi\s+(?:miei|tuoi)\s+ordini\b/i;
-const SIGN_IN_RE = /\b(?:sign|log)[\s-]?in\b|\bpassword\b|\banmelden\b|\bpasswort\b|\bmot de passe\b|\bcontraseña\b/i;
-
-export interface OrderListReading {
-  readonly isMissing: boolean;
-  readonly reason: string;
-}
-
-export const ORDER_IS_MISSING: OrderListReading = { isMissing: true, reason: 'The order is not in the shop\'s list of orders.' };
-
-/** Reads by its wording whether the shop's list of orders lacks an order of this total, and if not, why. */
-export function readOrderList(page: { readonly url: string; readonly title: string; readonly text: string }, total: MinorUnits, currency: string): OrderListReading {
-  const shown = `${page.title}\n${page.text}`;
-  if (/\bloading\b|\bplease\s+wait\b|\bone\s+moment\b/i.test(shown)) return { isMissing: false, reason: 'The page is still loading.' };
-  if (SIGN_IN_RE.test(shown)) return { isMissing: false, reason: 'The page asks to sign in.' };
-  if (!page.text.trim() || !(ORDERS_PATH_RE.test(URL.parse(page.url)?.pathname ?? '') || ORDERS_HEADING_RE.test(shown))) {
-    return { isMissing: false, reason: 'The page does not show the shop\'s list of orders.' };
-  }
-  if (showsAmount(shown, total, currency)) return { isMissing: false, reason: `The page shows ${formatMinorUnits(total, currency)}, so the order may be there.` };
-  return ORDER_IS_MISSING;
-}
 
 const STILL_WORKING_RE =
   /\b(?:processing|submitting|sending|authori[sz]ing|verifying|redirecting|loading|please\s+wait|one\s+moment|just\s+a\s+(?:moment|second)|hold\s+on|do\s+not\s+(?:close|refresh|leave)|don['’]t\s+(?:close|refresh|leave))\b/i;

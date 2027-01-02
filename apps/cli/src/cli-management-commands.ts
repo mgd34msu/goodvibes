@@ -68,8 +68,8 @@ import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/po
 import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-version-data.ts';
 import { readUnexpectedErrors } from '../../daemon/src/unexpected-errors.ts';
+import { AcpChat } from './acp-chat.ts';
 import { historyFor } from './acp-history.ts';
-import { AcpReply } from './acp-reply.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -1207,7 +1207,7 @@ export async function handleAcpCommand(input: {
   const hasOwnerCliOverrides = Boolean(
     parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt,
   );
-  const activeAcpTurns = new Map<string, AcpReply>();
+  const acpChats = new Map<string, AcpChat>();
   const host = createAcpStdioHost(
     {
       async createSession(sessionCwd, mcpServers) {
@@ -1267,21 +1267,12 @@ export async function handleAcpCommand(input: {
         return true;
       },
       // The session may work for the web app or another client too: only what this editor sent is taken back.
-      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
-      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancel(),
-      async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
-        const editor = { onDelta, onToolUpdate, extra };
-        // One is left here when it ended with a question in the editor's chat.
-        const asking = activeAcpTurns.get(sid);
-        const isAnswer = asking?.asksInChat === true;
-        if (!isAnswer) await asking?.giveMissed(editor);
-        const reply = isAnswer ? asking : new AcpReply(client, sid, editor);
-        activeAcpTurns.set(sid, reply);
-        try {
-          return await (isAnswer ? reply.takeAnswer(prompt, editor) : reply.send(prompt));
-        } finally {
-          if (!reply.asksInChat && activeAcpTurns.get(sid) === reply) activeAcpTurns.delete(sid);
-        }
+      cancelSession: async (sid) => acpChats.get(sid)?.cancel(),
+      closeSession: async (sid) => acpChats.get(sid)?.cancel(),
+      runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
+        const chat = acpChats.get(sid) ?? new AcpChat(client, sid);
+        acpChats.set(sid, chat);
+        return chat.send(prompt, { onDelta, onToolUpdate, extra });
       },
     },
     { writeLine: (line) => out(`${line}\n`) },
@@ -1290,12 +1281,12 @@ export async function handleAcpCommand(input: {
   const inflightLines = new Set<Promise<void>>();
   let acpShuttingDown = false;
   const abortActiveTurns = (): void => {
-    for (const reply of [...activeAcpTurns.values()]) {
-      const timer = setTimeout(() => reply.abort(), 1500);
+    for (const chat of acpChats.values()) {
+      const timer = setTimeout(() => chat.abort(), 1500);
       timer.unref();
-      void reply.cancel().finally(() => {
+      void chat.cancel().finally(() => {
         clearTimeout(timer);
-        reply.abort();
+        chat.abort();
       });
     }
   };

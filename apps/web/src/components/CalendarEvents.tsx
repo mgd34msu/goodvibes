@@ -293,6 +293,7 @@ export function CalendarEvents({
                 {isInvitation(ev) && hasDatesToAnswer(ev) && (
                   <select
                     className="gv-select"
+                    style={{ flexBasis: '100%' }}
                     aria-label={`What is answered of ${ev.title}`}
                     value={scopeOf(ev)}
                     onChange={(e) => setAnsweredWhole(e.target.value === 'series' ? ev.id : undefined)}

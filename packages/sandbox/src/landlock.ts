@@ -511,10 +511,7 @@ export function buildLandlockWrappedCommand(
     if (isClosedInOtherHome(norm, realHome) || matchesForbiddenSystemPath(norm)) return false;
     if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
     if (overlapsDenied(norm, !isWritable && allowV4WorktreeRo)) return false;
-    if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
-      return false;
-    }
-    return true;
+    return !(isWritable && /^\/(?:opt|nix|gnu)(?:\/|$)/.test(norm));
   };
 
   const roSet = new Set<string>();
@@ -553,6 +550,7 @@ export function buildLandlockWrappedCommand(
     '/dev/tty',
     '/opt',
     '/nix/store',
+    '/gnu/store',
   ]) {
     addRoIfExists(sysRo);
   }

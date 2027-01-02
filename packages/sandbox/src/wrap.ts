@@ -68,7 +68,7 @@ import { type GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { withKeptFolders } from './sandbox-support-folders.ts';
 import { closedInWorktree } from './worktree-guard.ts';
 import { tmpOnMac } from './mac-tmp.ts';
-import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
+import { isSystemPath, LINUXBREW_FOLDER, programPlaces, SYSTEM_FOLDERS } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-path-guard.ts';
 import { explainRefusedChanges, explainRefusedSettings, type FoldersNotToChange } from './refused-change-hints.ts';
 import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
@@ -493,7 +493,7 @@ function wrapCommand(
       const addedRoBinds: string[] = [];
       /** Where one of them really is, if programs look for it under another path. That one was checked, so that one is shown. */
       const realPlaces = new Map<string, string>();
-      const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
+      const seenRoBinds = new Set<string>([...SYSTEM_FOLDERS, '/tmp', '/proc', '/dev']);
       const effectiveArgv = ownProgram ? throughOwnBun(argv, OWN_PROGRAM_AT) : [...argv];
       if (ownProgram) {
         addedRoBinds.push(OWN_PROGRAM_AT);
@@ -567,9 +567,7 @@ function wrapCommand(
             ) {
               continue;
             }
-            if (['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc'].some((p) => candidate === p || candidate.startsWith(`${p}/`))) {
-              continue;
-            }
+            if (isSystemPath(candidate)) continue;
             seenRoBinds.add(candidate);
             addedRoBinds.push(candidate);
             realPlaces.set(candidate, realCandidate);
@@ -646,10 +644,7 @@ function wrapCommand(
         ) {
           return false;
         }
-        if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
-          return false;
-        }
-        return true;
+        return !(isWritable && /^\/(?:opt|nix|gnu)(?:\/|$)/.test(norm));
       };
       const safeExtraRoPaths: string[] = [];
       /** The paths by which the caller knows them, where links are on the way. */
@@ -1282,7 +1277,7 @@ function wrapCommand(
               || (realHome !== '' && (realTarget === realHome || !escapesRelative(relative(realTarget, realHome))));
             if (!targetIsProtectedOrHomeAncestor) {
               const realInsideBound = isStrictlyInsideAnyRoot(realTarget, hostBoundRoots);
-              const realInRoSystem = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/opt', '/nix/store'].some((p) => realTarget === p || realTarget.startsWith(`${p}/`));
+              const realInRoSystem = isSystemPath(realTarget);
               try {
                 const targetStat = statSync(realTarget);
                 coverDirOnOverlay = targetStat.isDirectory();
@@ -1534,10 +1529,7 @@ function wrapCommand(
             '--ro-bind', '/usr', '/usr',
             '--ro-bind', '/bin', '/bin',
             '--ro-bind-try', '/sbin', '/sbin',
-            '--ro-bind', '/lib', '/lib',
-            ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-            ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
-            ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+            ...['/lib', '/lib64', '/opt', '/nix/store', '/gnu/store'].flatMap((path) => (existsSync(path) ? ['--ro-bind', path, path] : [])),
             '--ro-bind', '/etc', '/etc',
             '--proc', '/proc',
             '--dev', '/dev',

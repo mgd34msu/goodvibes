@@ -9,8 +9,8 @@ export interface ProgramPlace {
 }
 
 /** Seen by every command already. */
-const SYSTEM_FOLDERS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc'];
-const isSystemPath = (path: string): boolean => SYSTEM_FOLDERS.some((folder) => isPathAtOrInside(path, folder));
+export const SYSTEM_FOLDERS: readonly string[] = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/gnu/store', '/etc'];
+export const isSystemPath = (path: string): boolean => SYSTEM_FOLDERS.some((folder) => isPathAtOrInside(path, folder));
 
 /** Where Homebrew installs on Linux: below /home, but nobody's home folder. */
 export const LINUXBREW_FOLDER = '/home/linuxbrew/.linuxbrew';

@@ -638,7 +638,7 @@ export function InspectorPanels(props: {
     if (file?.isNew) {
       onNotifyRef.current(`${filePath} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`, 'info');
     } else if (cwd) {
-      setConfirmRevertFilePath({ filePath, cwd, ...(file?.oldPath ? { oldPath: file.oldPath } : {}) });
+      setConfirmRevertFilePath({ filePath, cwd, ...(file?.renamedFrom ? { oldPath: file.renamedFrom } : {}) });
     }
   }, []);
 

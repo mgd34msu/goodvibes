@@ -21,6 +21,44 @@ export const isInIndex = (s: GitFileState): boolean => !isConflicted(s) && Boole
 /** Something about it is not staged. */
 export const isInFolder = (s: GitFileState): boolean => isConflicted(s) || (Boolean(s.worktreeStatus) && s.worktreeStatus !== ' ');
 
+/** By name. A renamed file is there under both. */
+export function statesByName(status: readonly GitFileState[]): ReadonlyMap<string, GitFileState> {
+  const states = new Map<string, GitFileState>();
+  for (const s of status) {
+    states.set(s.path, s);
+    if (s.oldPath && s.indexStatus === 'R') states.set(s.oldPath, { path: s.oldPath, indexStatus: 'D', worktreeStatus: ' ' });
+  }
+  return states;
+}
+
+/** What Git has to be told for a file besides its name. */
+export interface PathsOfFile {
+  /** What it was called in the last commit, when that is another name. */
+  readonly renamedFrom?: string | undefined;
+  /** For `git add` and `git reset`: a renamed file is two paths. */
+  readonly toStage: readonly string[];
+  readonly toUnstage: readonly string[];
+}
+
+/**
+ * The comparison with what is staged tells the old name of a renamed file, and the one of what is not staged doesn't. But
+ * `git.status` does. `isStagedView`: the file is from the former.
+ */
+export function pathsOfFile(
+  { path, oldPath }: Pick<GitFileState, 'path' | 'oldPath'>,
+  states: ReadonlyMap<string, GitFileState>,
+  isStagedView: boolean,
+): PathsOfFile {
+  const state = states.get(path);
+  const renamedFrom = oldPath ?? (state?.indexStatus === 'R' ? state.oldPath : undefined);
+  const paths = renamedFrom ? [path, renamedFrom] : [path];
+  return {
+    ...(renamedFrom ? { renamedFrom } : {}),
+    toStage: paths.filter((one) => { const s = states.get(one); return s ? isInFolder(s) : !isStagedView; }),
+    toUnstage: paths.filter((one) => { const s = states.get(one); return s ? isInIndex(s) : isStagedView; }),
+  };
+}
+
 /** The views of the changes: all of them since the last commit, a part of them, or those of the files that one chat has changed. */
 export type ChangesView = 'head' | 'unstaged' | 'staged' | 'chat';
 

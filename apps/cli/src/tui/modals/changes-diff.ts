@@ -1,4 +1,4 @@
-import { commitHooksLine, commitRunLine, nothingInView } from '@goodvibes/client-runtime';
+import { commitHooksLine, commitRunLine, nothingInView, type PathsOfFile } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, mayCall, type CommitRun, type CommitState, type LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
@@ -58,18 +58,15 @@ const NOTHING_IN: Readonly<Record<ChangesViewScope, string>> = {
   session: 'nothing from this chat',
 };
 
-export interface ChangedFileEntry {
+export interface ChangedFileEntry extends Partial<PathsOfFile> {
   readonly path: string;
-  /** Where a renamed file was before. */
+  /** Where a renamed file was before, in what is compared. */
   readonly oldPath?: string | undefined;
   readonly added: number;
   readonly removed: number;
   /** All of its changes are staged. */
   readonly staged?: boolean | undefined;
   readonly partlyStaged?: boolean | undefined;
-  /** What `git add` and `git reset` have to be told for it: a renamed file is two paths. */
-  readonly toStage?: readonly string[] | undefined;
-  readonly toUnstage?: readonly string[] | undefined;
   readonly reviewed?: boolean | undefined;
   /** What happened to it besides its lines, such as "new" or "renamed from a.txt". */
   readonly what?: string | undefined;

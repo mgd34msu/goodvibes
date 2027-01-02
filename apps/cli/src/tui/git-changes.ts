@@ -1,4 +1,4 @@
-import { isConflicted, isInFolder, isInIndex, whyNotLoaded, type GitFileState } from '@goodvibes/client-runtime';
+import { isConflicted, isInFolder, isInIndex, pathsOfFile, statesByName, whyNotLoaded, type GitFileState } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { computeSemanticDiff } from './semantic-diff.ts';
 import type { ChangedFileEntry, ChangesViewScope } from './modals/changes-diff.ts';
@@ -239,11 +239,7 @@ export function readChangedFiles(
 ): ChangedFileEntry[] {
   const cannotBeRead = new Set(unreadable);
   const files = new Map(splitDiff(diff).map((file) => [file.path, file]));
-  const states = new Map<string, GitFileState>();
-  for (const s of status) {
-    states.set(s.path, s);
-    if (s.oldPath && s.indexStatus === 'R') states.set(s.oldPath, { path: s.oldPath, indexStatus: 'D', worktreeStatus: ' ' });
-  }
+  const states = statesByName(status);
   const inDiff = new Set(files.keys());
   for (const { path, oldPath } of counts ?? []) if (!files.has(path)) files.set(path, { ...changesOf(path), oldPath });
   const moved = new Set([...files.values()].map((file) => file.oldPath));
@@ -259,9 +255,8 @@ export function readChangedFiles(
 
   const countOf = new Map((counts ?? []).map((count) => [count.path, count]));
   return [...files.values()].map((file) => {
-    const paths = file.oldPath ? [file.path, file.oldPath] : [file.path];
-    const toUnstage = paths.filter((path) => { const s = states.get(path); return s ? isInIndex(s) : scope === 'staged'; });
-    const toStage = paths.filter((path) => { const s = states.get(path); return s ? isInFolder(s) : scope !== 'staged'; });
+    const paths = pathsOfFile(file, states, scope === 'staged');
+    const { toStage, toUnstage } = paths;
     const count = countOf.get(file.path) ?? file;
     // One without lines, such as a picture, can be behind the end as well
     const isCut = count.added !== file.added || count.removed !== file.removed || (count !== file && !inDiff.has(file.path));
@@ -277,8 +272,7 @@ export function readChangedFiles(
       removed: count.removed,
       staged: toUnstage.length > 0 && toStage.length === 0,
       ...(toUnstage.length > 0 && toStage.length > 0 ? { partlyStaged: true } : {}),
-      toStage,
-      toUnstage,
+      ...paths,
       ...(what ? { what } : {}),
       ...(names && names.totalChanges > 0 ? { semanticDiff: names } : {}),
       ...(file.lines.length > 0

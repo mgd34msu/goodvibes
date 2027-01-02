@@ -540,7 +540,7 @@ export function handleChangesModalKey(
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-        wm.statusNotice = `Press "r" again within 5s to undo ${revertingHunk ? 'the first change in' : 'all changes to'} ${cur.path}${cur.oldPath && !revertingHunk ? `, back to its old name ${cur.oldPath}` : ''} (Esc to cancel)`;
+        wm.statusNotice = `Press "r" again within 5s to undo ${revertingHunk ? 'the first change in' : 'all changes to'} ${cur.path}${cur.renamedFrom && !revertingHunk ? `, back to its old name ${cur.renamedFrom}` : ''} (Esc to cancel)`;
         actions.renderNow();
         return;
       }
@@ -550,7 +550,7 @@ export function handleChangesModalKey(
       actions.renderNow();
       const revertPromise = revertingHunk
         ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
-        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path, ...(cur.oldPath ? { oldPath: cur.oldPath } : {}) });
+        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path, ...(cur.renamedFrom ? { oldPath: cur.renamedFrom } : {}) });
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;

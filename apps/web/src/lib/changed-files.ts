@@ -1,4 +1,4 @@
-import { isInFolder, isInIndex, type GitFileState } from '@goodvibes/client-runtime';
+import { isInFolder, isInIndex, pathsOfFile, statesByName, type GitFileState, type PathsOfFile } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff, type ParsedDiffFile } from './diff-parser.ts';
 
 /** What `git.diff` says of the changes, new files included. */
@@ -15,16 +15,13 @@ export interface GitChanges {
   readonly unreadable?: readonly string[] | undefined;
 }
 
-export interface ChangedFile extends ParsedDiffFile {
+export interface ChangedFile extends ParsedDiffFile, PathsOfFile {
   readonly isStaged: boolean;
   readonly isUnstaged: boolean;
   /** Git was not told of the file yet, so nothing could bring it back. */
   readonly isNew: boolean;
   /** Not all of its lines are here yet. */
   readonly isCut: boolean;
-  /** What `git add` and `git reset` have to be told for it: a renamed file is two paths. */
-  readonly toStage: readonly string[];
-  readonly toUnstage: readonly string[];
 }
 
 /** Whether some of the changes are staged and others are not. */
@@ -75,11 +72,7 @@ export function listChangedFiles(
   }
   const unreadable = new Set(changes.unreadable);
 
-  const states = new Map<string, GitFileState>();
-  for (const s of status) {
-    states.set(s.path, s);
-    if (s.oldPath && s.indexStatus === 'R') states.set(s.oldPath, { path: s.oldPath, indexStatus: 'D', worktreeStatus: ' ' });
-  }
+  const states = statesByName(status);
   const moved = new Set([...files.values()].map((file) => file.oldPath));
   const folders = foldersOf(files.keys());
   for (const s of status) {
@@ -97,9 +90,8 @@ export function listChangedFiles(
   }
 
   return [...files.values()].map((file) => {
-    const paths = file.oldPath ? [file.path, file.oldPath] : [file.path];
-    const toUnstage = paths.filter((path) => { const s = states.get(path); return s ? isInIndex(s) : mode === 'staged'; });
-    const toStage = paths.filter((path) => { const s = states.get(path); return s ? isInFolder(s) : mode !== 'staged'; });
+    const paths = pathsOfFile(file, states, mode === 'staged');
+    const { toStage, toUnstage } = paths;
     const count = countOf.get(file.path);
     const isNew = !file.oldPath && toUnstage.length === 0 && (states.get(file.path)?.indexStatus ?? '?') === '?';
     return {
@@ -110,8 +102,7 @@ export function listChangedFiles(
       isUnstaged: toStage.length > 0 && !isNew,
       isNew,
       isCut: count !== undefined && (count.added !== file.additions || count.removed !== file.deletions || (file.lines.length === 0)),
-      toStage,
-      toUnstage,
+      ...paths,
     };
   });
 }

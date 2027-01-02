@@ -399,12 +399,14 @@ export interface MainKeys {
   readonly menu: string;
   readonly autonomy: string;
   readonly fleet: string;
+  readonly bottom: string;
 }
 
 export const mainKeys = (kb: KeybindingsManager): MainKeys => ({
   menu: keyOfAction(kb, 'palette.open'),
   autonomy: keyOfAction(kb, 'mode.cycle'),
   fleet: keyOfAction(kb, 'fleet.toggle'),
+  bottom: keyOfAction(kb, 'scroll.bottom'),
 });
 
 /** What is pressed for an action after the first key of two. */

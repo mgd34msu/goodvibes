@@ -900,7 +900,7 @@ export interface CompositorHeaderState {
   readonly autonomyLevel?: AutonomyLevel | undefined;
   /** This connection may not change the autonomy level. */
   readonly isLimited?: boolean | undefined;
-  readonly keys?: Pick<MainKeys, 'menu' | 'autonomy' | 'fleet'> | undefined;
+  readonly keys?: MainKeys | undefined;
   readonly gitBranch?: string | undefined;
   /** The chat was given none of its own. Where there is little room, this one goes first. */
   readonly isBranchOfFolder?: boolean | undefined;
@@ -2015,7 +2015,9 @@ export function buildScreenFrame(
     }
 
     if (hasScrollPill) {
-      const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
+      // End moves in what is written, and what is typed during a search goes into the search.
+      const key = state.search?.active ? '' : state.composer.isEmpty() ? 'End' : state.header.keys?.bottom ?? 'Ctrl+End';
+      const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below${key && ` · ${key}`}) `;
       const pill = noColor
         ? pillPlain
         : `${bg(tokens.backgroundSelected)}${fg(readableOn(tokens.backgroundSelected, tokens.primary), { bold: true })}${pillPlain}${rst}`;

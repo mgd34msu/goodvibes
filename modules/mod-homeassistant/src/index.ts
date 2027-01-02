@@ -106,6 +106,13 @@ const MAX_ACTION_CHARS = 2_000;
 const AGENT_DEVICE_ROWS = 60;
 /** Home Assistant tells which room a device is in only through a template. */
 const ROOMS_TEMPLATE = '{% set ns = namespace(rooms=[]) %}{% for a in areas() %}{% set ns.rooms = ns.rooms + [[area_name(a), area_entities(a)]] %}{% endfor %}{{ ns.rooms | to_json }}';
+/** The entities in rooms, devices and the like. In a room an action of an integration only reaches those of that integration. */
+const ENTITIES_TEMPLATE = `{% set own = integration_entities(domain) %}{% set ns = namespace(areas=areas, ids=own if all else []) %}
+{% for id in floors %}{% set ns.areas = ns.areas + floor_areas(id) %}{% endfor %}
+{% for id in ns.areas %}{% set ns.ids = ns.ids + area_entities(id) %}{% endfor %}
+{% for id in labels %}{% set ns.ids = ns.ids + label_entities(id) %}{% endfor %}
+{% if own %}{% set ns.ids = ns.ids | select('in', own) | list %}{% endif %}
+{% for id in devices %}{% set ns.ids = ns.ids + device_entities(id) %}{% endfor %}{{ ns.ids | to_json }}`;
 // Tokens must never be unresolved secret references of any URI scheme (op://, secret://, goodvibes://, vault://, aws-sm://, custom://, etc.) or env:/file: refs.
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 // URLs legitimately use http:// or https://, so only non-HTTP(S) URI schemes or env:/file: refs are external secret references.
@@ -198,6 +205,31 @@ const INDIRECT_HA_ENTITY_DOMAINS = new Set([
   'esphome',
 ]);
 
+/** The other domains whose actions are Home Assistant's own. All that are in none of these lists come from an integration. */
+const OTHER_OWN_HA_DOMAINS = new Set([
+  'ai_task', 'air_quality', 'binary_sensor', 'button', 'calendar', 'climate', 'cloud', 'counter', 'date', 'datetime',
+  'device_tracker', 'event', 'fan', 'frontend', 'homeassistant', 'humidifier', 'image', 'image_processing', 'input_boolean',
+  'input_button', 'input_datetime', 'input_number', 'input_select', 'input_text', 'lawn_mower', 'light', 'logbook', 'logger',
+  'media_player', 'notify', 'number', 'persistent_notification', 'person', 'recorder', 'remote', 'schedule', 'select', 'sensor',
+  'stt', 'switch', 'system_log', 'tag', 'text', 'time', 'timer', 'todo', 'tts', 'update', 'vacuum', 'wake_word', 'water_heater',
+  'weather', 'zone',
+]);
+
+/** What integrations call the actions that only lock, close or arm something. Home Assistant's own ones like them need no user either. */
+const SECURING_ACTION_RE = /^(?:(?:alarm_)?arm(?:_(?:home|away|night|vacation))?|lock|close(?:_(?:cover|cover_tilt|valve))?)$/;
+
+/** The ones that open something whatever they are given. */
+const UNLOCKING_ACTION_RE = /unlock|unlatch|disarm|lock_n_go/;
+
+const isFromIntegration = (domain: string): boolean =>
+  ![PHYSICAL_SECURITY_HA_DOMAINS, INDIRECT_HA_ENTITY_DOMAINS, BLOCKED_HA_RCE_DOMAINS, OTHER_OWN_HA_DOMAINS].some((known) => known.has(domain));
+
+/** Whether an action of an integration can do more to a lock or an alarm than to lock or arm it. An alarm that is forced leaves out what is open. */
+const canUnprotect = (domain: string, service: string, data: Record<string, unknown>): boolean => isFromIntegration(domain)
+  && !(SECURING_ACTION_RE.test(service) && !Object.keys(data).some((name) => /force|bypass/i.test(name)));
+
+const isPhysicalSecurityEntity = (entityId: string): boolean => PHYSICAL_SECURITY_HA_DOMAINS.has(entityId.split('.', 1)[0]!);
+
 const OPAQUE_HA_TARGET_SELECTORS = new Set([
   'area_id',
   'device_id',
@@ -289,6 +321,16 @@ function targetsPhysicalSecurityEntity(data: Record<string, unknown>): boolean {
   return false;
 }
 
+/** What an action aims at without naming the entities, by the names `ENTITIES_TEMPLATE` has for them; undefined when it names them all. */
+function wideTargetsOf(domain: string, data: Record<string, unknown>): Record<string, unknown> | undefined {
+  const { target } = data;
+  const aims = [data, ...(typeof target === 'object' && target !== null ? [target as Record<string, unknown>] : [])];
+  const of = (selector: string): string[] => aims.flatMap((aim) => aim[selector] ?? []).flatMap((value) => String(value).split(','))
+    .map((value) => value.trim()).filter(Boolean);
+  const wide = { devices: of('device_id'), areas: of('area_id'), floors: of('floor_id'), labels: of('label_id'), all: of('entity_id').includes('all') };
+  return wide.all || [wide.devices, wide.areas, wide.floors, wide.labels].some((ids) => ids.length > 0) ? { ...wide, domain } : undefined;
+}
+
 const RESERVED_HA_CORE_EVENTS = new Set([
   'call_service',
   'state_changed',
@@ -377,6 +419,8 @@ function actionLine({ domain = '', service = '', data = {} }: { readonly domain?
 
 /** Where the user can still run an action that a level started without asking them. */
 const WHERE_TO_CONFIRM = 'They can run it themselves: in the web app under Personal, Home Assistant, Something Else, or in the terminal app under Home Assistant in the menu, Run another action.';
+const protectsHome = (action: string): string =>
+  `"${action}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${WHERE_TO_CONFIRM}`;
 
 /** Why Home Assistant refused a request, in its own words where it gives some. */
 async function refusalOf(resp: Response): Promise<Error> {
@@ -550,7 +594,24 @@ export class HomeAssistantClient {
       || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
       || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data))
+      || (canUnprotect(domain, service, data)
+        && (UNLOCKING_ACTION_RE.test(service) || inspectServiceTargets(data).entityIds.some(isPhysicalSecurityEntity)))
     );
+  }
+
+  /**
+   * The same for an action of an integration on a device, a room or the like, when Home Assistant has to say what is there.
+   * It only tells an administrator; without that, the name of the action decides alone.
+   */
+  private async assertHarmlessThere(domain: string, service: string, data: Record<string, unknown>): Promise<void> {
+    if (!canUnprotect(domain, service, data) || this.isServiceExplicitlyAllowed(domain, service)) return;
+    const wide = wideTargetsOf(domain, data);
+    if (!wide) return;
+    const entities = await this.fillIn(ENTITIES_TEMPLATE, wide).then((answer) => z.array(z.string()).parse(JSON.parse(answer))).catch(() => []);
+    const protecting = entities.filter(isPhysicalSecurityEntity);
+    if (protecting.length > 0) {
+      throw new Error(`${protectsHome(`${domain}.${service}`)} There it would reach ${protecting.slice(0, AGENT_DEVICE_ROWS).join(', ')}. Name what you mean with entity_id.`);
+    }
   }
 
   private assertServicePermitted(
@@ -570,11 +631,7 @@ export class HomeAssistantClient {
         `GoodVibes doesn't use "${key}" of Home Assistant: actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked.`,
       );
     }
-    if (ownerConfirmedPhysicalSecurity !== true && this.needsUser(domain, service, data)) {
-      throw new Error(
-        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once the user confirms it. ${WHERE_TO_CONFIRM}`,
-      );
-    }
+    if (ownerConfirmedPhysicalSecurity !== true && this.needsUser(domain, service, data)) throw new Error(protectsHome(key));
   }
 
   private assertEventPermitted(eventType: string): void {
@@ -780,7 +837,12 @@ export class HomeAssistantClient {
 
   /** The room each entity is in, by entity_id. Reading them takes an administrator's token; the error says why it failed. */
   async listRooms(sessionId?: string): Promise<ReadonlyMap<string, string>> {
-    this.assertNotDisposed();
+    const rooms = roomsIn(await this.fillIn(ROOMS_TEMPLATE));
+    this.recordResponseRead(sessionId, 'rooms', rooms);
+    return new Map(rooms.flatMap(([room, ids]) => ids.map((id) => [id, room] as const)));
+  }
+
+  private fillIn(template: string, variables?: Record<string, unknown>): Promise<string> {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
@@ -788,7 +850,7 @@ export class HomeAssistantClient {
         const resp = await this.haRequest(baseUrl, '/api/template', {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify({ template: ROOMS_TEMPLATE }),
+          body: JSON.stringify({ template, ...(variables ? { variables } : {}) }),
         }, signal, gen);
         if (resp.status === 401 || resp.status === 403) {
           await resp.body?.cancel().catch(() => {});
@@ -797,10 +859,9 @@ export class HomeAssistantClient {
         if (!resp.ok) {
           throw await refusalOf(resp);
         }
-        const json = roomsIn(await answerIn(resp));
+        const answer = await answerIn(resp);
         this.assertRequestActive(signal, gen);
-        this.recordResponseRead(sessionId, 'rooms', json);
-        return new Map(json.flatMap(([room, ids]) => ids.map((id) => [id, room] as const)));
+        return answer;
       } catch (err) {
         throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
@@ -873,6 +934,7 @@ export class HomeAssistantClient {
     const d = assertSafeHaSlug(domain, 'domain');
     const s = assertSafeHaSlug(service, 'service');
     this.assertServicePermitted(d, s, data, options?.ownerConfirmedPhysicalSecurity);
+    if (options?.ownerConfirmedPhysicalSecurity !== true) await this.assertHarmlessThere(d, s, data);
     const answer = await this.act(`${d}.${s}`, `/api/services/${d}/${s}${options?.returnResponse ? '?return_response' : ''}`, data, options);
     this.recordResponseRead(sessionId ?? options?.sessionId, `${d}.${s}`, answer);
     return answer;

@@ -1,5 +1,5 @@
 /** What the setup of the assistant and its settings have in common: how it looks, what it looks at, and what goes to which channel. */
-import { useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Dices, ImagePlus } from 'lucide-react';
 import {
   anotherFigure, ASSISTANT_WORDS, CHANNEL_GETS, channelGets, channelKindName, FIGURE_COLORS, FIGURE_PARTS, figureChoiceName, loadAssistantSources, lookedAtParts, withChannel,
@@ -12,6 +12,7 @@ import type { AssistantHere } from '../lib/assistant-state.ts';
 import { useTypedRef } from '../lib/page-state.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/use-readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
 import { AssistantFace } from './AssistantFace.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { EmailAccounts } from './MailSetup.tsx';
@@ -64,12 +65,20 @@ export function AssistantAway({ here, client, onNotify, onLeave }: Pick<Assistan
   );
 }
 
-/** Whether there is a briefing, and when. A time is stored once it is whole. */
+/**
+ * Whether there is a briefing, and when. The browser reports each key of a time as a whole one, 01:00 on the way to 18:30, so
+ * it is stored when the field is left, also with the whole page.
+ */
 export function Briefing({ time, title, onChange }: { readonly time: string | null; readonly title: ReactNode; readonly onChange: (time: string | null) => void }) {
   const [typed, setTyped] = useState<string>();
   /** Switched on again, it comes when it came before. */
   const last = useRef(time ?? BRIEFING_TIME);
   if (time !== null) last.current = time;
+  const store = useStableCallback((): void => {
+    setTyped(undefined);
+    if (typed && typed !== time) onChange(typed);
+  });
+  useEffect(() => store, [store]);
   return (
     <>
       <div className="gv-setting-row">
@@ -84,12 +93,9 @@ export function Briefing({ time, title, onChange }: { readonly time: string | nu
             type="time"
             aria-label="Time of the briefing"
             value={typed ?? time}
-            onChange={(event) => {
-              const now = event.target.value;
-              setTyped(now);
-              if (now) onChange(now);
-            }}
-            onBlur={() => setTyped(undefined)}
+            onChange={(event) => setTyped(event.target.value)}
+            onKeyDown={({ key }) => { if (key === 'Enter') store(); }}
+            onBlur={store}
           />
         </label>
       )}

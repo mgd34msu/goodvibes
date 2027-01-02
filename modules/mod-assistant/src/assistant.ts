@@ -189,6 +189,8 @@ interface Without {
 }
 
 interface Briefing {
+  /** None came, as its time had passed when it was chosen. */
+  readonly isLeftOut?: boolean | undefined;
   /** When it is tried again, after it failed. */
   readonly againAt?: number | undefined;
   readonly without?: Without | undefined;
@@ -428,10 +430,13 @@ export class Assistant {
     const wanted = this.forAll(chosen);
     const before = this.settings;
     const settings = this.changed(wanted);
+    /** That of today is being written, or as soon as there is nothing in its way. */
+    const isBriefingDue = (this.nextBriefing(before)?.at ?? NEVER) <= this.now();
     this.store.together(() => {
       this.store.put(SETTINGS, ONE, settings);
       if (settings.look.kind === 'figure') this.store.drop(PICTURE, ONE);
       if (before.briefingTime === null) this.beginBriefings(settings);
+      else if (settings.briefingTime !== before.briefingTime && !isBriefingDue) this.beginWithNewTime(settings);
     });
     const { chat } = this;
     if (chat && settings.name !== before.name) this.host.rename(chat, settings.name);
@@ -1378,25 +1383,38 @@ export class Assistant {
   /** The next briefing, in the past when it is due, and the day it is for. */
   private nextBriefing({ briefingTime } = this.settings): { readonly at: number; readonly day: string; readonly without?: Without | undefined } | undefined {
     if (briefingTime === null) return undefined;
+    const today = this.briefingOn(0, briefingTime);
+    const given = this.store.get<Briefing>(BRIEFING, today.day);
+    if (!given) return today;
+    const tomorrow = this.briefingOn(1, briefingTime);
+    return given.againAt !== undefined && given.againAt < tomorrow.at ? { at: given.againAt, day: today.day, without: given.without } : tomorrow;
+  }
+
+  /** That of today, or so many days later, by the time chosen for it. */
+  private briefingOn(daysLater: number, briefingTime: string): { readonly at: number; readonly day: string } {
     const zone = this.host.timeZone();
     const [hour = 0, minute = 0] = briefingTime.split(':').map(Number);
     const { year, month, day } = calendarDayIn(zone, new Date(this.now()));
-    const today = dayText(year, month, day);
-    const given = this.store.get<Briefing>(BRIEFING, today);
-    if (!given) return { at: momentIn(zone, Date.UTC(year, month - 1, day, hour, minute)), day: today };
-    const tomorrow = momentIn(zone, Date.UTC(year, month - 1, day + 1, hour, minute));
-    return given.againAt !== undefined && given.againAt < tomorrow
-      ? { at: given.againAt, day: today, without: given.without }
-      : { at: tomorrow, day: dayText(year, month, day + 1) };
+    return { at: momentIn(zone, Date.UTC(year, month - 1, day + daysLater, hour, minute)), day: dayText(year, month, day + daysLater) };
   }
 
-  /** Lets the briefing of today go when its time has passed. The first one tells what has been since the day before now, whenever it comes. */
+  /** The first one tells what has been since the day before now, whenever it comes. */
   private beginBriefings(settings: AssistantSettings): void {
-    const next = this.nextBriefing(settings);
-    if (!next) return;
+    if (settings.briefingTime === null) return;
+    this.beginWithNewTime(settings);
+    this.store.put(LAST, 'briefed', { at: Math.max(this.lastAt(LAST, 'briefed'), this.now() - DAY_MS) } satisfies Moment);
+  }
+
+  /** The briefing of today is left out when its new time has passed already, until one is chosen that is still to come. */
+  private beginWithNewTime({ briefingTime }: AssistantSettings): void {
+    if (briefingTime === null) return;
     const now = this.now();
-    if (next.at <= now) this.store.put(BRIEFING, next.day, {} satisfies Briefing);
-    this.store.put(LAST, 'briefed', { at: Math.max(this.lastAt(LAST, 'briefed'), now - DAY_MS) } satisfies Moment);
+    const { at, day } = this.briefingOn(0, briefingTime);
+    const given = this.store.get<Briefing>(BRIEFING, day);
+    // It has come, or is tried again later.
+    if (given && !given.isLeftOut && (given.againAt ?? NEVER) > now) return;
+    if (at > now) this.store.drop(BRIEFING, day);
+    else this.store.put(BRIEFING, day, { isLeftOut: true } satisfies Briefing);
   }
 
   private nextLookAt(open: readonly AssistantItem[]): number | undefined {

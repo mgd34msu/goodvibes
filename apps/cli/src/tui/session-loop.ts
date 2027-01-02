@@ -2683,7 +2683,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:cloudflare', label: 'Cloudflare', category: 'Screen', detail: 'Reach GoodVibes under a name of your own domain: set it up, open and close the tunnel, and switch it off' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
-      { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
+      { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, save it as a file, or add use that GoodVibes did not see' },
       { id: '__modal:diagnostics', label: 'Diagnostics', category: 'Screen', detail: 'How GoodVibes does: its version, its database, modules that did not start, and unexpected errors' },
       { id: '__modal:keys', label: 'Keys and Passwords', category: 'Screen', detail: 'What GoodVibes keeps encrypted: see the names, store one, replace or delete it' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What listens, writes down, answers and speaks: enter a key, add your own server, choose the models and the voice' },

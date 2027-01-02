@@ -115,6 +115,8 @@ export function createEmailModule(
         'mod_email_missing_copies',
         'mod_email_draft_copies',
         'mod_email_expectations',
+        'mod_email_settings_mailbox',
+        'mod_email_returned',
       ]);
       disposed = false;
       tellAccounts();

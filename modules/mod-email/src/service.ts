@@ -127,7 +127,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'copy_of')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN copy_of TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_email_attachments_copy ON mod_email_attachments(copy_of) WHERE copy_of IS NOT NULL');
   },
-}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION];
+}, LONG_TEXTS_MIGRATION, DRAFT_COPIES_MIGRATION, SETTINGS_MAILBOX_MIGRATION, RETURNED_MAILS_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -201,7 +201,7 @@ import {
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
 import { withDrafts } from './imap-drafts.ts';
-import { fetchNewViaImap, walkInbox } from './imap-inbox.ts';
+import { fetchNewViaImap, numbersInInbox, walkInbox } from './imap-inbox.ts';
 import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
 import { withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
@@ -234,7 +234,7 @@ import {
 } from './mime.ts';
 import { isIncompleteMail, keepAnswers, lookAtOldMails, waitingMail, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './mail-repair.ts';
 import { OlderMails, type MailboxOnServer, type OnServer } from './server-mail-list.ts';
-import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
+import { outlookIdsInInbox, readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
 import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 import {
   attachmentsOfListed,
@@ -244,6 +244,7 @@ import {
   type ListedAttachment,
   type MailAttachments,
 } from './received-attachments.ts';
+import { RETURNED_MAILS_MIGRATION, ReturnedMails } from './returned-mails.ts';
 import { lookOfDraft, SENT_MAILS_MIGRATION, SentMails, type HandedOver, type MissingCopy, type SentDraft } from './sent-mails.ts';
 import { nameOfGmail, nameOfImap, SETTINGS_MAILBOX_MIGRATION, SettingsMailbox } from './settings-mailbox.ts';
 import { sendViaSmtp } from './smtp.ts';
@@ -376,6 +377,9 @@ type ConnectedMailbox = {
 } & ({ readonly kind: 'gmail' | 'outlook' } | { readonly kind: 'imap'; readonly source: ImapSource });
 
 type NewMail = Pick<ImapFetchedMessage, 'receivedAt' | 'arrivedAt'>;
+
+/** What is known of a mail on an IMAP server; of some only the Message-ID. */
+type MailOnImap = Partial<Pick<ImapFetchedMessage, 'messageId' | 'fromAddr' | 'subject' | 'receivedAt'>>;
 
 /** A mail as it is compared with those that are waited for. */
 type MailToCompare = Parameters<InboundMailSupervisor['triagePersistedInbound']>[0];
@@ -542,6 +546,7 @@ export class EmailService {
   private dueAccounts: Iterator<string> = [].values();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly sentMails: SentMails;
+  private readonly returnedMails: ReturnedMails;
   readonly settingsMailbox: SettingsMailbox;
   /** Hears when another mailbox is set up in the settings. */
   onSettingsMailbox: (() => void) | undefined;
@@ -621,7 +626,8 @@ export class EmailService {
     );
     this.reads = readsOfMails(this.db, this.transport?.readApart);
     this.sentMails = new SentMails(this.db);
-    this.settingsMailbox = new SettingsMailbox(this.db);
+    this.returnedMails = new ReturnedMails(this.db);
+    this.settingsMailbox =new SettingsMailbox(this.db);
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
     this.draftCopies = new DraftCopies(this.db);
     this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
@@ -1110,7 +1116,8 @@ export class EmailService {
   }
 
   private isStored(id: string): boolean {
-    return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null;
+    return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null
+      || this.returnedMails.mailOf(id) !== undefined;
   }
 
   /** The accounts under which mails of this one can be stored: itself, and those its mailbox was connected as before. */
@@ -1339,8 +1346,10 @@ export class EmailService {
   /** The mailbox on an IMAP server that the mails of an account come from. */
   private async imapMailboxOf(accountId: string): Promise<ImapSource | undefined> {
     const sockets = { dnsLookupFn: this.transport?.dnsLookupFn, socketFactory: this.transport?.imapSocketFactory };
-    const hadNumberIn = (names: readonly string[]) => (mailId: string, numbering: number, uid: number): boolean =>
-      names.some((name) => mailId === externalMailId(`imap:${name}:${numbering}:${uid}`));
+    const hadNumberIn = (names: readonly string[]) => (mailId: string, numbering: number, uid: number): boolean => (
+      names.map((name) => externalMailId(`imap:${name}:${numbering}:${uid}`))
+        .some((id) => id === mailId || this.returnedMails.mailOf(id) === mailId)
+    );
     if (accountId === 'default') {
       const configured = await this.resolveDefaultImapConfigAsync();
       return configured ? { mailbox: { ...configured, ...sockets }, hadNumber: hadNumberIn(namesInMails(configured)) } : undefined;
@@ -2361,6 +2370,11 @@ export class EmailService {
     for (const mail of mails) {
       if (mailbox.isGone()) break;
       if (isKnown(mail.remoteId)) continue;
+      const before = mailbox.kind === 'outlook' ? await this.wasAwayInOutlook(mailbox, mail) : undefined;
+      if (before !== undefined) {
+        this.returnedMails.cameBack(before, externalMailId(this.remoteName(mailbox, mail.remoteId)), undefined);
+        continue;
+      }
       await this.storeInbound({
         ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId, isNews: isNews(mail),
       }, mailbox.isGone);
@@ -2376,16 +2390,24 @@ export class EmailService {
     mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number,
     isNews: (mail: NewMail) => boolean, isQuiet = false,
   ): Promise<number> {
+    const nameOf = (mail: ImapFetchedMessage): string => mailbox.nameOf(
+      (name) => (mail.uid !== undefined ? `imap:${name}:${numbering}:${mail.uid}` : `imap:${name}:${mail.fromAddr}|${mail.subject}|${mail.body.slice(0, 256)}`),
+      mail.messageId ?? '',
+    );
+    const isKnown = (mail: ImapFetchedMessage): boolean => this.isStored(externalMailId(nameOf(mail))) || this.hadOtherNumber(mailbox, numbering, mail);
+    const wereAway = await this.wereAwayFromInbox(mailbox, mails.filter((mail) => mail.uid !== undefined && !isKnown(mail)), numbering);
     const pace = new Pace();
     let kept = 0;
     for (const mail of mails) {
       if (mailbox.isGone()) break;
+      if (isKnown(mail)) continue;
       const { uidValidity: _, attachments, ...rest } = mail;
-      const externalId = mailbox.nameOf(
-        (name) => (mail.uid !== undefined ? `imap:${name}:${numbering}:${mail.uid}` : `imap:${name}:${mail.fromAddr}|${mail.subject}|${mail.body.slice(0, 256)}`),
-        mail.messageId ?? '',
-      );
-      if (this.isStored(externalMailId(externalId)) || this.hadOtherNumber(mailbox, numbering, mail)) continue;
+      const externalId = nameOf(mail);
+      const before = wereAway.get(mail);
+      if (before !== undefined) {
+        this.returnedMails.cameBack(before, externalMailId(externalId), mail.uid);
+        continue;
+      }
       await this.storeInbound({
         ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true, isNews: isNews(mail),
       }, mailbox.isGone);
@@ -2397,12 +2419,54 @@ export class EmailService {
   }
 
   /** Whether a mail was stored before its server numbered the mailbox anew. */
-  private hadOtherNumber(
-    { accountId, source }: Extract<ConnectedMailbox, { kind: 'imap' }>,
-    numbering: number,
-    mail: { readonly messageId?: string | undefined } & Partial<Pick<ImapFetchedMessage, 'fromAddr' | 'subject' | 'receivedAt'>>,
-  ): boolean {
-    const alike = mail.messageId
+  private hadOtherNumber(mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, numbering: number, mail: MailOnImap): boolean {
+    return this.alikeViaImap(mailbox, mail).some(({ id, uid }) => !mailbox.source.hadNumber(id, numbering, uid));
+  }
+
+  /**
+   * Mails that are stored already, each with the id it has here: they left the inbox elsewhere and came back, and got
+   * another number with that. Of two that are in the inbox at once, both are kept.
+   */
+  private async wereAwayFromInbox(
+    mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number,
+  ): Promise<ReadonlyMap<ImapFetchedMessage, string>> {
+    const stored = mails.flatMap((mail) => {
+      const alike = this.alikeViaImap(mailbox, mail);
+      return alike.length > 0 ? [{ mail, alike }] : [];
+    });
+    const wereAway = new Map<ImapFetchedMessage, string>();
+    if (stored.length === 0) return wereAway;
+    const uids = new Set(stored.flatMap(({ alike }) => alike.map(({ uid }) => uid)));
+    const there = await numbersInInbox({ ...mailbox.source.mailbox, signal: this.disposeController.signal }, [...uids], numbering);
+    const isTaken = new Set<string>();
+    for (const { mail, alike } of stored) {
+      const before = alike.find(({ id, uid }) => !there.has(uid) && !isTaken.has(id));
+      if (!before) continue;
+      wereAway.set(mail, before.id);
+      isTaken.add(before.id);
+    }
+    return wereAway;
+  }
+
+  /** The same for a mail in Outlook, which gives a mail another id whenever it is moved. */
+  private async wasAwayInOutlook(mailbox: ConnectedMailbox, { messageId }: FetchedMail): Promise<string | undefined> {
+    const alike = messageId
+      ? this.db.query<{ id: string }, [string, string]>("SELECT id FROM mod_emails WHERE message_id = ? AND account_id = ? AND id LIKE 'ext\\_%' ESCAPE '\\'")
+        .all(sanitizeInboundHeader(messageId), mailbox.accountId)
+      : [];
+    if (!messageId || alike.length === 0) return undefined;
+    const { signal } = this.disposeController;
+    const inInbox = await outlookIdsInInbox(await this.askerOf(mailbox, signal), messageId, signal);
+    const there = new Set(inInbox?.map((remoteId) => {
+      const id = externalMailId(this.remoteName(mailbox, remoteId));
+      return this.returnedMails.mailOf(id) ?? id;
+    }));
+    return inInbox && alike.find(({ id }) => !there.has(id))?.id;
+  }
+
+  /** The stored mails of an account that say the same as one on its IMAP server. */
+  private alikeViaImap({ accountId }: ConnectedMailbox, mail: MailOnImap): ReadonlyArray<{ readonly id: string; readonly uid: number }> {
+    return mail.messageId
       ? this.db.query<{ id: string; uid: number }, [string, string]>(
         'SELECT id, uid FROM mod_emails WHERE message_id = ? AND account_id = ? AND uid IS NOT NULL',
       ).all(mail.messageId, accountId)
@@ -2410,7 +2474,6 @@ export class EmailService {
         `SELECT id, uid FROM mod_emails
          WHERE account_id = ? AND received_at = ? AND from_addr = ? AND subject = ? AND message_id IS NULL AND uid IS NOT NULL`,
       ).all(accountId, mail.receivedAt ?? 0, mail.fromAddr ?? '', mail.subject ?? '');
-    return alike.some(({ id, uid }) => !source.hadNumber(id, numbering, uid));
   }
 
   /**

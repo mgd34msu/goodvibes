@@ -239,6 +239,19 @@ export async function syncOutlook(request: AccountRequest, options: {
   };
 }
 
+/** What the mails with this Message-ID in the inbox are called there; undefined when Outlook does not look for such a one. */
+export async function outlookIdsInInbox(request: AccountRequest, messageId: string, signal: AbortSignal): Promise<readonly string[] | undefined> {
+  const filter = encodeURIComponent(`internetMessageId eq '${messageId.replaceAll("'", "''")}'`);
+  const resp = await request(`${INBOX}?$filter=${filter}&$select=id&$top=50`, signal);
+  if (resp.status === 400) {
+    await resp.body?.cancel().catch(() => {});
+    return undefined;
+  }
+  if (!resp.ok) throw await notGiven('Outlook', 'the list of mails', resp);
+  const { value = [] } = (await readFittingJson(resp, 'Outlook')) as { readonly value?: readonly OutlookMail[] };
+  return value.flatMap(({ id }) => id ?? []);
+}
+
 /**
  * What to ask Outlook for so that it finds the mails with these words, wherever a search here looks for them. Signs that
  * it takes for more than letters are left out.

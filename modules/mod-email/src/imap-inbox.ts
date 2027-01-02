@@ -281,6 +281,8 @@ class MailReader {
   }
 }
 
+const OTHER_NUMBERS = 'The mail server gave the mails of the inbox other numbers meanwhile. The next sync reads them again';
+
 interface FetchedMails {
   readonly messages: readonly ImapFetchedMessage[];
   /** Whether some of the last ones that were asked for are still to come. */
@@ -323,7 +325,7 @@ async function fetchOneByOne(open: () => Promise<Inbox>, first: Inbox, wanted: W
         const inbox = await open();
         connection = { inbox, reader: new MailReader(inbox, mailbox) };
         if (first.uidValidity !== undefined && inbox.uidValidity !== undefined && first.uidValidity !== inbox.uidValidity) {
-          throw new Error('The mail server gave the mails of the inbox other numbers meanwhile. The next sync reads them again');
+          throw new Error(OTHER_NUMBERS);
         }
       }
       try {
@@ -444,6 +446,24 @@ export async function fetchNewViaImap(config: ImapMailbox & {
     const { messages, isCutShort } = await fetchMails(open, inbox, byNumber(uids.map((uid) => ({ uid }))), config, 'oldest');
     const fresh = messages.filter(({ uid }) => uid === undefined || uid > sinceUid);
     return { messages: inOrder(fresh), goesOn: fresh.length > 0 && (hasMore || isCutShort) };
+  } finally {
+    inbox.end();
+  }
+}
+
+/** Which of these numbers are still in the inbox. Some mail programs only mark a mail as deleted there when they move it. */
+export async function numbersInInbox(mailbox: ImapMailbox, uids: readonly number[], numbering: number): Promise<ReadonlySet<number>> {
+  const inbox = await (await inboxOpener(mailbox))();
+  try {
+    if ((inbox.uidValidity ?? 0) !== numbering) throw new Error(OTHER_NUMBERS);
+    const there = new Set<number>();
+    for (let at = 0; inbox.exists !== 0 && at < uids.length; at += NUMBERS_PER_COMMAND) {
+      const asked = uids.slice(at, at + NUMBERS_PER_COMMAND).join(',');
+      for (const { uid, flags } of await fetchRecords(inbox.io, `A2N${at}`, `UID FETCH ${asked} (UID FLAGS)`, mailbox.pass)) {
+        if (uid !== undefined && !flags.some((flag) => /^\\deleted$/i.test(flag))) there.add(uid);
+      }
+    }
+    return there;
   } finally {
     inbox.end();
   }

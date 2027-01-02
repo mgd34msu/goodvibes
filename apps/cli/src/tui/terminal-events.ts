@@ -20,7 +20,7 @@ import { typedInLine } from './text-input-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
-import { FILES_NOT_KEPT, trackPasteFloodGuard } from './composer.ts';
+import { FILES_NOT_KEPT, joinDrafts, trackPasteFloodGuard } from './composer.ts';
 import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
@@ -1731,8 +1731,8 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       const written = tui.composer.getDraft();
-      /** What was being written in the deleted chat goes along into the next one. */
-      const takeAlong = (): void => { if (tui.composer.isEmpty()) tui.composer.setDraft(tui.drafts.get(deletedId) ?? written); };
+      /** What was being written in the deleted chat goes along into the next one, behind what is being written there. */
+      const takeAlong = (): void => tui.composer.setDraft(joinDrafts([tui.composer.getDraft(), tui.drafts.get(deletedId) ?? written]));
       const fallback = listedChats(tui.client.getState())
         .find((s) => s.id !== deletedId && !s.archived && (!tui.deps.sshActive || s.driverId === 'native'));
       if (fallback) {

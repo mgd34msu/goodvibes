@@ -2,6 +2,7 @@ import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient 
 import { resolve } from 'node:path';
 import {
   answerLimitText,
+  askedBeforeReply,
   beforeQuestions,
   parseDiffLines,
   type ApprovalAnswer,
@@ -570,10 +571,11 @@ export class AcpReply {
     const known = acpToolKind(card.toolName);
     // Only a command goes out as one; a card GoodVibes judges names no kind.
     const isCommand = card.detailKind === 'command' || (!card.detailKind && isRun);
+    const title = [askedBeforeReply(card), card.summary].filter(Boolean).join('\n');
     const decision = await this.editor.extra?.requestPermission?.({
       sessionId: this.sessionId,
       toolCallId: card.callId,
-      title: card.summary,
+      title,
       signal,
       kind: known !== 'other' ? known : isRun ? 'execute' : card.riskClass === 'write' ? 'edit' : card.riskClass === 'network' ? 'fetch' : 'read',
       ...(card.detail ? { rawInput: isCommand ? { command: card.detail } : { detail: card.detail } } : {}),
@@ -582,7 +584,7 @@ export class AcpReply {
       ...(card.networkIsolated ? { options: OFFLINE_OPTIONS } : {}),
     });
     if (!decision) {
-      if (!signal.aborted) this.editor.extra?.onThinkingDelta?.(notShownText(card.summary));
+      if (!signal.aborted) this.editor.extra?.onThinkingDelta?.(notShownText(title));
       return;
     }
     await this.client.call('approval.resolve', {

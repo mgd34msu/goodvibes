@@ -1,3 +1,4 @@
+import type { ApprovalRecord } from './core-records.ts';
 import { firstChars } from './text-truncation.ts';
 
 /** A command, a request or a question of a hook, for as long as it takes. */
@@ -221,6 +222,10 @@ export function hookText({ stage, toolPattern, action, runner = 'pattern' }: Lis
     ...(runner === 'pattern' ? [] : [HOW[runner] ?? runner]),
   ].join(' · ');
 }
+
+/** Which hook asks before a reply, and what, in one line, for where the card itself isn't shown. Undefined for a card about anything else. */
+export const askedBeforeReply = ({ toolName, askedBy = 'A hook', reason }: Pick<ApprovalRecord, 'toolName' | 'askedBy' | 'reason'>): string | undefined =>
+  (toolName === 'message' ? `${askedBy} asks before a reply${reason ? `: ${reason.replace(/[^.!?]$/, '$&.')}` : '.'}` : undefined);
 
 /** Whether something is refused only as long as this hook is there. */
 export const refusesSomething = ({ stage, toolPattern, action }: ListedHook): boolean =>

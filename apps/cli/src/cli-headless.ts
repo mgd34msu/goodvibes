@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, NO_MODEL_YET, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, askedBeforeReply, firstChars, NO_MODEL_YET, NOTHING_SHOWN, pluginScreenAfter, PURCHASE_TOOL, saysKeyNotGiven, saysNoAgent, saysNoKeyYet, saysNoProvider, saysProviderSetting, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type MessageRecord, type PluginQuestion, type SessionDetailSnapshot, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -900,8 +900,14 @@ export async function executeHeadlessRun(
     const steps = new HeadlessSteps();
     /** What the run was not allowed to do, by the card that asked for it. A card that went away with its agent was not answered, so it has no scope. */
     const refused = new Map<string, { readonly tool: string; readonly summary: string; readonly reason?: string }>();
-    const noteRefusal = ({ id, toolName, summary, status, scope, decisionReason }: ApprovalRecord): void => {
-      if (status === 'denied' && scope !== undefined) refused.set(id, { tool: toolName, summary, ...(decisionReason ? { reason: decisionReason } : {}) });
+    /** Why a reply was not allowed to begin, by its turn: a hook asked before it. */
+    const notBegun = new Map<string, string>();
+    const noteRefusal = (card: ApprovalRecord): void => {
+      const { id, toolName, turnId, summary, status, scope, decisionReason } = card;
+      if (status !== 'denied' || scope === undefined) return;
+      refused.set(id, { tool: toolName, summary, ...(decisionReason ? { reason: decisionReason } : {}) });
+      const asked = askedBeforeReply(card);
+      if (asked) notBegun.set(turnId, [asked, decisionReason].filter(Boolean).join(' '));
     };
 
     /** Whether to buy is for the user alone to answer, wherever they see the card, and the run waits for it. */
@@ -928,7 +934,7 @@ export async function executeHeadlessRun(
           ? 'A question needs an answer'
           : allow
             ? 'Allowed via --answer-permissions=allow'
-            : 'Nobody can be asked in this run. --autonomy or --answer-permissions=allow lets it do more',
+            : askedBeforeReply(approval) ? 'Nobody can be asked in this run. With --answer-permissions=allow it goes on' : 'Nobody can be asked in this run. --autonomy or --answer-permissions=allow lets it do more',
       }).catch(() => {});
     };
 
@@ -1400,6 +1406,11 @@ export async function executeHeadlessRun(
         isAfterCut = true;
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
+        const whyNot = notBegun.get(env.event.turnId);
+        if (whyNot !== undefined) {
+          finishAfterCancellingChildren(exitCodeForStopReason('action_refused'), () => emitEnd('action_refused', whyNot, whyNot));
+          return;
+        }
         // One that is stopped while it is paused has been written down already.
         endCancelled(wholeReply(env.event.turnId === pausedTurnId ? '' : env.event.partialContent));
       } else if (env.event.type === 'turn.failed') {
@@ -1512,7 +1523,7 @@ export async function executeHeadlessRun(
         childEnded(env.sessionId);
       } else if (env.event.type === 'turn.cancelled') {
         if (env.event.isSteered || env.event.isPaused) interruptedChildren.add(env.sessionId);
-        else childEnded(env.sessionId, 'was stopped');
+        else childEnded(env.sessionId, ['was stopped', notBegun.get(env.event.turnId)].filter(Boolean).join(': '));
       } else if (env.event.type === 'turn.failed') {
         childEnded(env.sessionId, `failed: ${env.event.error}`, true);
       } else if (env.event.type === 'message.upserted') {

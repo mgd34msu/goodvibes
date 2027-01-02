@@ -3010,7 +3010,7 @@ export class NativeAgentDriver implements AgentDriver {
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
             addAnswer({
               id: turnAssistantMessageId,
-              content: sayWhyItStops(`it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows.`),
+              content: sayWhyItStops(`it used tools ${maxRounds === 1 ? 'once' : `${maxRounds} times one after another`}, as often as the setting "Tool rounds in a reply" allows.`),
             });
           }
           if (preservePrefixCache && !turnOneCompleted && assistantCommitted && !localAbort.signal.aborted) {

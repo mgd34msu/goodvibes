@@ -1,7 +1,7 @@
 import { appendZeroWidthCluster, sanitizeCellChar } from './cell-grid.ts';
 import { inOneLine, labelText, wrapped } from './diagram-text.ts';
 import { wrapLines } from './surface-kit.ts';
-import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentCells } from './width.ts';
 
 /** Sequence diagrams of Mermaid as rows of text. */
 
@@ -202,7 +202,7 @@ function asSentence(step: Step, names: readonly string[], width: number): string
 /** Place display-width-aware text into a column-indexed character array (wide glyphs occupy 2 slots: [cluster, '']). */
 export function placeDisplayText(base: string[], startCol: number, text: string): void {
   let col = startCol;
-  for (const cluster of segmentGraphemes(text)) {
+  for (const cluster of segmentCells(text)) {
     const rawW = graphemeDisplayWidth(cluster);
     if (rawW === 0) {
       if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(cluster)) {

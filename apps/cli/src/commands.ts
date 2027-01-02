@@ -100,7 +100,7 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { hasCommand, keepOrSay } from './restricted-connection.ts';
+import { hasCommand, keepOrSay, SWITCHED_OFF } from './restricted-connection.ts';
 import {
   acpAgentLines,
   askedRunLines,
@@ -146,6 +146,7 @@ import {
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
 import {
+  canSignInTo,
   namedProgram,
   programLoginName,
   signInToProgramInLines,
@@ -154,9 +155,11 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort } from './program-models.ts';
+import { keyedProvider, setUpProviderInLines, storeForProvider } from './provider-key.ts';
 import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
+import { storedSettingLine, type StoredSetting } from './stored-setting-line.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { wholeTurn, type TakenBackMessage, type TakenBackMessages } from './undone-messages.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
@@ -520,6 +523,13 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   return Object.freeze(cmd);
 }
 
+/** Nothing stands behind a command, or `word`. Anything else is a slip or was not finished, and the usage line is shown. */
+function hasNoSlip({ usage }: SlashCommandDef, typed: string | undefined, { write }: SlashCommandContext, word = 'list'): boolean {
+  if (!typed || typed.toLowerCase() === word) return true;
+  write(`Usage: ${usage}\n`);
+  return false;
+}
+
 const SECRET_NAME = '(?:token|api-key|password|passwd|passphrase|secret|private-key)';
 /** The name at the end of a flag such as `--github-token`, with what the flag is given. Whether a flag begins in front of that name is asked last, so that a long line of dashes takes no time. */
 const SENSITIVE_FLAG_INLINE_RE = new RegExp(
@@ -555,23 +565,16 @@ async function storeTyped({ client, write }: SlashCommandContext, key: string, v
   write(`${sanitizeDisplayText([`"${key}" is stored encrypted.`, note].filter(Boolean).join(' '))}\n`);
 }
 
-async function callWithAutoEnable<T>(
-  ctx: SlashCommandContext,
-  moduleId: string,
-  method: string,
-  params: Record<string, unknown>,
-): Promise<T> {
+/** Asks a module for something. */
+async function callModule<T>(ctx: SlashCommandContext, method: string, params: Record<string, unknown>): Promise<T> {
   if (ctx.sshActive) {
     throw new Error('With --ssh you work on the other computer only, and this would work on the one here.');
   }
   try {
     return await ctx.client.call<T>(method, params);
   } catch (err) {
-    if (isUnknownMethod(err)) {
-      await ctx.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return ctx.client.call<T>(method, params);
-    }
-    throw err;
+    // It was switched off since the command was looked for.
+    throw isUnknownMethod(err) ? new Error(SWITCHED_OFF) : err;
   }
 }
 
@@ -925,6 +928,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('queue');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No message waits to be sent.\n'); return; }
         for (const [idx, item] of items.entries()) {
@@ -1156,7 +1160,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'create') {
           const contract = titleAndText(typedAfter(ctx, args, 1));
           if (!contract) { ctx.write('Usage: /work create <title> :: <goal>\n'); return; }
-          const created = await callWithAutoEnable<{ id: string; title: string }>(ctx, 'mod-contracts', 'contracts.create', {
+          const created = await callModule<{ id: string; title: string }>(ctx, 'contracts.create', {
             projectId: ctx.projectId,
             title: contract.title,
             goal: contract.text,
@@ -1165,14 +1169,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('work');
           return;
         }
         const pages = eachListPage(async (cursor) => {
-          const { contracts, nextCursor } = await callWithAutoEnable<{
+          const { contracts, nextCursor } = await callModule<{
             contracts: Array<{ id: string; title: string; status: string }>; nextCursor?: string;
-          }>(ctx, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {});
+          }>(ctx, 'contracts.list', cursor ? { cursor } : {});
           return { items: contracts, nextCursor };
         }, ({ id }) => id);
         let isNone = true;
@@ -1302,6 +1307,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const standing = providerStandingLine(p);
           ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)}${firstModel && ` (${sanitizeDisplayText(firstModel)})`}${standing && ` · ${sanitizeDisplayText(standing)}`}\n`);
         }
+        if (matched.length === 0) ctx.write(`No provider is called "${sanitizeDisplayText(filter)}".\n`);
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
     }),
@@ -1384,15 +1390,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           if (args[1] === 'remove' && args[2]) {
-            await ctx.client.call('permissions.neverRun.remove', { id: args[2] });
-            ctx.write(`${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
+            const { removed } = await ctx.client.call<{ readonly removed?: boolean }>('permissions.neverRun.remove', { id: args[2] });
+            ctx.write(removed === false
+              ? `There is no "${sanitizeDisplayText(args[2])}" in the list of commands that never run.\n`
+              : `${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
             return;
           }
+          if (!hasNoSlip(this, args[1], ctx)) return;
           if (ctx.openWorkspaceModal) {
             await ctx.openWorkspaceModal('permissions', { initialTab: 'never-run' });
             return;
           }
           const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; note?: string }> }>('permissions.neverRun.list', {});
+          if (res.patterns.length === 0) ctx.write('You have not added any commands that never run.\n');
           for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.note ? ` (${sanitizeDisplayText(p.note)})` : ''}\n`);
           return;
         }
@@ -1400,6 +1410,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const st = ctx.client.getState();
         const rules = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
         const nr = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string }> }>('permissions.neverRun.list', {});
@@ -1424,6 +1435,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'exposure' });
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<{
           sessionId: string;
           exposures: Array<{ surface: string; origin: string; at: number }>;
@@ -1448,8 +1460,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {
         if (args[0] === 'revoke' && args[1]) {
-          await ctx.client.call('permissions.rules.revoke', { id: args[1] });
-          ctx.write(`The rule ${sanitizeDisplayText(args[1])} is gone.\n`);
+          const { revoked } = await ctx.client.call<{ readonly revoked?: boolean }>('permissions.rules.revoke', { id: args[1] });
+          ctx.write(revoked === false ? `There is no rule "${sanitizeDisplayText(args[1])}".\n` : `The rule ${sanitizeDisplayText(args[1])} is gone.\n`);
           return;
         }
         if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {
@@ -1468,7 +1480,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${sanitizeDisplayText(place)} from now on.\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
@@ -1598,6 +1611,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(await backToCheckpoint(ctx, target));
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx, 'create')) return;
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
           cwd: ctx.cwd,
           sessionId: ctx.sessionId,
@@ -1657,7 +1671,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Removed ${sanitizeDisplayText(worktreeName(loss))}.\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('worktrees');
           return;
         }
@@ -1691,6 +1706,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('modules');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<{ modules: ListedModule[] }>('modules.list', {});
         const lines = res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
@@ -1761,6 +1777,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('mcp');
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const { servers } = await ctx.client.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
         ctx.write(mcpServerListText(servers));
       },
@@ -1783,6 +1800,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
+        if (!hasNoSlip(this, args[0], ctx)) return;
         const res = await ctx.client.call<ListedKeys>('secrets.list', {});
         if (res.secrets.length === 0) { ctx.write('No keys or passwords are stored yet.\n'); return; }
         for (const s of res.secrets) ctx.write(`  ${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})\n`);
@@ -1814,8 +1832,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const problem = await whyNoSuchName(ctx.client, args[1], val || null, ctx.dataDir);
-          if (!problem) await ctx.client.call('settings.set', { key: args[1], value: val });
-          ctx.write(`${sanitizeDisplayText(problem ?? `${args[1]} is changed.`)}\n`);
+          ctx.write(`${sanitizeDisplayText(problem ?? storedSettingLine(args[1], await ctx.client.call<StoredSetting>('settings.set', { key: args[1], value: val })))}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1835,12 +1852,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'save') {
           const memory = titleAndText(typedAfter(ctx, args, 1));
           if (!memory) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
-          const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title: memory.title, content: memory.text });
+          const saved = await callModule<{ id: string }>(ctx, 'memory.save', { title: memory.title, content: memory.text });
           ctx.write(changedLine('memory', saved.id, true, 'saved'));
           return;
         }
-        if (args[0] === 'delete' && args[1]) {
-          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-memory', 'memory.delete', { id: args[1] });
+        if (args[0] === 'delete') {
+          if (!args[1]) { ctx.write('Usage: /memory delete <id>\n'); return; }
+          const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'memory.delete', { id: args[1] });
           ctx.write(changedLine('memory', args[1], deleted, 'deleted'));
           return;
         }
@@ -1850,8 +1868,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const memories = await readWholeList(async (offset) => {
-          const res = await callWithAutoEnable<{ memories: ListedMemory[]; total?: number }>(
-            ctx, 'mod-memory', q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
+          const res = await callModule<{ memories: ListedMemory[]; total?: number }>(
+            ctx, q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
           );
           // A daemon up to 4.4.0 gives no total, and only the first ones
           return { items: res.memories, total: res.total ?? 0 };
@@ -1869,12 +1887,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'save') {
           const entry = titleAndText(typedAfter(ctx, args, 1));
           if (!entry) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
-          const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title: entry.title, body: entry.text });
+          const n = await callModule<{ id: string }>(ctx, 'knowledge.upsertNode', { title: entry.title, body: entry.text });
           ctx.write(changedLine('entry', n.id, true, 'saved'));
           return;
         }
-        if (args[0] === 'delete' && args[1]) {
-          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
+        if (args[0] === 'delete') {
+          if (!args[1]) { ctx.write('Usage: /knowledge delete <id>\n'); return; }
+          const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'knowledge.deleteNode', { id: args[1] });
           ctx.write(changedLine('entry', args[1], deleted, 'deleted'));
           return;
         }
@@ -1883,7 +1902,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('knowledge', query ? { initialQuery: query } : undefined);
           return;
         }
-        const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
+        const { nodes } = await readKnowledge((method, params) => callModule(ctx, method, params), query, 0);
         ctx.write(knowledgeLines(nodes, query !== ''));
       },
     }),
@@ -1896,13 +1915,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const project = projectFolder(ctx);
         if (args[0] === 'discover') {
-          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
+          const res = await callModule<{ skills: Array<{ id: string; name: string }> }>(ctx, 'skills.discover', { projectRoot: project });
           ctx.write(foundSkillsLine(res.skills));
           return;
         }
         if (args[0] === 'read') {
           if (!args[1]) { ctx.write('Usage: /skills read <id>\n'); return; }
-          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1], project, allowUnapproved: true });
+          const res = await callModule<{ content: string }>(ctx, 'skills.read', { id: args[1], project, allowUnapproved: true });
           ctx.write(`${stripAllAnsi(res.content)}\n`);
           return;
         }
@@ -1918,25 +1937,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
                 : act === 'enable'
                   ? { id: skillId, enabled: true }
                   : { id: skillId, enabled: false };
-          const updated = await callWithAutoEnable<ChangedSkill>(
+          const updated = await callModule<ChangedSkill>(
             ctx,
-            'mod-skills',
             'skills.governance',
             { ...patch, project },
           );
           ctx.write(changedSkillLine(updated));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('skills');
           return;
         }
-        if (args[0] && args[0] !== 'list') {
-          ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
-          return;
-        }
-        await callWithAutoEnable(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
-        ctx.write(skillLines(await callWithAutoEnable<SkillList>(ctx, 'mod-skills', 'skills.list', { project })));
+        await callModule(ctx, 'skills.discover', { projectRoot: project });
+        ctx.write(skillLines(await callModule<SkillList>(ctx, 'skills.list', { project })));
       },
     }),
     defineCommand({
@@ -1947,7 +1962,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
-          const { removed } = await callWithAutoEnable<{ removed?: boolean }>(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
+          const { removed } = await callModule<{ removed?: boolean }>(ctx, 'hooks.remove', { id: args[1] });
           ctx.write(changedLine('hook', args[1], removed, 'removed'));
           return;
         }
@@ -2005,7 +2020,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] <msg...>\n');
             return;
           }
-          const h = await callWithAutoEnable<{ id: string }>(ctx, 'mod-hooks', 'hooks.register', {
+          const h = await callModule<{ id: string }>(ctx, 'hooks.register', {
             name: `${stage}-${toolPattern}`,
             stage,
             toolPattern,
@@ -2021,11 +2036,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`The hook is saved (${sanitizeDisplayText(h.id)}).${runner === 'command' ? ' It runs your command.' : runner === 'http' ? ' It calls your address.' : ''}\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('hooks');
           return;
         }
-        const { rules } = await callWithAutoEnable<{ rules: ListedHook[] }>(ctx, 'mod-hooks', 'hooks.list', {});
+        const { rules } = await callModule<{ rules: ListedHook[] }>(ctx, 'hooks.list', {});
         ctx.write(hookLines(rules));
       },
     }),
@@ -2044,9 +2060,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Usage: /workflows run <id> [--wait]\n');
             return;
           }
-          const started = await callWithAutoEnable<{ readonly runId: string; readonly status: string }>(
+          const started = await callModule<{ readonly runId: string; readonly status: string }>(
             ctx,
-            'mod-workflows',
             'workflows.start',
             { workflowId, from: { sessionId: ctx.sessionId } },
           );
@@ -2061,19 +2076,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'runs') {
           const runs = await readWholeList(async (offset) => {
-            const page = await callWithAutoEnable<{ runs: ListedRun[]; total?: number }>(
-              ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
+            const page = await callModule<{ runs: ListedRun[]; total?: number }>(
+              ctx, 'workflows.runs', { limit: 500, offset, withOutput: false },
             );
             return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
           });
           ctx.write(workflowRunLines(runs));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('workflows');
           return;
         }
-        const { workflows } = await callWithAutoEnable<{ workflows: Array<ListedWorkflow & { projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
+        const { workflows } = await callModule<{ workflows: Array<ListedWorkflow & { projectId?: string }> }>(ctx, 'workflows.list', {});
         ctx.write(workflowLines(withProject(workflows, ctx.client.getState().projects)));
       },
     }),
@@ -2091,20 +2107,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const enabled = wanted === 'on';
-          const { ok } = await callWithAutoEnable<{ ok?: boolean }>(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled });
+          const { ok } = await callModule<{ ok?: boolean }>(ctx, 'schedules.toggle', { id: args[1], enabled });
           ctx.write(changedLine('schedule', args[1], ok, enabled ? 'switched on' : 'switched off'));
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
+          const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'schedules.delete', { id: args[1] });
           ctx.write(changedLine('schedule', args[1], deleted, 'deleted'));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const listed = await callWithAutoEnable<ScheduleList>(ctx, 'mod-schedules', 'schedules.list', {});
+        const listed = await callModule<ScheduleList>(ctx, 'schedules.list', {});
         ctx.write(scheduleLines({ ...listed, schedules: withProject(listed.schedules, ctx.client.getState().projects) }));
       },
     }),
@@ -2116,15 +2133,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
-          await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], typedAfter(ctx, args, 2));
+          await sendToChannel((method, params) => callModule(ctx, method, params), args[1], typedAfter(ctx, args, 2));
           ctx.write(sentLine(args[1]));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('channels');
           return;
         }
-        const { profiles } = await callWithAutoEnable<{ profiles: ListedChannel[] }>(ctx, 'mod-channels', 'channels.listProfiles', {});
+        const { profiles } = await callModule<{ profiles: ListedChannel[] }>(ctx, 'channels.listProfiles', {});
         ctx.write(channelLines(profiles));
       },
     }),
@@ -2139,7 +2157,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.client.getState().sessions.find((s) => s.id === ctx.sessionId)?.projectId
           ?? ctx.projectId;
         if (args[0] === 'delete' && args[1]) {
-          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
+          const { deleted } = await callModule<{ deleted?: boolean }>(ctx, 'templates.delete', { id: args[1] });
           ctx.write(changedLine('template', args[1], deleted, 'deleted'));
           return;
         }
@@ -2162,7 +2180,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             if (idx > 0) values[tok.slice(0, idx)] = tok.slice(idx + 1);
           }
           const resolvedProjectId = explicitProjectId ?? activeSessionProjectId;
-          const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', {
+          const res = await callModule<{ rendered: string }>(ctx, 'templates.render', {
             nameOrId,
             values,
             ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
@@ -2170,11 +2188,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${stripAllAnsi(res.rendered)}\n`);
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('templates');
           return;
         }
-        const templates = await listTemplates((method, params) => callWithAutoEnable(ctx, 'mod-templates', method, params), activeSessionProjectId);
+        const templates = await listTemplates((method, params) => callModule(ctx, method, params), activeSessionProjectId);
         if (templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
         for (const t of templates) {
           const scopeTag = t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
@@ -2190,19 +2209,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'open', 'close'] : []),
       async run(args, ctx) {
         if (args[0] === 'open' && args[1]) {
-          ctx.write(pageLines([await callWithAutoEnable<OpenPage>(ctx, 'mod-browser', 'browser.open', { url: args[1], sessionId: ctx.sessionId })]));
+          ctx.write(pageLines([await callModule<OpenPage>(ctx, 'browser.open', { url: args[1], sessionId: ctx.sessionId })]));
           return;
         }
         if (args[0] === 'close' && args[1]) {
-          const { closed } = await callWithAutoEnable<{ closed?: boolean }>(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
+          const { closed } = await callModule<{ closed?: boolean }>(ctx, 'browser.close', { pageId: args[1] });
           ctx.write(changedLine('page', args[1], closed, 'closed'));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('browser');
           return;
         }
-        const { pages } = await callWithAutoEnable<{ pages: OpenPage[] }>(ctx, 'mod-browser', 'browser.list', {});
+        const { pages } = await callModule<{ pages: OpenPage[] }>(ctx, 'browser.list', {});
         ctx.write(pageLines(pages));
       },
     }),
@@ -2214,11 +2234,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['status', 'peers'] : []),
       async run(args, ctx) {
         if (args[0] === 'peers') {
-          const { peers } = await callWithAutoEnable<{ peers: TailscaleDevice[] }>(ctx, 'mod-tailscale', 'tailscale.peers', {});
+          const { peers } = await callModule<{ peers: TailscaleDevice[] }>(ctx, 'tailscale.peers', {});
           ctx.write(tailscaleDeviceLines(peers));
           return;
         }
-        ctx.write(tailscaleLine(await callWithAutoEnable<TailscaleState>(ctx, 'mod-tailscale', 'tailscale.status', {})));
+        if (!hasNoSlip(this, args[0], ctx, 'status')) return;
+        ctx.write(tailscaleLine(await callModule<TailscaleState>(ctx, 'tailscale.status', {})));
       },
     }),
     defineCommand({
@@ -2229,7 +2250,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'exec'] : []),
       async run(args, ctx) {
         if (args[0] === 'exec' && args[1] && args.length >= 3) {
-          await callWithAutoEnable(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+          await callModule(ctx, 'ssh.hosts.list', {});
           const [{ commandInLines }, { onSshHost }, { runTypedCommand }] = await Promise.all([
             import('./cli/plain-shell-output.ts'), import('./ssh-host-command.ts'), import('./shell-command-runner.ts'),
           ]);
@@ -2243,11 +2264,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           });
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('ssh');
           return;
         }
-        const { hosts } = await callWithAutoEnable<{ hosts: ListedSshHost[] }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+        const { hosts } = await callModule<{ hosts: ListedSshHost[] }>(ctx, 'ssh.hosts.list', {});
         ctx.write(sshHostLines(hosts));
       },
     }),
@@ -2259,17 +2281,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
         if (args[0] === 'route') {
-          const { node } = await callWithAutoEnable<{ node: ListedMachine | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+          const { node } = await callModule<{ node: ListedMachine | null }>(ctx, 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
           ctx.write(machineForTaskLine(node));
           return;
         }
-        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+        if (!hasNoSlip(this, args[0], ctx)) return;
+        if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('cluster');
           return;
         }
-        const { nodes } = await callWithAutoEnable<{ nodes: ListedMachine[] }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
+        const { nodes } = await callModule<{ nodes: ListedMachine[] }>(ctx, 'cluster.listNodes', {});
         ctx.write(machineLines(nodes));
       },
     }),
@@ -2280,7 +2303,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/bug [note]',
       async run(args, ctx) {
         const note = typedAfter(ctx, args) || 'Generated via TUI /bug';
-        const res = await callWithAutoEnable<{ bundle: Record<string, unknown> }>(ctx, 'mod-observe', 'support.bundle', { note });
+        const res = await callModule<{ bundle: Record<string, unknown> }>(ctx, 'support.bundle', { note });
         ctx.write(`${JSON.stringify(res.bundle, null, 2)}\n`);
       },
     }),
@@ -2288,7 +2311,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'login',
       category: 'model',
       summary: 'Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]',
+      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider> [<key>]|<ENV_KEY> <value>]',
       secretArgIndices: [1],
       complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
@@ -2298,18 +2321,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const lower = target.toLowerCase();
-        if (args[1]) {
-          await storeTyped(ctx, target, typedAfter(ctx, args, 1));
+        const subscription = SUBSCRIPTION_LOGINS[lower];
+        const provider = args[1] ? await keyedProvider(ctx.client, subscription ?? target) : undefined;
+        if (provider) {
+          const said = await storeForProvider(ctx.client, provider, { [provider.keyName]: typedAfter(ctx, args, 1) });
+          ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
-        const subscription = SUBSCRIPTION_LOGINS[lower];
+        if (args[1]) {
+          if (!await canSignInTo(ctx.client, target)) {
+            await storeTyped(ctx, target, typedAfter(ctx, args, 1));
+            return;
+          }
+          ctx.write(`Nothing was stored: "${sanitizeDisplayText(target)}" has a sign-in of its own, and takes no key here.\n`);
+        }
         const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
         const { lines } = ctx;
         const isRemote = ctx.sshActive === true || lines?.isRemote() === true;
+        const asked = lines && !subscription && !program ? await keyedProvider(ctx.client, target) : undefined;
         if (lines && subscription) {
           await signInToSubscriptionInLines(ctx.client, subscription, lines, isRemote);
         } else if (lines && program) {
           await signInToProgramInLines(ctx.client, program, lines, isRemote);
+        } else if (lines && asked && !asked.isLocal) {
+          await setUpProviderInLines(ctx.client, asked, lines);
         } else {
           await ctx.openWorkspaceModal?.('providers', {
             initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,

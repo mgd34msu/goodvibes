@@ -133,6 +133,13 @@ export async function handleMcpAddCommand(input: {
   if (isChange && !address && !command && !isSse && !project && key === undefined && header === undefined && variables.size === 0) {
     return refuse('Say what is to change.');
   }
+  if (isChange) {
+    const { servers } = await client.call<{ readonly servers: ReadonlyArray<{ readonly id: string }> }>('mcp.servers.list', {});
+    const names = servers.map((server) => server.id);
+    if (!names.includes(id)) {
+      throw new Error(sanitizeDisplayText(`There is no MCP server "${id}".${names.length > 0 ? ` There are: ${names.join(', ')}.` : ''} \`goodvibes mcp add\` adds a new one.`));
+    }
+  }
   if (secrets.some(({ value }) => value && !REFERENCE_RE.test(value))) {
     errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Give --key or --secret NAME without the value: you are asked for it, or give it with --stdin.\n');
   }

@@ -1,7 +1,7 @@
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { appendZeroWidthCluster, clampTerminalDimension, createEmptyCell, sanitizeCellChar, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
-import { getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, truncateDisplay } from './width.ts';
+import { getDisplayWidth, graphemeDisplayWidth, segmentCells, segmentGraphemes, truncateDisplay } from './width.ts';
 
 /**
  * How windows of the terminal app are drawn:
@@ -340,7 +340,7 @@ export class SurfaceCanvas {
         }
       }
     };
-    for (const cluster of segmentGraphemes(safe)) {
+    for (const cluster of segmentCells(safe)) {
       const rawW = graphemeDisplayWidth(cluster);
       if (rawW <= 0) {
         const attachX = cx - 1;

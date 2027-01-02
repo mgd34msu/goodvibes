@@ -116,6 +116,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import { waitForAgent } from './agent-wait.ts';
+import { AssistantAbility } from './assistant-availability.ts';
 import { looksIn } from './assistant-check-sessions.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, attachFromDisk, FilePieceSchema, readPiece, storedFiles } from './file-upload-chunks.ts';
@@ -1401,9 +1402,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'models.canAnswer',
     riskClass: 'read',
-    description: 'Say whether anything is set up that answers in a chat, or in a new one with that program. A message the chat ends with because nothing was is sent once something is',
-    inputSchema: z.object({ sessionId: z.string().min(1).optional(), driverId: DriverIdSchema.optional() }).optional(),
+    description: 'Say whether anything is set up that answers in a chat, or in a new one with that program. A message the chat ends with because nothing was is sent once something is. With a model, whether its provider is set up for GoodVibes\' own agent',
+    inputSchema: z.object({ sessionId: z.string().min(1).optional(), driverId: DriverIdSchema.optional(), model: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
+      if (p?.model !== undefined) {
+        const why = await new AssistantAbility(daemon).whyNot(p.model);
+        return { canAnswer: why === undefined, ...(why === undefined ? {} : { why }) };
+      }
       if (p?.sessionId !== undefined) assertSessionScope(p.sessionId);
       const session = p?.sessionId === undefined ? undefined : sink.getSession(p.sessionId);
       if (session) live.pendingModelMessages?.note(session.id);

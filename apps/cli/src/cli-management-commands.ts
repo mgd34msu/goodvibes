@@ -30,6 +30,7 @@ import {
   setupJobLine,
   stateWords,
   versionLine,
+  whyModelCant,
   withNewestVersion,
   type PairingCode,
   type ProgramRpcCall,
@@ -78,11 +79,13 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { createStdioLineReader } from './cli-mcp-commands.ts';
+import { askModule, doWithModule } from './module-calls.ts';
 import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './module-list-text.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
-import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, storeKeyCommand } from './subcommands.ts';
+import { storedSettingLine, type StoredSetting } from './stored-setting-line.ts';
+import { confirmDestructiveCliAction, deleteStoredKey, storeKeyCommand } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { whyNoSuchName } from './tui/settings-toggles.ts';
 import { truncateDisplay } from './tui/width.ts';
@@ -672,9 +675,10 @@ export async function handleDaemonManagementCommand(input: {
       const program = defaultDriver !== before
         ? ` begin with GoodVibes itself, no longer with ${nameOfProgram(before)}, and`
         : defaultDriver === 'native' ? '' : ` with ${nameOfProgram(defaultDriver)}`;
+      const note = defaultDriver === 'native' ? await whyModelCant((method, params) => client.call(method, params), model) : undefined;
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, defaultModel: model, defaultDriver })}\n`
-        : `New chats${program} use ${sanitizeDisplayText(model)} from now on.\n`);
+        ? `${JSON.stringify({ ok: true, defaultModel: model, defaultDriver, ...(note ? { note } : {}) })}\n`
+        : `New chats${program} use ${sanitizeDisplayText(model)} from now on.${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`);
       return 0;
     }
     if (sub === 'discover') {
@@ -682,7 +686,9 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes providers discover <providerId>', parsed.output, out, errOut);
       }
       const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: parsed.subArgs[1] });
-      out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : `${res.models.map(sanitizeDisplayText).join('\n')}\n`);
+      if (parsed.output === 'json') out(`${JSON.stringify(res, null, 2)}\n`);
+      else if (res.models.length > 0) out(`${res.models.map(sanitizeDisplayText).join('\n')}\n`);
+      else errOut(`"${sanitizeDisplayText(parsed.subArgs[1])}" lists no models.\n`);
       return 0;
     }
     if (sub !== undefined && sub !== 'list') {
@@ -894,9 +900,10 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]`, parsed.output, out, errOut);
     }
     const res = await client.call<ListedKeys>('secrets.list', {});
-    out(parsed.output === 'json'
-      ? `${JSON.stringify(res, null, 2)}\n`
-      : [...res.secrets.map((s) => `${s.key} (${s.scope})`), ...listedKeysNotes(res)].map((line) => `${sanitizeDisplayText(line)}\n`).join('') || '\n');
+    const lines = res.secrets.length === 0
+      ? ['No keys or passwords are stored. This stores one: goodvibes secrets set <KEY>']
+      : [...res.secrets.map((s) => `${s.key} (${s.scope})`), ...listedKeysNotes(res)];
+    out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : lines.map((line) => `${sanitizeDisplayText(line)}\n`).join(''));
     return 0;
   }
 
@@ -906,10 +913,10 @@ export async function handleDaemonManagementCommand(input: {
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
       const problem = await whyNoSuchName(client, parsed.subArgs[1], val || null, dataDir);
       if (problem) throw new Error(problem);
-      await client.call('settings.set', { key: parsed.subArgs[1], value: val });
+      const stored = await client.call<StoredSetting>('settings.set', { key: parsed.subArgs[1], value: val });
       out(parsed.output === 'json'
-        ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
-        : `${sanitizeDisplayText(parsed.subArgs[1])} is changed.\n`);
+        ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1], ...(stored.note === undefined ? {} : { value: stored.value, note: stored.note }) })}\n`
+        : `${sanitizeDisplayText(storedSettingLine(parsed.subArgs[1], stored))}\n`);
       return 0;
     }
     if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {
@@ -927,7 +934,7 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes work show <contractId>', parsed.output, out, errOut);
       }
       const contractId = parsed.subArgs[1];
-      const { nextAttempts, attempts, ...about } = await ensureModuleRpc<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>(
+      const { nextAttempts, attempts, ...about } = await askModule<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>(
         client, 'mod-contracts', 'contracts.detail', { contractId },
       );
       const { items: all } = await readListPage(undefined, async (cursor) => {
@@ -944,7 +951,8 @@ export async function handleDaemonManagementCommand(input: {
       }
       const proj = await projectToStartIn(client, cwd);
       const goal = parsed.subArgs.slice(2).join(' ');
-      const res = await ensureModuleRpc(client, 'mod-contracts', 'contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) });
+      const res = await doWithModule(client, 'mod-contracts', errOut, () =>
+        client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) }));
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
@@ -952,7 +960,7 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown work subcommand "${sub}". Usage: goodvibes work [list|show <contractId>|create <title> <goal>]`, parsed.output, out, errOut);
     }
     const { items: contracts } = await readListPage(undefined, async (cursor) => {
-      const page = await ensureModuleRpc<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>(
+      const page = await askModule<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>(
         client, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {},
       );
       return { items: page.contracts, nextCursor: page.nextCursor };
@@ -1060,10 +1068,8 @@ export async function handleDaemonManagementCommand(input: {
     const reached = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
     const found = isNamed ? [] : await readDeviceAddresses((method, params) => client.call(method, params), reached);
     const baseUrl = pairOriginOverride ?? found[0] ?? reached;
-    const { warning: whyNoWebApp, ...qr } = await ensureModuleRpc<PairingCode & { readonly expiresAt: number }>(client, 'mod-remote-access', 'remote.pairingQr', {
-      baseUrl,
-      ttlMs: 300_000,
-    });
+    const { warning: whyNoWebApp, ...qr } = await doWithModule(client, 'mod-remote-access', errOut, () =>
+      client.call<PairingCode & { readonly expiresAt: number }>('remote.pairingQr', { baseUrl, ttlMs: 300_000 }));
     const isOnlyHere = (address: string): boolean => addressForDevices(address)?.isOnlyHere === true;
     // Who names localhost can have a tunnel there on the other computer. Nobody has anything at 0.0.0.0.
     const warning = whyNoWebApp ?? (isNamed
@@ -1098,7 +1104,7 @@ export async function handleDaemonManagementCommand(input: {
   if (parsed.command === 'support-bundle') {
     const sub = parsed.subArgs[0];
     const report = async (): Promise<string> => {
-      const { bundle } = await ensureModuleRpc<{ bundle: Record<string, unknown> }>(client, 'mod-observe', 'support.bundle', { note: 'Generated by CLI' });
+      const { bundle } = await doWithModule(client, 'mod-observe', errOut, () => client.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Generated by CLI' }));
       return `${JSON.stringify(bundle, null, 2)}\n`;
     };
     if (sub === 'export') {

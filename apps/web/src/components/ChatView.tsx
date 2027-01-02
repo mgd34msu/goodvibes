@@ -36,8 +36,8 @@ import {
   isRefused,
   isSameDay,
   isStopping,
+  lastChat,
   levelOfChat,
-  listedChats,
   newIdempotencyKey,
   NotReachedError,
   replyToStop,
@@ -344,8 +344,7 @@ export function ChatView(props: {
   const storeRights = useClientStore(effectiveStore, (known) => known.rights);
   const storeModulesOff = useClientStore(effectiveStore, (known) => known.modulesOff);
   const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
-  // The app opens none of the assistant's own by itself.
-  const storeHasChats = useClientStore(effectiveStore, (known) => listedChats(known).length > 0);
+  const storeHasChats = useClientStore(effectiveStore, (known) => lastChat(known) !== undefined);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const rights = stateProp ? stateProp.rights : storeRights;

@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import {
-  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
+  chooseReasoningEffort, deleteChatText, folderOfChat, heldLevelText, isRefused, lastChat, levelOfChat, modeOfChat, moveChat, newIdempotencyKey, ofThisChat, replyToStop,
   SIGNED_OUT, SignInRefusedError, whenLoaded, type ClientRuntimeState, type GoodVibesClient, type LeftWorktree, type LevelPicked,
 } from '@goodvibes/client-runtime';
 import { permissionModeToAutonomyLevel, type AutonomyLevel, type PermissionMode, type ReasoningChoice, type SessionRecord } from '@goodvibes/contracts';
@@ -475,6 +475,7 @@ export function App() {
     ?? (state.signInProblem && state.connection === 'connected' ? `You may have to sign in again when you load this page again: ${state.signInProblem}` : undefined));
   const sessions = useSessionList(clientStore);
   const chats = useListedChats(clientStore);
+  const lastChatId = useClientStore(clientStore, (known) => lastChat(known)?.id);
   const projects = useProjectList(clientStore);
   /** A chat that isn't in the list can be one of an agent of the assistant on another computer. Loading it tells. */
   const mayBeElsewhere = isEverythingHere && assistantProject !== undefined;
@@ -811,8 +812,8 @@ export function App() {
     ) {
       recentlyCreatedSessionRef.current = null;
     }
-    if (!activeSessionId && chats.length > 0) {
-      setActiveSessionId(chats[0]!.id);
+    if (!activeSessionId && lastChatId) {
+      setActiveSessionId(lastChatId);
       return;
     }
     if (!activeSessionId || connection !== 'connected') return;
@@ -831,11 +832,11 @@ export function App() {
       || drivers.length > 0
       || hasCursor;
     if (isAuthoritativeSnapshot) {
-      setActiveSessionId(chats[0]?.id);
+      setActiveSessionId(lastChatId);
       // With a link that leads back to it at the same moment nothing else has changed
       setTimesLeft((times) => times + 1);
     }
-  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, projects.length, sessions, chats, timesLeft]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, mayBeElsewhere, projects.length, sessions, lastChatId, timesLeft]);
 
   // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {

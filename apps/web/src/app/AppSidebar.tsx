@@ -558,7 +558,7 @@ export function AppSidebar(props: AppSidebarProps) {
 
   const hasAssistant = hasDestination(props, 'assistant');
   const isAssistantOpen = destination === 'assistant' || (destination === 'chat' && props.isAssistantsChat === true);
-  const { activeSessionId, isAssistantsChat, sessions, onSelectSession } = props;
+  const { activeSessionId, isAssistantsChat, sessions, archivedSet, onSelectSession } = props;
   /** The user's own chat that was open last. */
   const lastChat = useRef<string>(undefined);
   useEffect(() => { if (activeSessionId && !isAssistantsChat) lastChat.current = activeSessionId; }, [activeSessionId, isAssistantsChat]);
@@ -569,7 +569,7 @@ export function AppSidebar(props: AppSidebarProps) {
     }
     // The chat that is open is the assistant's, which has a place of its own
     const chat = sessions.find((one) => one.id === lastChat.current)
-      ?? sessions.reduce<SessionRecord | undefined>((newest, one) => (one.agent || (newest && newest.updatedAt >= one.updatedAt) ? newest : one), undefined);
+      ?? sessions.reduce<SessionRecord | undefined>((newest, one) => (one.agent || archivedSet.has(one.id) || (newest && newest.updatedAt >= one.updatedAt) ? newest : one), undefined);
     if (chat) onSelectSession(chat.id);
     else onNewChat();
   };

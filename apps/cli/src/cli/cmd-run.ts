@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { askCanAnswer, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { askCanAnswer, lastChat, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   firstChars,
@@ -20,7 +20,7 @@ import {
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import { exitCodeForStopReason, HEADLESS_SCHEMA_VERSION, type IntakeBinding } from '../intake-journal.ts';
 import { setForRun } from '../run-overrides.ts';
-import { folderOfSession, inStartFolder, lastChat, projectToStartIn, type StartedIn } from '../session-folder.ts';
+import { folderOfSession, inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/key-input-buffer.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';

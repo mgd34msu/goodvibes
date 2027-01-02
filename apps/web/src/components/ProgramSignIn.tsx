@@ -444,7 +444,7 @@ export function ProgramAccountCard(props: {
   const isSignedIn = status.state === 'signed-in';
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
   // A sign-in that has just ended is still running in the status, until that is read again.
-  const line = isRunning ? 'Signing in' : status.isStarting ? 'No answer yet' : programAccountLine({ ...status, signIn: undefined });
+  const line = isRunning ? 'Signing in' : programAccountLine({ ...status, signIn: undefined });
   const ended = flow.signIn ?? status.signIn;
   const failure = !isRunning && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {

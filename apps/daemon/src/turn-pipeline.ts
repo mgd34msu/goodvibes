@@ -11,7 +11,6 @@ import {
   firstChars,
   getAutonomyLevelSpec,
   isInConversation,
-  isWrittenByUser,
   MAY_ONLY,
   notAllowed,
   permissionModeToAutonomyLevel,
@@ -105,7 +104,6 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, WORK_GOES_ON } from './resume-message-text.ts';
 import { waitForAgent } from './agent-wait.ts';
 import { manageAgents } from './agent-control.ts';
-import { TOLD } from './cluster-outgoing-jobs.ts';
 import { aboutCopy, isAgentAtWorkIn } from './agent-copies.ts';
 import { beginLike } from './chat-begun-for-chat.ts';
 import { keepFileAt, keepToolFile } from './file-upload-chunks.ts';
@@ -853,13 +851,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   /** The hook whose question before a reply was answered with yes. A reply that begins again after an error doesn't ask it again. */
   const approvedBeforeReply = new Map<string, string | undefined>();
 
-  /** Whether you wrote the message that a reply begins for. One that has waited in the queue doesn't say so itself. */
-  const hasUserWrittenLast = (sessionId: string): boolean => {
-    if (sink.hasBegunByItself(sessionId)) return false;
-    const message = sink.lastMessage(sessionId, ({ role }) => role === 'user');
-    return message !== undefined && isWrittenByUser(message) && !message.id.startsWith(TOLD);
-  };
-
   /** A hook asks before a reply, so you get a card. Gives back what ends the reply, and nothing when you approve. */
   const askBeforeReply = async (
     { sessionId, turnId, prompt, explicitOwnerTurn }: {
@@ -870,7 +861,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   ): Promise<PreHookOutcome | undefined> => {
     if (approvedBeforeReply.has(turnId) && approvedBeforeReply.get(turnId) === deniedBy) return undefined;
     const hook = deniedBy ? `Your hook "${deniedBy}"` : 'One of your hooks';
-    if (isUnattended(sessionId) && !explicitOwnerTurn && !hasUserWrittenLast(sessionId)) {
+    if (isUnattended(sessionId) && !explicitOwnerTurn) {
       const why = `${hook} asks you before a reply, and you can't be asked when GoodVibes works by itself.`;
       return { allow: false, decision: 'deny', reason: reason ? `${why} What it says: ${reason}` : why };
     }
@@ -2321,7 +2312,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
 
         try {
-          const isTurnAutonomous = isUnattended(ctx.session.id);
           const evaluateTurnApproval = async (
             req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0],
             reqSignal?: AbortSignal,
@@ -2439,7 +2429,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               goodvibesHomes: [dataDir],
               sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
               canIsolateNetwork: driver.id === 'native' && await hasOsContainment() && hasNetworkIsolationBackend(),
-              autonomous: isTurnAutonomous,
+              autonomous: isUnattended(ctx.session.id),
               signal: effectiveSignal,
               takesWhy,
             });

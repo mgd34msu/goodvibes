@@ -757,6 +757,7 @@ export interface DaemonContext {
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly markAnsweredByUser: (sessionId: string) => void;
+  readonly noteUserWrites: (sessionId: string) => void;
   readonly isAnsweredByUser: (sessionId: string) => boolean;
   readonly isUnattended: (sessionId: string) => boolean;
   readonly worksByItself: (sessionId: string) => boolean;

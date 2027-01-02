@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Server } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { WithFullRights } from '../lib/rights.ts';
 import { isUpToDate, useReadings } from '../lib/use-readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
@@ -59,7 +60,9 @@ export function DaemonOpsPanel({ client, connected, listChanges, onNotify }: {
           </div>
         )}
       </div>
-      <OutboxList list="failed" changes={listChanges?.undelivered} client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      <WithFullRights>
+        <OutboxList list="failed" changes={listChanges?.undelivered} client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      </WithFullRights>
       <PowerControls client={client} call={callWithStepUp} isConnected={connected} changes={listChanges?.power} onNotify={onNotify} />
       <StepUpVerificationModal
         open={pendingPrompt !== null}

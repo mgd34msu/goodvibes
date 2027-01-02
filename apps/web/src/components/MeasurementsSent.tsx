@@ -6,6 +6,7 @@ import {
   lastTryLine, MEASURED_TIMES, MEASUREMENT_WORDS as WORDS, measurementsFileName, saveSending, sendingAsTyped, sendNow, sentLine, type SendingStatus,
 } from '@goodvibes/client-runtime/measurements';
 import { usePlaceState } from '../lib/page-state.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { savedAs } from '../lib/save-file.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-action.ts';
@@ -30,6 +31,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   const [hours, setHours] = usePlaceState<number>('typed.measurements.hours', MEASURED_TIMES[0][0]);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
+  const isEverythingHere = mayDoEverything(useRights());
   const typed = { address, name, key };
   const { endpoint, newKey, isChanged } = sendingAsTyped(status, typed);
 
@@ -48,15 +50,17 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
       <div className="gv-row-between">
         <strong>{WORDS.switch}</strong>
-        <Switch
-          label={WORDS.switch}
-          isOn={status.enabled}
-          disabled={isOff || (!status.enabled && !endpoint)}
-          onChange={(isOn) => save(isOn ? WORDS.isOn : WORDS.isNotSent, isOn)}
-        />
+        {isEverythingHere ? (
+          <Switch
+            label={WORDS.switch}
+            isOn={status.enabled}
+            disabled={isOff || (!status.enabled && !endpoint)}
+            onChange={(isOn) => save(isOn ? WORDS.isOn : WORDS.isNotSent, isOn)}
+          />
+        ) : <span className="gv-pill">{status.enabled ? 'on' : 'off'}</span>}
       </div>
       <span className="gv-muted" style={{ fontSize: 12 }}>{WORDS.about}</span>
-      <Field label="Address">
+      {isEverythingHere ? <><Field label="Address">
         <input
           {...AS_TYPED}
           className="gv-input gv-mono"
@@ -77,10 +81,10 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
       />
       <Field label={WORDS.name}>
         <input {...AS_TYPED} className="gv-input" value={name ?? status.serviceName} onChange={(event) => setName(event.target.value)} />
-      </Field>
+      </Field></> : status.endpoint && <div className="gv-mono" style={{ overflowWrap: 'anywhere' }}>{status.endpoint}</div>}
       {status.enabled && <div role="status" style={{ fontSize: 12 }}>{sentLine(status)}</div>}
       {status.lastError && <div role="alert" style={WARNING}>{lastTryLine(status.lastError)}</div>}
-      <div className="gv-row-wrap">
+      {isEverythingHere && <div className="gv-row-wrap">
         <button
           type="button"
           className="gv-btn gv-btn-accent"
@@ -102,7 +106,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
         >
           <Send size={12} /> Send now
         </button>
-      </div>
+      </div>}
       <div className="gv-row-wrap">
         <select className="gv-select" aria-label="Time the file is about" value={hours} onChange={(event) => setHours(Number(event.target.value))}>
           {MEASURED_TIMES.map(([value, label]) => <option key={value} value={value}>The use of {label}</option>)}

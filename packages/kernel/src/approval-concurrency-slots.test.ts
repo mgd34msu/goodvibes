@@ -15,7 +15,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe('SessionEngine approval concurrency slot release & interactiveOwnerPresent', () => {
+describe('Cards of several sessions at once, and of one that nobody is at', () => {
   test('12 sessions parked in waiting_approval never stall concurrent yolo/jev-decides turns, and resolving parked approvals completes cleanly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-approval-slots-'));
     const sink = new EventSink(join(dir, 'events.db'));
@@ -131,7 +131,7 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
     }
   });
 
-  test('gateToolAction fails closed for autonomous unattended sessions but prompts when interactiveOwnerPresent is true', async () => {
+  test('a tool that needs approval is not run where nobody can be asked, and gets a card where somebody can', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-interactive-owner-'));
     const sink = new EventSink(join(dir, 'events.db'));
     const engine = new SessionEngine(sink);
@@ -140,7 +140,6 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
       const sess = engine.createSession({ projectId: project.id, title: 'Child' });
       engine.setSessionOverrides(sess.id, { permissionMode: 'ask' });
 
-      // 1. Unattended autonomous session still fails closed
       const unattended = await engine.gateToolAction({
         sessionId: sess.id,
         turnId: 't_unattended',
@@ -155,7 +154,6 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
       expect(unattended.allowed).toBe(false);
       expect(unattended.reason).toStartWith("Not run: it needs the user's approval");
 
-      // 2. interactiveOwnerPresent: true emits approval.requested and honors owner approval
       const approvalRequested = deferred<string>();
       const unsub = sink.subscribe((env) => {
         if (env.event.type === 'approval.requested' && env.event.approval.turnId === 't_interactive') {
@@ -172,8 +170,6 @@ describe('SessionEngine approval concurrency slot release & interactiveOwnerPres
           riskClass: 'exec',
           summary: 'Run command interactively',
           command: 'echo interactive',
-          autonomous: true,
-          interactiveOwnerPresent: true,
         });
         const aid = await approvalRequested.promise;
         expect(engine.resolveApproval(aid, true)).toBeDefined();

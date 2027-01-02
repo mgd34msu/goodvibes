@@ -441,13 +441,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const folder = validateWorkspacePath(p.path);
       const resolvedPath = (p.orProjectAbove ? projectToStartIn(folder, sink)?.path : undefined) ?? folder;
       const status = sink.getWorkspaceTrust(resolvedPath);
-      return {
+      const caller = requestPrincipalStorage.getStore();
+      return cleanRpcOutputForPrincipal({
         path: resolvedPath,
         status,
         trusted: status === 'trusted',
         // Whether there is a folder, and the name of the user in the path of the home folder, are for who has full rights.
-        ...(isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()) ? {} : { exists: existsSync(folder), home: homedir() }),
-      };
+        ...(isRestrictedDevicePrincipal(caller) ? {} : { exists: existsSync(folder), home: homedir() }),
+      }, caller);
     },
   });
 
@@ -503,9 +504,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'read',
     description: 'List all workspace folders with recorded trust decisions',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({
-      workspaces: sink.listTrustedWorkspaces(),
-    }),
+    handler: () => cleanRpcOutputForPrincipal({ workspaces: sink.listTrustedWorkspaces() }, requestPrincipalStorage.getStore()),
   });
 
   /**

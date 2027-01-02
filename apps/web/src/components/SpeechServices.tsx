@@ -16,6 +16,7 @@ import {
 import { typedSecret } from '@goodvibes/contracts';
 import { callOf } from '../lib/sequential-passkey.ts';
 import { usePlaceState } from '../lib/page-state.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { useReadingByItself, useReadings } from '../lib/use-readings.ts';
 import { useAct } from '../lib/use-action.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
@@ -96,10 +97,10 @@ function OwnServers({ client, call, services, openId, isBusy, onOpen, onSave, on
                 <strong>{name}</strong> {ownServerLine(service)}
                 {server?.problem !== undefined && <span className="gv-text-danger" style={{ ...SMALL, display: 'block' }}>{server.problem}</span>}
               </span>
-              <span className="gv-row" style={{ flexShrink: 0 }}>
+              <WithFullRights><span className="gv-row" style={{ flexShrink: 0 }}>
                 <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`Change ${name}`} onClick={() => onOpen(isOpen ? undefined : id)}>{isOpen ? 'Close' : 'Change'}</button>
                 <button type="button" className="gv-btn" aria-label={`Remove ${name}`} onClick={() => setRemoving(id)}>Remove</button>
-              </span>
+              </span></WithFullRights>
             </div>
             {isOpen && <ServerForm server={service} isBusy={isBusy} onSave={(typed) => onSave(id, typed)} />}
           </div>
@@ -166,9 +167,9 @@ export function SpeechServices({ where, client, call, services, isAdding = false
               <span className="gv-row" style={{ flexShrink: 0 }}>
                 {!available && needs.length === 0 && <span className="gv-muted">{speechServiceStands(service)}</span>}
                 {needs.length > 0 && (
-                  <button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`${available ? 'Change' : 'Set up'} ${name}`} onClick={() => setOpenId(isOpen ? undefined : id)}>
+                  <WithFullRights instead={<span className="gv-muted">{speechServiceStands(service)}</span>}><button type="button" className="gv-btn" aria-expanded={isOpen} aria-label={`${available ? 'Change' : 'Set up'} ${name}`} onClick={() => setOpenId(isOpen ? undefined : id)}>
                     {isOpen ? 'Close' : available ? 'Change' : 'Set up'}
-                  </button>
+                  </button></WithFullRights>
                 )}
               </span>
             </div>
@@ -189,7 +190,7 @@ export function SpeechServices({ where, client, call, services, isAdding = false
           onNotify={onNotify}
         />
       )}
-      <div className="gv-dest-stack" style={{ gap: 8 }}>
+      <WithFullRights><div className="gv-dest-stack" style={{ gap: 8 }}>
         <div className="gv-row-between">
           <span><strong>{WORDS.own}</strong><span className="gv-muted" style={{ ...SMALL, display: 'block' }}>{WORDS.aboutOwn}</span></span>
           <button type="button" className="gv-btn" style={{ flexShrink: 0 }} aria-expanded={openId === OWN} aria-label={`Add ${WORDS.own.toLowerCase()}`} onClick={() => setOpenId(openId === OWN ? undefined : OWN)}>
@@ -197,7 +198,7 @@ export function SpeechServices({ where, client, call, services, isAdding = false
           </button>
         </div>
         {openId === OWN && <ServerForm isBusy={isBusy} onSave={(typed) => void saveServer(undefined, typed)} />}
-      </div>
+      </div></WithFullRights>
     </>
   );
 }

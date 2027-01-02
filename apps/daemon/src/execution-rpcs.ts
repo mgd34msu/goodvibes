@@ -475,7 +475,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       });
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
-      return { agents, persisted, presets };
+      return cleanRpcOutputForPrincipal({ agents, persisted, presets }, requestPrincipalStorage.getStore());
     },
   });
 

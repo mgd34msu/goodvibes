@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { useReadings } from '../lib/use-readings.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { emptiedSince } from '../lib/form-reset.ts';
 import { useAct } from '../lib/use-action.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -89,7 +90,7 @@ export function ContextWindows({ client, call, isConnected, onNotify }: {
       </div>
       <LoadStatusLine reading={readings['windows']} what="The context windows" onLoad={() => void readWindows(name)} />
       {found && <div role="status"><code>{found.model}</code>: {sizeLine(found)}</div>}
-      <div className="gv-row-wrap" style={{ alignItems: 'end' }}>
+      <WithFullRights><div className="gv-row-wrap" style={{ alignItems: 'end' }}>
         <Field label="Tokens it takes">
           <input
             className="gv-input"
@@ -109,11 +110,11 @@ export function ContextWindows({ client, call, isConnected, onNotify }: {
         >
           Set it
         </button>
-      </div>
+      </div></WithFullRights>
       {Object.entries(set).map(([of, size]) => (
         <div key={of} className="gv-row-between" style={{ fontSize: 12 }}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><code>{of}</code>: {size.toLocaleString()} tokens, set by you</span>
-          <button type="button" className="gv-btn" disabled={isBusy || !isConnected} aria-label={`Remove the size you set for ${of}`} onClick={() => change(of, null)}>Remove</button>
+          <WithFullRights><button type="button" className="gv-btn" disabled={isBusy || !isConnected} aria-label={`Remove the size you set for ${of}`} onClick={() => change(of, null)}>Remove</button></WithFullRights>
         </div>
       ))}
     </div>

@@ -558,8 +558,9 @@ export function buildModelWorkspaceModal(input: {
   readonly statusNotice?: string | undefined;
   /** Where the models are from, and which lists are missing. */
   readonly lists?: ModelLists | undefined;
-  /** This connection may choose a model for the chat, and not ask the providers anew or sign in to them. */
+  /** This connection may choose a model for the chat, and not sign in to the providers. */
   readonly isLimited?: boolean | undefined;
+  readonly mayLoadAgain?: boolean | undefined;
   readonly canPin?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -694,7 +695,10 @@ export function buildModelWorkspaceModal(input: {
           ? `${view.providerMatches.length > 0 ? `${providersText(view.providerMatches.length)} · ` : ''}${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
           : modelsText(view.modelMatches.length);
 
-  const providerHints: readonly KitHint[] = input.isLimited ? [] : [['ctrl+r', 'refresh'], ['ctrl+p', 'auth']];
+  const providerHints: readonly KitHint[] = [
+    ...(input.mayLoadAgain === false ? [] : [['ctrl+r', 'refresh']] as const),
+    ...(input.isLimited ? [] : [['ctrl+p', 'auth']] as const),
+  ];
   const pinHint: readonly KitHint[] = input.canPin && focused?.kind === 'model'
     ? [['→', pinWord(focused.model)]]
     : [];
@@ -723,7 +727,7 @@ export function buildModelWorkspaceModal(input: {
     ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
     { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
     { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
-    ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
+    ...(input.mayLoadAgain === false ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
     ...(input.canPin && focused?.kind === 'model' ? [{ id: 'pin', label: `▴ ${pinWord(focused.model)}`, active: false }] : []),
   ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;

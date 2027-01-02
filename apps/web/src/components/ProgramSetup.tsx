@@ -15,6 +15,7 @@ import {
   type DriverId,
   type ProgramSetup,
 } from '@goodvibes/contracts/programs';
+import { WithFullRights } from '../lib/rights.ts';
 
 export interface ProgramSetups {
   readonly of: (driverId: string) => ProgramSetup | undefined;
@@ -129,7 +130,7 @@ export function ProgramSetupLine({ setup, setups }: { readonly setup: ProgramSet
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
       <div className="gv-row-between">
         <span className="gv-muted">{programVersionLine(setup)}</span>
-        <div className="gv-row">
+        <WithFullRights><div className="gv-row">
           {action && (
             <button
               type="button"
@@ -146,11 +147,13 @@ export function ProgramSetupLine({ setup, setups }: { readonly setup: ProgramSet
           {setup.isOwnCopy && !isRunning && (
             <button type="button" className="gv-btn" onClick={() => setups.removeCopy(driverId)}>Remove copy</button>
           )}
-        </div>
+        </div></WithFullRights>
       </div>
       {setup.problem && <span style={{ color: 'var(--warn)' }}>{setup.problem}</span>}
       {action === 'install' && (
-        <span className="gv-muted">Runs the model provider’s own installer: <code className="gv-mono">{setup.installCommand}</code></span>
+        <WithFullRights>
+          <span className="gv-muted">Runs the model provider’s own installer: <code className="gv-mono">{setup.installCommand}</code></span>
+        </WithFullRights>
       )}
       {terminalCommand && (
         <span className="gv-muted">Update it in a terminal: <code className="gv-mono">{terminalCommand}</code></span>

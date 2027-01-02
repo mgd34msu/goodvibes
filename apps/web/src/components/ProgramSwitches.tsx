@@ -100,6 +100,7 @@ export function HistorySize(props: StoredSettings) {
   const tokens = isHistoryTokens(kept) ? kept : initial;
   /** What the user is typing, until the field is left and the number is on its way. */
   const [typed, setTyped] = useState<{ readonly text: string; readonly isDone: boolean }>();
+  const isEverythingHere = mayDoEverything(useRights());
 
   useEffect(() => {
     if (!typed?.isDone || !client || !isConnected) return;
@@ -111,7 +112,7 @@ export function HistorySize(props: StoredSettings) {
 
   return (
     <div>
-      <label className="gv-row" style={{ flexWrap: 'wrap' }}>
+      {!isEverythingHere ? <div>{label}: {tokens.toLocaleString('en-US')} tokens</div> : <label className="gv-row" style={{ flexWrap: 'wrap' }}>
         {label}
         <input
           className="gv-input"
@@ -127,7 +128,7 @@ export function HistorySize(props: StoredSettings) {
           onBlur={() => setTyped((now) => now && { ...now, isDone: true })}
         />
         tokens
-      </label>
+      </label>}
       {problem && <LoadStatusLine reading={problem} what="The number that is stored" />}
       <div className="gv-muted" style={{ fontSize: 12 }}>
         {description} From {least.toLocaleString('en-US')} to {most.toLocaleString('en-US')}; a model with less room gets less.

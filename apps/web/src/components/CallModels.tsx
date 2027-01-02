@@ -10,6 +10,7 @@ import {
 import type { AnsweringModels as Chosen } from '@goodvibes/contracts';
 import { acpModel, acpSelection, findProgramModel, REASONING_CHOICES, type ProgramModels } from '@goodvibes/contracts/programs';
 import { callOf } from '../lib/sequential-passkey.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 
 const ModelPicker = lazy(() => import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })));
@@ -56,10 +57,10 @@ function Program({ client, isOff, of: { key, program, name }, value, unset, onCh
   return (
     <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
       <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{name} <span className="gv-muted">{answeringLine(chosen, unset, nameOf)}</span></span>
-      <span className="gv-row">
+      <WithFullRights><span className="gv-row">
         {chosen && <button type="button" className="gv-btn" disabled={isOff} aria-label={`${unset}, for ${name}`} onClick={() => onChange(otherAnswer(value, key, { model: undefined, effort: undefined }))}>{unset}</button>}
         <button type="button" className="gv-btn" disabled={isOff} aria-label={`Choose the model of ${name} for calls`} onClick={() => setOpen(true)}>Choose</button>
-      </span>
+      </span></WithFullRights>
       {isOpen && (
         <Suspense fallback={null}>
           {isOwn ? (

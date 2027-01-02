@@ -3,9 +3,9 @@ import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucid
 import {
   detailsNotice, isModelMeant, listNotices, providersWithoutList, rankModels, rankProviders, whyNotDone, whyNotLoaded, type GoodVibesClient, type ModelLists,
 } from '@goodvibes/client-runtime';
-import { REASONING_CHOICES, type ReasoningChoice } from '@goodvibes/contracts';
+import { mayCall, REASONING_CHOICES, type ReasoningChoice } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { mayDoEverything, useRights } from '../lib/rights.ts';
+import { useRights } from '../lib/rights.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { usePinnedModels } from '../lib/use-pinned-models.ts';
 import { whenBack } from '../lib/on-reconnect.ts';
@@ -112,7 +112,7 @@ export function ModelPicker(props: {
   const [problem, setProblem] = useState<string | undefined>();
   const { pinned: pinnedModels, recent: recentModels, toggle: togglePinModel, noteChosen, problem: pinProblem } = usePinnedModels(client, open);
   /** Asking the providers anew is for a connection that may do everything. */
-  const canRefresh = mayDoEverything(useRights());
+  const canRefresh = mayCall(useRights(), 'models.refresh');
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);

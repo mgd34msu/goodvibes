@@ -1,6 +1,6 @@
 import { accountTrouble, approvalInOneLine, approvalsIn, chatOfCard, fleetNodeStatus, inferRouteKindFromUrl, isStopping, listedChats, nameOfProgram } from '@goodvibes/client-runtime';
 import { listedAgents, runningAgents, waitsWhilePaused } from '@goodvibes/client-runtime/agent-list';
-import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
+import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, mayCall, NOTHING_SHOWN, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { copiedHomeNotice } from '../cloned-install.ts';
@@ -413,6 +413,7 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'mcp') {
     const layer = buildMcpWorkspaceModal({
+      isLimited: s.client.getState().rights !== undefined,
       mode: wm.mode,
       cols,
       rows,
@@ -447,6 +448,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       lists: wm.lists,
       isLimited: s.client.getState().rights !== undefined,
+      mayLoadAgain: mayCall(s.client.getState().rights, 'models.refresh'),
       canPin: wm.places !== undefined,
       isLight,
       tokens,
@@ -472,6 +474,8 @@ function buildWorkspaceModalLayerUncached(
       refreshing: wm.refreshing,
       statusNotice: wm.statusNotice ?? wm.problem,
       isNotLoaded: wm.problem !== undefined,
+      isLimited: s.client.getState().rights !== undefined,
+      mayLoadAgain: mayCall(s.client.getState().rights, 'models.refresh'),
       isLight,
       tokens,
     });
@@ -676,6 +680,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       statusNotice: wm.statusNotice ?? wm.problem,
       isNotLoaded: wm.problem !== undefined,
+      isLimited: s.client.getState().rights !== undefined,
       isLight,
       tokens,
     });

@@ -1,4 +1,4 @@
-import { chatNowUses, chooseReasoningEffort, nameOfProgram, programCalled, whyNotDone } from '@goodvibes/client-runtime';
+import { chatNowUses, chooseReasoningEffort, limitedLine, nameOfProgram, programCalled, whyNotDone } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -301,6 +301,11 @@ export function toggleModuleEntry(
 ): void {
   if (tui.deps.sshActive) {
     tellOutcome(tui, actions, wm, failedNotice, MODULE_SWITCH_OVER_SSH);
+    return;
+  }
+  const { rights } = tui.client.getState();
+  if (rights) {
+    tellOutcome(tui, actions, wm, failedNotice, limitedLine(rights));
     return;
   }
   const hostGen = tui.hostGen;

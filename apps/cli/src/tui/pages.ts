@@ -61,6 +61,7 @@ export interface View<Visit> extends Omit<PageView, 'rows'> {
 
 export interface PagesOnScreen {
   readonly view: PageView;
+  readonly isToRead?: boolean | undefined;
   readonly selectedIndex: number;
   readonly scroll?: number | undefined;
   readonly isNoticeNew: boolean;
@@ -85,6 +86,7 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
   const { selectedIndex, scroll, editor, statusNotice } = screen;
   return {
     view,
+    isToRead: view.rows.every(({ run }) => run === undefined),
     selectedIndex,
     scroll,
     isNoticeNew: isNoticeNew(screen),

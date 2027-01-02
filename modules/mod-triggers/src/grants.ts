@@ -2,9 +2,7 @@ import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import type { TriggerCommand } from '@goodvibes/contracts';
-import {
-  assertSafeWorkspaceDir, assertWithinWorkspace, ContainmentUnavailableError, isPathAtOrInside, OutsideWorkspaceError, runContained,
-} from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, ContainmentUnavailableError, runContained } from '@goodvibes/sandbox';
 
 export interface TriggerApprovedAction {
   readonly version: 1;
@@ -879,15 +877,7 @@ function folderToRunIn(cwd: string | undefined, projectFolder: string | undefine
   if (cwd === undefined) return assertSafeWorkspaceDir(projectFolder ?? process.cwd());
   if (isAbsolute(cwd)) return assertSafeWorkspaceDir(cwd);
   if (projectFolder === undefined) throw new Error(`The command is for the folder "${cwd}" of a project, and there is no project it could run in.`);
-  const typed = resolve(projectFolder, cwd);
-  if (!isPathAtOrInside(typed, resolve(projectFolder))) return assertSafeWorkspaceDir(typed);
-  try {
-    return assertSafeWorkspaceDir(assertWithinWorkspace(projectFolder, cwd));
-  } catch (err) {
-    // What is in a project can come from anywhere, so a link in it doesn't say where a command may run.
-    if (err instanceof OutsideWorkspaceError) throw new Error(`"${typed}" is a link to a folder outside the project. Give the command the full path of the folder it should run in.`);
-    throw err;
-  }
+  return assertSafeWorkspaceDir(resolve(projectFolder, cwd));
 }
 
 /** A command as the apps show it. Whether a folder of a project is there is only known once a trigger runs the command. */

@@ -221,6 +221,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'isTriggerOrigin'
   | 'markTriggerOrigin'
   | 'markAnsweredByUser'
+  | 'noteUserWrites'
   | 'isAnsweredByUser'
   | 'isUnattended'
   | 'runPreSessionHooks'

@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { Moon, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { WithFullRights } from '../lib/rights.ts';
 import { useSwitchings } from '../lib/use-changes.ts';
 import { isRead, isUpToDate, useReadings } from '../lib/use-readings.ts';
 import { useAct } from '../lib/use-action.ts';
@@ -137,7 +138,7 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
           {status.leases.map(({ id, reason, expiresAt }) => (
             <div key={id} className="gv-row-between" style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{reason}, until {at(expiresAt)}</span>
-              <button
+              <WithFullRights><button
                 type="button"
                 className="gv-btn"
                 disabled={isOff}
@@ -145,10 +146,10 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
                 onClick={() => change('power.keepAwake.release', { leaseId: id }, 'Ended.')}
               >
                 End it
-              </button>
+              </button></WithFullRights>
             </div>
           ))}
-          <div className="gv-row-wrap">
+          <WithFullRights><div className="gv-row-wrap">
             <button
               type="button"
               className="gv-btn gv-btn-accent"
@@ -160,35 +161,35 @@ export function PowerControls({ client, call, isConnected, changes, onNotify }: 
             {status.leases.length > 1 && (
               <button type="button" className="gv-btn gv-btn-danger" disabled={isOff} onClick={() => setEndingAll(true)}>End all {status.leases.length}</button>
             )}
-          </div>
+          </div></WithFullRights>
           <div className="gv-row-between">
             <span>Keep it awake until I switch this off</span>
-            <Switch
+            <WithFullRights instead={isAlways !== undefined && <span className="gv-pill">{isAlways ? 'on' : 'off'}</span>}><Switch
               label="Keep it awake until I switch this off"
               isOn={isAlways === true}
               disabled={isOff || !isRead(readings['always'])}
               onChange={(isOn) => change('power.keepAwake.set', { enabled: isOn }, isOn ? 'This computer stays awake until you switch this off.' : 'Switched off.', isOn)}
-            />
+            /></WithFullRights>
           </div>
           <label className="gv-row-between" style={{ flexWrap: 'wrap' }}>
             <span>When GoodVibes keeps it awake</span>
-            <select
+            <WithFullRights instead={<span>{MODES.find(([mode]) => mode === status.policy.mode)?.[1]}</span>}><select
               className="gv-select"
               value={status.policy.mode}
               disabled={isOff}
               onChange={(event) => change('power.policy.set', { mode: event.target.value }, 'Saved when this computer is kept awake.')}
             >
               {MODES.map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
-            </select>
+            </select></WithFullRights>
           </label>
           <div className="gv-row-between">
             <span>Also on battery</span>
-            <Switch
+            <WithFullRights instead={<span className="gv-pill">{status.policy.allowOnBattery ? 'on' : 'off'}</span>}><Switch
               label="Keep it awake on battery too"
               isOn={status.policy.allowOnBattery}
               disabled={isOff}
               onChange={(isOn) => change('power.policy.set', { allowOnBattery: isOn }, isOn ? 'It is kept awake on battery too.' : 'On battery it may go to sleep.')}
-            />
+            /></WithFullRights>
           </div>
           <WorkCount counts={status.workSignals} isBusy={isOff} onCount={(signal, action) => change(
             'power.workSignal.set',
@@ -238,10 +239,10 @@ function WorkCount({ counts, isBusy, onCount }: {
         {WORK.map(([signal, label]) => (
           <div key={signal} className="gv-row-between">
             <span>{label}: {counts[signal]}</span>
-            <span className="gv-row">
+            <WithFullRights><span className="gv-row">
               <button type="button" className="gv-btn" disabled={isBusy || counts[signal] === 0} aria-label={`${label}: one less`} onClick={() => onCount(signal, 'decrement')}>-</button>
               <button type="button" className="gv-btn" disabled={isBusy} aria-label={`${label}: one more`} onClick={() => onCount(signal, 'increment')}>+</button>
-            </span>
+            </span></WithFullRights>
           </div>
         ))}
       </div>

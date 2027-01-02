@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_CALENDAR_EVENTS_DDL } from '@goodvibes/contracts';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { COPIES_FROM_FILES, keepOneOfEachCopy } from './copies-from-files.ts';
 
 const MOD_CALENDAR_V1_DDL = `
   ${MOD_CALENDAR_EVENTS_DDL}
@@ -274,6 +275,14 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_V11_FILE_UIDS,
     up(db: Database): void {
       runStatements(db, MOD_CALENDAR_V11_FILE_UIDS);
+    },
+  },
+  {
+    version: 12,
+    name: 'mod_calendar_v12_one_of_each_copy_from_a_file',
+    checksumSource: COPIES_FROM_FILES,
+    up(db: Database): void {
+      keepOneOfEachCopy(db);
     },
   },
 ];

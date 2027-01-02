@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { THIS_COMPUTER, useHostsView } from '../lib/desktop-hosts.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { followBegunUpdate, type Notify } from '../lib/update-watch.ts';
@@ -22,6 +23,7 @@ export function GoodVibesUpdate(props: {
 }) {
   const { client, connected, callWithStepUp, onNotify } = props;
   const { shownId } = useHostsView();
+  const isEverythingHere = mayDoEverything(useRights());
   const [overview, setOverview] = useState<UpdateOverview>();
   const [failure, setFailure] = useState<string>();
   const [isAsking, setIsAsking] = useState(false);
@@ -88,8 +90,8 @@ export function GoodVibesUpdate(props: {
         overview={overview}
         failure={failure}
         disabled={!client || !connected || isAsking}
-        onLook={() => void look()}
-        onUpdate={() => void update()}
+        onLook={isEverythingHere ? () => void look() : undefined}
+        onUpdate={isEverythingHere ? () => void update() : undefined}
       />
       {(isRead || !client) && <DesktopAppUpdate hostApp={shownId === THIS_COMPUTER ? overview?.desktopApp : undefined} onNotify={onNotify} />}
     </>

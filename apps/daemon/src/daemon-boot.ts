@@ -51,6 +51,7 @@ import {
 } from '@goodvibes/tools-core';
 import {
   isAdminPrincipal,
+  isPeerPrincipal,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   requestPrincipalStorage,
   withKeyedLock,
@@ -390,6 +391,8 @@ export interface SessionProvenanceTracker {
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   /** The user started the workflow this session works for, so what it asks goes to them although no person began it. */
   readonly markAnsweredByUser: (sessionId: string) => void;
+  /** The user writes in this session. When a schedule or an event began it, what it asks goes to them from now on. */
+  readonly noteUserWrites: (sessionId: string) => void;
   readonly isAnsweredByUser: (sessionId: string) => boolean;
   /** Whether nobody can be asked anything in this session. */
   readonly isUnattended: (sessionId: string) => boolean;
@@ -546,6 +549,13 @@ export function createSessionProvenanceTracker(deps: {
     persistSessionProvenance(sessionId, { isAnsweredByUser: true });
   };
 
+  const isUnattended = (sessionId: string): boolean => {
+    if (answeredByUser.has(sessionId) || !isTriggerOrigin(sessionId)) return false;
+    // An agent can have been at work already when the user wrote in the chat it belongs to.
+    const parentSessionId = sink.getSession(sessionId)?.parentSessionId;
+    return parentSessionId === undefined || !isTriggerOrigin(parentSessionId) || isUnattended(parentSessionId);
+  };
+
   const whenTriggerReplyEnded = (sessionId: string): Promise<void> => new Promise((ended) => { triggerReplies.set(sessionId, ended); });
 
   const triggerReplyEnded = (sessionId: string): void => {
@@ -564,8 +574,11 @@ export function createSessionProvenanceTracker(deps: {
     markTriggerOrigin,
     isTriggerOrigin,
     markAnsweredByUser,
+    noteUserWrites: (sessionId) => {
+      if (isTriggerOrigin(sessionId) && !answeredByUser.has(sessionId) && !hasOtherParty(sessionId)) markAnsweredByUser(sessionId);
+    },
     isAnsweredByUser: (sessionId) => answeredByUser.has(sessionId),
-    isUnattended: (sessionId) => !answeredByUser.has(sessionId) && isTriggerOrigin(sessionId),
+    isUnattended,
     worksByItself: (sessionId) => delegationDepth.has(sessionId) || (isTriggerOrigin(sessionId) && !hasOtherParty(sessionId)),
     whenTriggerReplyEnded,
     triggerReplyEnded,
@@ -998,6 +1011,7 @@ export function createDaemonFleetCoordinator(deps: {
   readonly programActivities: ProgramActivities;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly releaseDelegatedChild: (sessionId: string) => void;
+  readonly noteUserWrites: (sessionId: string) => void;
   readonly assertSessionTurnDriverAllowed: DaemonContext['assertSessionTurnDriverAllowed'];
   readonly intoReplies: () => IntoReplies;
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
@@ -1011,6 +1025,7 @@ export function createDaemonFleetCoordinator(deps: {
     programActivities,
     sessionMutationLocks,
     releaseDelegatedChild,
+    noteUserWrites,
     assertSessionTurnDriverAllowed,
     intoReplies,
     onRemoteControl,
@@ -1036,7 +1051,9 @@ export function createDaemonFleetCoordinator(deps: {
       if (sess.status === 'closed') throw new Error(CHAT_IS_CLOSED);
       await assertSessionTurnDriverAllowed(sess, message);
       assertNotStopped();
-      if (isAdminPrincipal(requestPrincipalStorage.getStore())) {
+      const caller = requestPrincipalStorage.getStore();
+      if (caller && !isPeerPrincipal(caller)) noteUserWrites(targetSessionId);
+      if (isAdminPrincipal(caller)) {
         live.activePaymentsHandle?.wroteForBank(targetSessionId, message);
         programActivities.elsewhere?.chats.noteByUser(targetSessionId, messageId);
       }

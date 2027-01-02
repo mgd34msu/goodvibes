@@ -83,6 +83,8 @@ export interface PageEditorView {
 
 export interface PageToMeasure {
   readonly view: PageView;
+  /** None of the rows does anything; they only tell. */
+  readonly isToRead?: boolean | undefined;
   readonly editor: PageEditorView | undefined;
   readonly notice: string | undefined;
   readonly cols: number;
@@ -122,7 +124,7 @@ const text = (value: string): string => sanitizeDisplayText(value);
 /** Whether there is a longer text to scroll through. */
 const hasLongText = ({ written, diff }: Pick<PageView, 'written' | 'diff'>): boolean => written !== undefined || diff !== undefined;
 
-function hintsOf({ view, editor }: PageToMeasure, isScrolled: boolean): KitHint[] {
+function hintsOf({ view, isToRead, editor }: PageToMeasure, isScrolled: boolean): KitHint[] {
   if (editor) {
     return [
       ['⏎', editor.enter ?? 'save'],
@@ -133,7 +135,8 @@ function hintsOf({ view, editor }: PageToMeasure, isScrolled: boolean): KitHint[
   }
   const hasRows = view.rows.length > 0;
   return [
-    ...(hasRows ? [['↑↓', 'move'], ['⏎', 'choose']] as const : []),
+    ...(hasRows ? [['↑↓', 'move']] as const : []),
+    ...(hasRows && !isToRead ? [['⏎', 'choose']] as const : []),
     ...(isScrolled ? [[hasRows ? 'PgUp/PgDn' : '↑↓', 'scroll']] as const : []),
     ...(view.keys ?? []),
     ['esc', view.title ? 'back' : 'close'],

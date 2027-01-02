@@ -128,6 +128,8 @@ export function filterMcpServers(
 }
 
 export function buildMcpWorkspaceModal(input: {
+  /** The connection can only look at them. */
+  readonly isLimited?: boolean | undefined;
   readonly mode: 'browse' | 'form' | 'sign-in';
   readonly servers: readonly McpWorkspaceServerEntry[];
   /** Why they could not be read the last time. */
@@ -239,7 +241,7 @@ export function buildMcpWorkspaceModal(input: {
   const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
-    hints: [
+    hints: input.isLimited ? [['↑↓', 'move'], ['ctrl+r', 'reload'], ['esc', 'close']] : [
       ...(isElsewhere
         ? [['⏎', 'cancel sign-in']] satisfies KitHint[]
         : isFocusedStarting || isLeaving
@@ -266,7 +268,7 @@ export function buildMcpWorkspaceModal(input: {
   };
   const nothing = input.servers.length > 0
     ? `Nothing matches "${sanitizeModalInput(input.query)}".`
-    : input.problem ? 'Press Ctrl+R to read them again.' : 'None is added yet. Press Ctrl+N to add one, or Ctrl+O to add those in .mcp.json.';
+    : input.problem ? 'Press Ctrl+R to read them again.' : `None is added yet.${input.isLimited ? '' : ' Press Ctrl+N to add one, or Ctrl+O to add those in .mcp.json.'}`;
   const notices = [...(input.problem ? [failedNotice(input.problem)] : []), ...(input.statusNotice ? [input.statusNotice] : [])];
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: nothing, muted: true }]
@@ -308,7 +310,7 @@ export function buildMcpWorkspaceModal(input: {
               ? [
                   { text: '' },
                   { text: sanitizeModalInput(signInLine), style: { fg: signInFg } },
-                  { text: whatToPress, style: { fg: tokens.textFaint } },
+                  ...(input.isLimited ? [] : [{ text: whatToPress, style: { fg: tokens.textFaint } }]),
                 ]
               : []),
             ...(nextLine && !isDown ? [{ text: '' }, { text: nextLine, style: { fg: tokens.brand } }] : []),
@@ -319,7 +321,7 @@ export function buildMcpWorkspaceModal(input: {
                 ]
               : []),
             ...(isDown
-              ? [{ text: `${nextLine ? `${nextLine} ` : ''}Press Enter to try again now, or Ctrl+D to remove it.`, style: { fg: tokens.textFaint } }]
+              ? [{ text: [nextLine, !input.isLimited && 'Press Enter to try again now, or Ctrl+D to remove it.'].filter(Boolean).join(' '), style: { fg: tokens.textFaint } }]
               : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
@@ -337,7 +339,7 @@ export function buildMcpWorkspaceModal(input: {
                       : 'Its tools changed.',
                     style: { fg: tokens.warning },
                   },
-                  { text: 'Press Ctrl+T to use them.', style: { fg: tokens.textFaint } },
+                  ...(input.isLimited ? [] : [{ text: 'Press Ctrl+T to use them.', style: { fg: tokens.textFaint } }]),
                 ]
               : []),
           ]
@@ -506,24 +508,25 @@ export function filterProviderModalEntries(
 }
 
 const CANCEL_ELSEWHERE = 'Press Enter to cancel it.';
+const FOR_ITS_MODELS = 'Press Ctrl+O for its models.';
 
-function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail: boolean, tokens: TuiThemeTokens): InsetLine[] {
+function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail: boolean, isLimited: boolean, tokens: TuiThemeTokens): InsetLine[] {
   const isSignedIn = status.state === 'signed-in';
   const said = (text: string): string => sanitizeDisplayText(text);
   const isElsewhere = signInElsewhere(status) !== undefined;
-  const offersSignInHere = method !== undefined && !isElsewhere;
+  const offersSignInHere = method !== undefined && !isElsewhere && !isLimited;
   return [
     { text: said(method ? `${status.name} (${method.label})` : status.name), style: { fg: tokens.text, bold: true } },
     { text: said(programAccountLine(status)), style: { fg: isSignedIn ? tokens.success : tokens.warning } },
     ...(status.email ? [{ text: showsEmail ? said(status.email) : 'Ctrl+E shows the email.', style: { fg: tokens.textMuted } }] : []),
     ...(method?.description ? [{ text: said(method.description), style: { fg: tokens.textMuted } }] : []),
     { text: '' },
-    ...(isElsewhere ? [{ text: CANCEL_ELSEWHERE, style: { fg: tokens.brand } }] : []),
+    ...(isElsewhere && !isLimited ? [{ text: CANCEL_ELSEWHERE, style: { fg: tokens.brand } }] : []),
     ...(offersSignInHere ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
     ...(offersSignInHere ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
-    ...(status.canSignOut ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
+    ...(status.canSignOut && !isLimited ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
     ...(status.leftOutServers?.length
-      ? [{ text: said(`MCP servers not used in GoodVibes: ${status.leftOutServers.join(', ')}. Ctrl+S uses them again.`), style: { fg: tokens.textMuted } }]
+      ? [{ text: said(`MCP servers not used in GoodVibes: ${status.leftOutServers.join(', ')}.${isLimited ? '' : ' Ctrl+S uses them again.'}`), style: { fg: tokens.textMuted } }]
       : []),
     ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
   ];
@@ -552,7 +555,7 @@ function holdReasonLines(entry: ProviderModalEntry, tokens: TuiThemeTokens): Ins
   return reason ? [{ text: sanitizeDisplayText(reason), style: { fg: tokens.textMuted } }] : [];
 }
 
-function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
+function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, isLimited: boolean, tokens: TuiThemeTokens): InsetLine[] {
   if (connection === 'new') {
     return [
       { text: 'Connections', style: { fg: tokens.text, bold: true } },
@@ -570,7 +573,9 @@ function connectionLines(connection: Connection | 'new', entry: ProviderModalEnt
     ...(connection.problem ? [{ text: said(`Not used: ${connection.problem}`), style: { fg: tokens.warning } }] : []),
     ...(state ? [{ text: said(state.text), style: { fg: state.isProblem ? tokens.warning : tokens.textMuted } }] : []),
     { text: '' },
-    { text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } },
+    ...(!isLimited
+      ? [{ text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } }]
+      : entry.configured ? [{ text: FOR_ITS_MODELS, style: { fg: tokens.brand } }] : []),
   ];
 }
 
@@ -646,6 +651,9 @@ export function buildProvidersModal(input: {
   readonly refreshing?: boolean | undefined;
   readonly statusNotice?: string | undefined;
   readonly isNotLoaded?: boolean | undefined;
+  /** Keys and sign-ins are not for this connection. */
+  readonly isLimited?: boolean | undefined;
+  readonly mayLoadAgain?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -693,7 +701,7 @@ export function buildProvidersModal(input: {
     rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No provider here.', muted: true });
   }
 
-  const enterDoes = focused?.program
+  const enterDoes = input.isLimited ? undefined : focused?.program
     ? signInElsewhere(focused.program.status) ? 'cancel sign-in' : focused.program.method && 'sign in'
     : focused?.connection
       ? (focused.connection === 'new' ? 'add' : 'open')
@@ -710,7 +718,7 @@ export function buildProvidersModal(input: {
             ['↑↓', 'move'],
             ...(enterDoes === undefined ? [] : [['⏎', enterDoes] as const]),
             ['ctrl+o', 'models'],
-            ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
+            ...(input.isLimited || focused?.connection || (focused?.program && !focused.program.status.canSignOut)
               ? []
               : [['ctrl+x', focused && !focused.program && !focused.subscriptionProvider ? 'remove key' : 'sign out'] as const]),
             ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
@@ -733,7 +741,7 @@ export function buildProvidersModal(input: {
     { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
     { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
     { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
-    { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
+    ...(input.mayLoadAgain === false ? [] : [{ id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) }]),
   ]]);
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const keyTarget = input.setKeyTarget ?? focused;
@@ -794,9 +802,9 @@ export function buildProvidersModal(input: {
       }
       lines.push(...submodeLines);
     } else if (focused?.connection) {
-      lines.push(...connectionLines(focused.connection, focused, tokens));
+      lines.push(...connectionLines(focused.connection, focused, input.isLimited === true, tokens));
     } else if (focused?.program) {
-      lines.push(...programAccountLines(focused.program, input.showsEmail ?? false, tokens));
+      lines.push(...programAccountLines(focused.program, input.showsEmail ?? false, input.isLimited === true, tokens));
       const previewModels = focused.defaultModels.slice(0, 3);
       if (previewModels.length > 0) {
         lines.push(
@@ -843,7 +851,7 @@ export function buildProvidersModal(input: {
       lines.push(
         { text: '' },
         {
-          text: focused.subscriptionProvider
+          text: input.isLimited ? FOR_ITS_MODELS : focused.subscriptionProvider
             ? (focused.configured
                 ? 'Press Enter to sign in again, Ctrl+X to sign out, or Ctrl+O for its models.'
                 : 'Press Enter to sign in.')
@@ -854,7 +862,7 @@ export function buildProvidersModal(input: {
         },
       );
     } else {
-      lines.push({ text: 'Choose a provider to sign in or to enter a key.', style: { fg: tokens.textFaint } });
+      lines.push({ text: input.isLimited ? 'Choose a provider to see more of it.' : 'Choose a provider to sign in or to enter a key.', style: { fg: tokens.textFaint } });
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else if (bodyTop <= frame.bottom) {
@@ -1035,7 +1043,7 @@ export function buildDriversModal(input: {
       ['↑↓', 'move'],
       ['⏎', 'use it'],
       ...(focused && focused.id !== 'native' && !input.isLimited ? [['a', 'accounts and settings'] satisfies KitHint] : []),
-      ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
+      ...(focused?.setup && !input.isLimited ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
       ...(focused && keepsConversations(focused) && !input.isLimited ? [['o', 'import conversations'] as const] : []),
       ['esc', 'close'],
     ],

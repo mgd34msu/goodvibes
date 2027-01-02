@@ -15,6 +15,30 @@ test('a page counts as an order taken or refused only for what it says of this o
     statusOf('Thank you for your order', 'Order #123\nPay safely with Visa Secure, 3-D Secure'),
     statusOf('Order received', 'Order number: 123\nOrders whose payment was declined are cancelled after 24 hours.'),
   ]).toEqual(['confirmed', 'confirmed', 'confirmed']);
+  expect([
+    statusOf('Checkout', 'Shopping cart\nCheckout details\nOrder complete\nPlease accept the terms.'),
+    statusOf('Checkout', 'Shopping cart\nCheckout details\nOrder complete\nYour order has been received.'),
+  ]).toEqual(['open', 'confirmed']);
+});
+
+test('an answer in another language counts only for what it says of this order', () => {
+  const statusOf = (title: string, text: string): string => readOrderAnswer(title, text)?.status ?? 'open';
+  expect([
+    statusOf('Vielen Dank für Ihre Bestellung', 'Bestellungen, deren Zahlung abgelehnt wurde, werden nach 24 Stunden storniert.'),
+    statusOf('Merci pour votre commande', 'Numéro de commande : 4711'),
+    statusOf('Gracias por tu compra', 'Número de pedido: 4711'),
+  ]).toEqual(['confirmed', 'confirmed', 'confirmed']);
+  expect([
+    statusOf('Zahlung fehlgeschlagen', 'Ihre Karte wurde abgelehnt.'),
+    statusOf('Caisse', 'Votre commande n’a pas pu être traitée.'),
+    statusOf('Cassa', 'La tua carta è stata rifiutata.'),
+  ]).toEqual(['failed', 'failed', 'failed']);
+  expect([
+    statusOf('Kasse', 'Falls Ihre Zahlung fehlgeschlagen ist, rufen Sie uns an.'),
+    statusOf('Kasse', 'Ihre Bestellung ist bestätigt, sobald Sie bezahlt haben.'),
+    statusOf('Bedankt voor je bestelling', 'Je betaling is geweigerd.'),
+    statusOf('Obrigado pelo seu pedido', 'O pedido ainda não foi pago.'),
+  ]).toEqual(['open', 'open', 'open', 'open']);
 });
 
 test('only a list that reaches back to the day of an order shows that the order is missing', () => {

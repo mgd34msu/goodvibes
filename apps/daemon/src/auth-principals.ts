@@ -2274,6 +2274,27 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 }
 
+/**
+ * What modules tell about runs, commands and watched folders, often with paths of this computer. A device without full rights can change none
+ * of it. What it can change, such as memories and templates, it gets as it is written, or it would save it without what was taken out.
+ */
+const READ_ONLY_FOR_DEVICES: ReadonlySet<string> = new Set([
+  'ci.watch.continuations',
+  'ci.watch.list',
+  'contracts.attempts.list',
+  'schedules.list',
+  'schedules.runs',
+  'triggers.firings',
+  'triggers.grants.list',
+  'triggers.list',
+  'watchers.list',
+  'watchers.notWatched',
+  'workflows.list',
+  'workflows.runDetail',
+  'workflows.runs',
+  'workflows.usedBy',
+]);
+
 const WORKSPACE_ROOT_PARAM_KEYS = ['cwd', 'workspaceRoot', 'repoRoot', 'worktreePath', 'projectPath', 'root', 'dir', 'directory'] as const;
 const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'oldPath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
 const SUBPATH_ARRAY_PARAM_KEYS = ['paths', 'touchedPaths'] as const;
@@ -2414,6 +2435,10 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
           ctx.registerRpc({
             ...reg,
             handler: async (input: TInput, call?: RpcCall): Promise<TOutput> => {
+              const answerTo = async (given: TInput): Promise<TOutput> => {
+                const answer = await reg.handler(given, call);
+                return READ_ONLY_FOR_DEVICES.has(reg.method) ? cleanRpcOutputForPrincipal(answer, requestPrincipalStorage.getStore()) : answer;
+              };
               if (input && typeof input === 'object' && !Array.isArray(input)) {
                 const rec = { ...(input as Record<string, unknown>) };
                 let changed = false;
@@ -2498,9 +2523,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     }
                   }
                 }
-                return reg.handler((changed ? rec : input) as TInput, call);
+                return answerTo((changed ? rec : input) as TInput);
               }
-              return reg.handler(input, call);
+              return answerTo(input);
             },
           });
         },

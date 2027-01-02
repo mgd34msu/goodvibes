@@ -1,5 +1,6 @@
 /** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
 import { keyHoldReason, keyInEnvironmentNote } from '@goodvibes/contracts';
+import { WithFullRights } from '../lib/rights.ts';
 import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { AccountCardHeader } from './AccountCardHeader.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -32,10 +33,10 @@ export function SubscriptionCard(props: {
           </>
         )}
       >
-        {(account?.configured || account?.keyPlace) && <button type="button" className="gv-btn" onClick={onSignOut}>Sign out</button>}
+        <WithFullRights instead={!isSignedIn && <span className="gv-muted">Not signed in</span>}>{(account?.configured || account?.keyPlace) && <button type="button" className="gv-btn" onClick={onSignOut}>Sign out</button>}
         <button type="button" className={`gv-btn ${isSignedIn ? '' : 'gv-btn-accent'}`} onClick={() => void signIn.start()}>
           {isSignedIn ? 'Change account' : `Sign in with ${provider}`}
-        </button>
+        </button></WithFullRights>
       </AccountCardHeader>
       {open && (
         <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>

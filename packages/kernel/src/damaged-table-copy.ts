@@ -81,8 +81,15 @@ export function copyReadableRows(source: Database, target: Database, tableName: 
   const valuesOf = (key: Key): readonly Value[] => (hasRowid ? [key] : JSON.parse(String(key)) as Value[]);
   const copied = new Set<Key>();
   let rowsCopied = 0;
-  let batch: Value[][] = [];
-  const write = target.transaction(() => { for (const values of batch) rowsCopied += insert.run(...values).changes; });
+  let batch: { readonly key: Key; readonly values: Value[] }[] = [];
+  const write = target.transaction(() => {
+    for (const { key, values } of batch) {
+      const { changes } = insert.run(...values);
+      rowsCopied += changes;
+      // It came from a page of another table that stands in a wrong place. The real one can still be found.
+      if (changes === 0) copied.delete(key);
+    }
+  });
   const flush = (): void => {
     write();
     batch = [];
@@ -91,35 +98,33 @@ export function copyReadableRows(source: Database, target: Database, tableName: 
     const key = keyOf(row);
     if (copied.has(key)) return;
     copied.add(key);
-    batch.push(names.map((name) => toValue(row[name])));
+    batch.push({ key, values: names.map((name) => toValue(row[name])) });
     if (batch.length >= ROWS_AT_ONCE) flush();
   };
   const everything = `SELECT ${hasRowid ? `${keys}, ` : ''}${list} FROM ${table}`;
+  readRows(source, everything, [], take);
+  flush();
 
-  if (readRows(source, everything, [], take)) {
-    flush();
-    return { rowsCopied, rowsFailed: 0, isLossKnown: true };
-  }
-
-  // Each index tells of all rows, and so does the table itself when only long texts are damaged.
-  const known = new Set<Key>();
+  // Each index tells of all rows, and so does the table itself when only long texts are damaged. A table with a page in a
+  // wrong place can be read to its end without some of them, so all are asked.
+  const missed = new Set<Key>();
   let indexes: string[] = [];
   try {
     indexes = source.query<{ name: string; partial: number }, []>(`PRAGMA index_list(${table})`).all().filter(({ partial }) => partial === 0).map(({ name }) => name);
   } catch { /* the table can still tell */ }
-  const tells = [`${table} NOT INDEXED`, ...indexes.map((name) => `${table} INDEXED BY ${quoteIdent(name)}`)];
-  const isLossKnown = tells.some((from) => readRows(source, `SELECT ${keys} FROM ${from}`, [], (row) => { known.add(keyOf(row)); }));
+  const tells = [`${table} NOT INDEXED`, ...indexes.map((name) => `${table} INDEXED BY ${quoteIdent(name)}`)].map((from) =>
+    readRows(source, `SELECT ${keys} FROM ${from}`, [], (row) => {
+      const key = keyOf(row);
+      if (!copied.has(key)) missed.add(key);
+    }));
+  const isLossKnown = tells.includes(true);
 
   if (!isLossKnown && hasRowid) readBetweenDamage(source, everything, take);
   if (!isLossKnown && !hasRowid) readRows(source, `${everything} ORDER BY ${primary.map((name) => `${quoteIdent(name)} DESC`).join(', ')}`, [], take);
   const one = `${everything} WHERE ${hasRowid ? 'rowid = ?' : primary.map((name) => `${quoteIdent(name)} = ?`).join(' AND ')}`;
-  let rowsFailed = 0;
-  for (const key of known) {
-    if (!copied.has(key)) readRows(source, one, valuesOf(key), take);
-    if (!copied.has(key)) rowsFailed += 1;
-  }
+  for (const key of missed) readRows(source, one, valuesOf(key), take);
   flush();
-  return { rowsCopied, rowsFailed, isLossKnown };
+  return { rowsCopied, rowsFailed: [...missed].filter((key) => !copied.has(key)).length, isLossKnown };
 }
 
 /** Goes on behind every damaged place, as far as there are row numbers, and looks at what lies between two places as well. */

@@ -1159,7 +1159,7 @@ export {
 } from './exact-json.ts';
 export { redactKnownValues } from './known-values.ts';
 export { dropLinkTracking, readHistoryUrl } from './links.ts';
-export { cleanForLog, cleanLogOutput, goOnAfterErrors, hideInLogs } from './log-output.ts';
+export { cleanForLog, cleanLogOutput, goOnAfterErrors, hideInLogs, keepLogOffScreen } from './log-output.ts';
 export { TextCleaner, type CleanedPlace } from './text-cleaner.ts';
 export {
   CardMaterialRedactor,

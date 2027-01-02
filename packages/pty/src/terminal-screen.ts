@@ -587,7 +587,7 @@ export class TerminalScreen {
       if (!this.modes.get(45)) this.keepInside();
       if (screen.x > 0) {
         screen.x -= 1;
-      } else if (this.modes.get(45) &&screen.y > screen.top && screen.y <= screen.bottom && screen.rows[screen.y]!.isWrapped) {
+      } else if (this.modes.get(45) && screen.y > screen.top && screen.y <= screen.bottom && screen.rows[screen.y]!.isWrapped) {
         screen.rows[screen.y]!.isWrapped = false;
         screen.y -= 1;
         screen.x = this.cols - 1;

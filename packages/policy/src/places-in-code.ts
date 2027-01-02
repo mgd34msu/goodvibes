@@ -41,7 +41,7 @@ const TAKES_A_PLACE: ReadonlySet<string> = new Set([
 const WRITES_A_TEXT: ReadonlySet<string> = new Set(['append', 'bytes', 'contents', 'file', 'output', 'put', 'sync', 'text', 'write']);
 /** It only makes a path of a text. What uses the path counts by itself. */
 const MAKES_A_PATH_RE = /^(?:Pure)?(?:Posix|Windows)?Path(?:name)?$/;
-const HERE_RE =/^(?:(?:os\.)?getcwd\(\)|(?:pathlib\.)?Path(?:\.cwd)?\(\)|(?:process|Deno)\.cwd\(\)|Dir\.pwd)$/;
+const HERE_RE = /^(?:(?:os\.)?getcwd\(\)|(?:pathlib\.)?Path(?:\.cwd)?\(\)|(?:process|Deno)\.cwd\(\)|Dir\.pwd)$/;
 const WHERE_THE_SCRIPT_IS_RE = /^(?:__dirname|__DIR__|__dir__|import\.meta\.dir(?:name)?|os\.path\.dirname\((?:os\.path\.(?:abspath|realpath)\(__file__\)|__file__)\)|(?:pathlib\.)?Path\(__file__\)(?:\.(?:resolve|absolute)\(\))?\.parent)$/;
 const PUTS_TOGETHER_RE = /^(?:new\s+)?(?:([\s\S]+)\.)?(?:join|resolve|joinpath|abspath|realpath|normpath|normalize|expanduser|fspath|str|\w*Path|Pathname)$/;
 const STAYS_THE_SAME_RE = /\.(?:resolve|absolute|expanduser|as_posix|toString)\(\)$/;

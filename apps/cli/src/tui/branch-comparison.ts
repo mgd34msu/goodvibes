@@ -1,4 +1,5 @@
 /** Two Git branches of the project as pages of the terminal app: which files differ between them, and the changed lines of each. */
+import { branchName } from '@goodvibes/client-runtime';
 import { describeChangesError, loadBranchChanges, loadCutFile, type BranchPair } from './git-changes.ts';
 import type { ChangedFileEntry } from './modals/changes-diff.ts';
 import { headed } from './page-components.ts';
@@ -54,8 +55,10 @@ class BranchComparison extends PagesScreen<Page> {
   private async load(): Promise<void> {
     const turn = ++this.turn;
     try {
-      const { current, branches } = await this.ask<{ readonly current: string; readonly branches: readonly string[] }>('git.branches', { cwd: this.cwd });
+      const { current, branches: all } = await this.ask<{ readonly current: string; readonly branches: readonly string[] }>('git.branches', { cwd: this.cwd });
       if (turn !== this.turn) return;
+      // Without a branch that is checked out it is the commit that is compared.
+      const branches = current && !all.includes(current) ? [current, ...all] : all;
       const checkedOut = current || branches[0] || 'HEAD';
       const { baseRef, targetRef } = this.pair;
       this.keepingRows(() => {
@@ -110,14 +113,14 @@ class BranchComparison extends PagesScreen<Page> {
     const side = (of: Side): Row => ({
       id: of,
       label: SIDES[of],
-      detail: pair[of],
-      right: pair[of] === this.checkedOut ? 'checked out' : undefined,
+      detail: branchName(pair[of], true),
+      right: this.noteOf(pair[of]),
       run: () => this.open({ at: 'branch', side: of }, Math.max(0, branches?.indexOf(pair[of]) ?? 0)),
     });
     const said = problem !== undefined ? { text: problem, isWarning: true }
       : files === undefined ? { text: 'Loading…' }
         : baseRef === targetRef ? { text: branches && branches.length > 1 ? 'Choose two branches to compare.' : 'There is only one branch here, so there is nothing to compare it with.' }
-          : files.length === 0 ? { text: `${targetRef} has no changes that ${baseRef} doesn't have.` }
+          : files.length === 0 ? { text: `${branchName(targetRef, true)} has no changes that ${branchName(baseRef)} doesn't have.` }
             : undefined;
     return {
       title: 'Compare Branches',
@@ -139,18 +142,21 @@ class BranchComparison extends PagesScreen<Page> {
     };
   }
 
+  /** The commit that is checked out says so in its name. */
+  private readonly noteOf = (branch: string): string | undefined => (branch === this.checkedOut && branch !== 'HEAD' ? 'checked out' : undefined);
+
   private branchView(side: Side): View {
     const { search } = this.screen;
     const wanted = search.trim().toLowerCase();
-    const found = (this.branches ?? []).filter((branch) => branch.toLowerCase().includes(wanted));
+    const found = (this.branches ?? []).filter((branch) => branchName(branch).toLowerCase().includes(wanted));
     return {
       title: `${SIDES[side]} Branch`,
       lines: found.length === 0 ? [{ text: 'No branch has this in its name.' }] : [],
       search,
       rows: found.map((branch): Row => ({
         id: branch,
-        label: branch,
-        detail: branch === this.checkedOut ? 'checked out' : undefined,
+        label: branchName(branch, true),
+        detail: this.noteOf(branch),
         right: branch === this.pair[side] ? '✓' : undefined,
         run: () => this.choose(side, branch),
       })),

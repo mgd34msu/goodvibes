@@ -1,4 +1,8 @@
-/** What the lists of changed files in all apps make of the answer of `git.status`. */
+/** What all apps make of the answers of Git: the names of what is compared, and the lists of changed files. */
+
+/** What is said for a branch. `git.branches` names `HEAD` as the current one when no branch is checked out. */
+export const branchName = (ref: string, isFirstWord = false): string =>
+  (ref === 'HEAD' ? `${isFirstWord ? 'The' : 'the'} commit that is checked out` : ref);
 
 /** What `git.status` says of a file. */
 export interface GitFileState {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { branchName, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { isPasskeyMissing } from '../lib/sequential-passkey.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
@@ -138,7 +138,9 @@ export function BranchCompareDrawer(props: {
     try {
       const res = await askerOf(reqClient).call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
       if (!mountedRef.current || gitBranchesGenRef.current !== gen || activeClientRef.current !== reqClient) return;
-      const list = res.branches ?? [];
+      const branches = res.branches ?? [];
+      // Without a branch that is checked out it is the commit that is compared.
+      const list = res.current && !branches.includes(res.current) ? [res.current, ...branches] : branches;
       setGitBranches(list);
       const current = res.current || list[0] || 'HEAD';
       setCurrentGitBranch(current);
@@ -224,6 +226,7 @@ export function BranchCompareDrawer(props: {
 
   if (!open) return null;
 
+  const optionText = (ref: string): string => `${branchName(ref)}${ref === currentGitBranch && ref !== 'HEAD' ? ' (checked out)' : ''}`;
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-branch-drawer" role="dialog" aria-modal="true" aria-label="Compare Branches" onClick={(e) => e.stopPropagation()}>
@@ -294,11 +297,11 @@ export function BranchCompareDrawer(props: {
           <>
             <div className="gv-row-wrap">
               <select className="gv-select" aria-label="From this branch" value={baseRef} onChange={(e) => setBaseRef(e.target.value)}>
-                {gitBranches.map((b) => <option key={b} value={b}>From: {b}{b === currentGitBranch ? ' (checked out)' : ''}</option>)}
+                {gitBranches.map((b) => <option key={b} value={b}>From: {optionText(b)}</option>)}
               </select>
               <span className="gv-muted">→</span>
               <select className="gv-select" aria-label="To this branch" value={targetRef} onChange={(e) => setTargetRef(e.target.value)}>
-                {gitBranches.map((b) => <option key={b} value={b}>To: {b}{b === currentGitBranch ? ' (checked out)' : ''}</option>)}
+                {gitBranches.map((b) => <option key={b} value={b}>To: {optionText(b)}</option>)}
               </select>
               <button type="button" className="gv-btn" onClick={() => void loadGitBranches()}>
                 <RefreshCw size={12} /> Refresh
@@ -310,7 +313,10 @@ export function BranchCompareDrawer(props: {
               ) : gitError ? (
                 <div className="gv-banner-warn" role="alert">{gitError}</div>
               ) : gitDiff.files.length === 0 ? (
-                <div className="gv-muted"><code>{targetRef}</code> has no changes that <code>{baseRef}</code> doesn't have.</div>
+                <div className="gv-muted">
+                  {targetRef === 'HEAD' ? branchName(targetRef, true) : <code>{targetRef}</code>} has no changes that{' '}
+                  {baseRef === 'HEAD' ? branchName(baseRef) : <code>{baseRef}</code>} doesn't have.
+                </div>
               ) : (
                 <div className="gv-dest-stack">
                   <div className="gv-muted">{gitDiff.files.length.toLocaleString()} changed file{gitDiff.files.length === 1 ? '' : 's'}</div>

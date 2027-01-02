@@ -134,6 +134,8 @@ export interface EntryOwner {
   readonly program: string;
   /** Empty for what GoodVibes noted itself. */
   readonly source: string;
+  /** Added by the user for a program with records of its own, about which that says nothing. */
+  readonly isByHand?: boolean | undefined;
   /** Whether a subscription pays; missing while that is not known. */
   readonly isSubscription?: boolean | undefined;
 }
@@ -248,7 +250,7 @@ export class UsageStore {
             entry.input, entry.cacheRead, entry.cacheWrite, entry.cacheWriteLong, entry.output, entry.thinking, entry.cost ?? null,
           ).changes;
         }
-        if (entries.length > 0) {
+        if (entries.length > 0 && !owner.isByHand) {
           this.db.query(`
             INSERT INTO usage_programs (program, first_at) VALUES (?, ?)
             ON CONFLICT (program) DO UPDATE SET first_at = min(coalesce(first_at, excluded.first_at), excluded.first_at)

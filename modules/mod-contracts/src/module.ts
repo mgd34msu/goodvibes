@@ -593,14 +593,6 @@ export function createContractsModule(
             assertNotOver(eng.getContract(p.contractId)?.status);
           }
           eng.updateStatus(p.contractId, 'running');
-          const taken = new Set(detail.attempts.map(({ label }) => label));
-          const candidates = (p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }]).map((cand) => {
-            // One that is called like an earlier one gets the next number, so that they can be told apart.
-            let { label } = cand;
-            for (let n = detail.attempts.length + 1; taken.has(label); n += 1) label = `${cand.label.replace(/ \d+$/, '')} ${n}`;
-            taken.add(label);
-            return { ...cand, label };
-          });
           const criteriaBlock = contract.criteria.length > 0
             ? `\nAcceptance criteria:\n${contract.criteria.map((c) => `- ${c}`).join('\n')}`
             : '';
@@ -619,9 +611,14 @@ export function createContractsModule(
             worktreePath?: string | undefined;
             branchName?: string | undefined;
           }> = [];
-          for (const cand of candidates) {
+          for (const wanted of p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }]) {
             if (disposed || gen !== generation) throw new Error(SWITCHED_OFF);
             assertNotOver(eng.getContract(p.contractId)?.status);
+            // One that is called like an earlier one, also of a run begun meanwhile, gets the next number, so that they can be told apart.
+            const taken = new Set(eng.getContractDetail(p.contractId)?.attempts.map(({ label }) => label));
+            let { label } = wanted;
+            for (let n = taken.size + 1; taken.has(label); n += 1) label = `${wanted.label.replace(/ \d+$/, '')} ${n}`;
+            const cand = { ...wanted, label };
             const preAttempt = eng.addAttempt({
               contractId: p.contractId,
               label: cand.label,

@@ -1,7 +1,8 @@
-import type { Database } from 'bun:sqlite';
+import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { canBeStoredLater, resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
 import { COPIED_CHAT_DDL } from './chat-replica.ts';
+import { areMigrationsLost, countMadeChanges, noteMigrationsLost } from './lost-migrations.ts';
 import { rejoinLostBranches } from './orphaned-branches.ts';
 import { noteTextsToMend } from './split-surrogate-repair.ts';
 
@@ -129,7 +130,8 @@ export function keepMigrationsKnown(damaged: Database, repaired: Database, now: 
     for (const { namespace, version } of made.iterate()) found += keep.run(namespace, version, LOST_CHECKSUM, now).changes;
   } catch (err) {
     if (canBeStoredLater(err)) throw err;
-    // The index is damaged too, from there on.
+    // The index is damaged too, from there on. What was made after that is found out at the next start.
+    noteMigrationsLost(repaired);
   }
   return found;
 }
@@ -347,6 +349,23 @@ function failedUpdate(namespace: string, spec: SchemaMigrationSpec, err: unknown
   return err;
 }
 
+/** Puts back into the list what was made to a repaired database, as far as its tables tell. */
+function findLostMigrations(db: Database, namespace: string, migrations: readonly SchemaMigrationSpec[], now: number): void {
+  const empty = new Database(':memory:');
+  try {
+    if (namespace !== 'core') runSchemaMigrations(empty, 'core', CORE_MIGRATIONS);
+    const made = countMadeChanges(db, empty, migrations.map((_, at) => () => {
+      runSchemaMigrations(empty, namespace, migrations.slice(0, at + 1));
+    }));
+    const keep = db.query('INSERT OR IGNORE INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, ?, ?, ?)');
+    const known = getSchemaVersion(db, namespace);
+    const lost = migrations.filter(({ version }, at) => at < made || version < known);
+    for (const { version, name, checksumSource } of lost) keep.run(namespace, version, name, computeMigrationChecksum(checksumSource), now);
+  } finally {
+    empty.close();
+  }
+}
+
 export function runSchemaMigrations(
   db: Database,
   rawNamespace: string,
@@ -360,6 +379,7 @@ export function runSchemaMigrations(
   ensureSchemaMigrationsTable(db);
 
   const nowFn = opts?.now ?? Date.now;
+  if (areMigrationsLost(db, namespace)) findLostMigrations(db, namespace, migrations, nowFn());
   const existingRows = db.query<
     { version: number; name: string; checksum: string; applied_at: number },
     [string]

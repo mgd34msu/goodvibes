@@ -1,9 +1,9 @@
 /** What the assistant's model is told along with some of its looks, and what the user is told of something it can't read. */
 import type { AssistantItem, AssistantSource } from '@goodvibes/contracts';
 
-/** For entries whose own moment has come, not only the time at which the assistant wanted to look at them. */
+/** For entries whose own moment or day has come, not only the time at which the assistant wanted to look at them. */
 export const momentHasCome = (items: readonly AssistantItem[]): string => `# It is time for\n${items.map(({ id, title }) => `- [${id}] ${title}`).join('\n')}\n\n`
-  + 'This is the moment that stands at them as `due`. The user counts on hearing of it now: tell them with `assistant_tell`, unless they know that it is time, or it is over.';
+  + 'What stands at them as `due` has come. The user counts on hearing of it now: tell them with `assistant_tell`, unless they know that it is time, or it is over.';
 
 /** Something with a time that the assistant has planned, such as a schedule. */
 export interface Planned {

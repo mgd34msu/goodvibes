@@ -10,6 +10,9 @@ import { decodeRfc2047 } from './mime.ts';
 import { setNamedIn, type createLineSocketReader, type ImapResponseChunk } from './pinned-transport.ts';
 import type { ReceivedAttachment } from './received-attachments.ts';
 
+/** Stands for the sender of a mail that names none, or that the server did not send. */
+export const UNKNOWN_SENDER = 'unknown@imap';
+
 export interface ImapFetchedMessage {
   readonly uid?: number | undefined;
   readonly uidValidity?: number | undefined;

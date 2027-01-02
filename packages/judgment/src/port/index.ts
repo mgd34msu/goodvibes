@@ -4,6 +4,7 @@ export { CALL_LIMIT_MS, withCallLimit, type CallLimitOptions } from './deadline.
 export {
   HOSTED_BASE_URL,
   DEFAULT_MODEL,
+  decisionEndpoint,
   endpointKind,
   judgmentConfigFromEnv,
   type JudgmentConfig,
@@ -30,7 +31,7 @@ export {
   placeSharedContext, prefixInstructions, readSharedContext, SHARED_CONTEXT_KEY, SHARED_CONTEXT_POINTER,
   type SharedContextForm, type WireInput,
 } from './shared-context.ts';
-export { isJudgmentAdapterKind, JUDGMENT_ADAPTER_KINDS } from './model-profiles.ts';
+export { isJudgmentAdapterKind, isJudgmentModelName, JUDGMENT_ADAPTER_KINDS } from './model-profiles.ts';
 export { captureJudgmentBackendSettings, type JudgmentBackendSettings } from './backend-settings.ts';
 export * from './types.ts';
 

@@ -1,6 +1,7 @@
 /**
  * What every program has used over time. The programs that keep records of their own are counted from
- * those, GoodVibes' own agent and the ACP agents from what GoodVibes noted of their replies.
+ * those, GoodVibes' own agent and the ACP agents from what GoodVibes noted of their replies. What the
+ * user added by hand is counted for all of them.
  */
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -30,6 +31,10 @@ const NOTED_DRIVERS = ['native', 'acp'] as const satisfies readonly DriverId[];
 const ALSO_RECORDED: ReadonlyMap<string, { readonly program: RecordingProgram; readonly folder: string }> = new Map([
   ['claude-code-acp', { program: 'claude-code', folder: 'CLAUDE_CONFIG_DIR' }],
 ]);
+
+/** The program in whose records a program or an ACP agent, named as `programKey` does, writes what it used. */
+const recordedIn = (program: string): RecordingProgram | undefined =>
+  RECORDING_PROGRAMS.find((id) => id === program) ?? ALSO_RECORDED.get(program.replace(/^acp:/u, ''))?.program;
 
 const RatesSchema = z.object({
   input: z.number().min(0),
@@ -323,11 +328,20 @@ export class DaemonUsageHistory {
         isSubscription: used?.isSubscription ?? false, ...(used?.isLocal ? { cost: 0 } : {}),
       }];
     }
-    const named = acpSelection(row.model);
-    const agent = row.agent ?? named.acpAgentId ?? this.host.engine.getSessionOverrides(sessionId)?.acpAgentId;
-    if (agent && ALSO_RECORDED.has(agent)) return [];
+    const isAcp = row.driverId === 'acp';
+    const named: ReturnType<typeof acpSelection> = isAcp ? acpSelection(row.model) : { model: row.model };
+    const program = isAcp ? programKey('acp', row.agent ?? named.acpAgentId ?? this.host.engine.getSessionOverrides(sessionId)?.acpAgentId) : row.driverId;
     // Without a model of its own, the row has the name of the driver.
-    return [{ ...shared, program: programKey('acp', agent), model: named.model === 'acp' ? '' : named.model ?? '' }];
+    const entry = { ...shared, program, model: named.model === row.driverId ? '' : named.model ?? '' };
+    const recording = recordedIn(program);
+    if (!recording) return [entry];
+    // Its replies are in the records of the program. What the user added is not.
+    return row.isByHand ? [{
+      ...entry,
+      program: recording,
+      conversation: this.ledger.lastConversation(sessionId, row.driverId) ?? sessionId,
+      isSubscription: this.host.harnessProviderService.isSubscription(recording),
+    }] : [];
   }
 
   private isCounted(program: RecordingProgram): boolean {
@@ -384,12 +398,12 @@ export class DaemonUsageHistory {
     const { engine, idleDriverSessions } = this.host;
     const programs = new Map<string, Set<string>>();
     const add = (used: string, conversation: string | null): void => {
-      const recording = RECORDING_PROGRAMS.find((id) => id === used) ?? ALSO_RECORDED.get(used.replace(/^acp:/u, ''))?.program;
+      const recording = recordedIn(used);
       const program = recording ?? used;
-      const ids = programs.get(program) ?? new Set<string>();
+      // What the user added to a session has its id where the program had no conversation in it yet.
+      const ids = programs.get(program) ?? new Set([sessionId]);
       programs.set(program, ids);
-      if (!recording) ids.add(sessionId);
-      else if (conversation !== null) ids.add(conversation);
+      if (recording && conversation !== null) ids.add(conversation);
     };
     for (const { driverId, agent, conversation } of this.ledger.programsOf(sessionId)) {
       const name = agent ?? engine.getSessionOverrides(sessionId)?.acpAgentId;
@@ -425,7 +439,7 @@ export class DaemonUsageHistory {
     return found.map((conversation) => {
       const { id, program } = conversation;
       const isRecorded = RECORDING_PROGRAMS.some((recording) => recording === program);
-      const sessionId = isRecorded ? this.ledger.sessionOf(id) ?? sessionBefore(id) : id;
+      const sessionId = (isRecorded ? this.ledger.sessionOf(id) ?? sessionBefore(id) : undefined) ?? id;
       const session = sessionId ? sink.getSession(sessionId) : undefined;
       return session ? { ...conversation, sessionId: session.id, title: session.title } : conversation;
     });

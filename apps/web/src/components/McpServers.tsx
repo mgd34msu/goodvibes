@@ -322,7 +322,7 @@ export function McpServers({ client, call, isConnected, changes, projects, activ
                   {isUp && ` ${toolCountText(server.toolCount)}`}
                   <div className="gv-muted" style={SMALL}>{isProgram ? 'A program GoodVibes starts' : 'A server at an address'}</div>
                   {lastError && !isSigningIn(server) && !isStarting && (
-                    <div style={{ ...SMALL, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>{lastError}</div>
+                    <div style={{ ...SMALL, color: 'var(--bad)', overflowWrap: 'anywhere' }}>{lastError}</div>
                   )}
                   {nextLine && <div className="gv-muted" role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{nextLine}</div>}
                   {leftOutLine && <div className="gv-muted" style={{ ...SMALL, overflowWrap: 'anywhere' }}>{leftOutLine}</div>}

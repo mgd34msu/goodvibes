@@ -3,7 +3,7 @@ import { hasMoreRows, type PanelTablePart } from '@goodvibes/contracts/panel-tab
 import { LoadMore } from './LoadMore.tsx';
 
 const HEAD_CELL = { textAlign: 'left', padding: '6px 8px', borderBottom: '1px solid var(--line)', fontWeight: 600 } as const;
-const CELL = { padding: '5px 8px', borderBottom: '1px solid var(--border-subtle, rgba(255,255,255,0.06))' } as const;
+const CELL = { padding: '5px 8px', borderBottom: '1px solid var(--line)' } as const;
 
 /** The table of a plugin's panel. The rows of a long one come while it is scrolled. */
 export function PanelTable({ table, onMoreRows }: {

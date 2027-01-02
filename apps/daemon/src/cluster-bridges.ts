@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { StoppedWaitingError } from '@goodvibes/client-runtime/remote-service-call';
 import {
   DriverIdSchema,
-  listedProjects,
   permissionModeToAutonomyLevel,
+  projectsToWorkIn,
   RefusedError,
   type DriverId,
   type PermissionMode,
@@ -1204,7 +1204,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const { requiredCapabilities } = placement;
       const nodeIds = namedId ? [namedId] : await nodesForStep(svc, clusterRt, { requiredCapabilities, excludeNodeIds, signal });
       const projects = getDaemon().sink.listProjects();
-      const [only, ...others] = listedProjects(projects);
+      const [only, ...others] = projectsToWorkIn(projects);
       const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : others.length === 0 ? only : undefined;
       if (!project) return null;
       const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal, onWaiting: context?.onWaiting });

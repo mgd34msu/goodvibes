@@ -1,0 +1,28 @@
+diff --git a/v3/helpers/parseUtil.cjs b/v3/helpers/parseUtil.cjs
+index 36cf2d83395453921f034956b9e2b8c66aba92c4..2c4674ac4f3cb0d6aa2ab41f8fa175e58e427bb9 100644
+--- a/v3/helpers/parseUtil.cjs
++++ b/v3/helpers/parseUtil.cjs
+@@ -38,6 +38,9 @@ const makeIssue = (params) => {
+ exports.makeIssue = makeIssue;
+ exports.EMPTY_PATH = [];
+ function addIssueToContext(ctx, issueData) {
++    // GoodVibes: a value with a thousand problems is refused anyway. One noted for each entry of a long list takes all memory (GHSA-mrhx-c7xc-m3w5).
++    if (ctx.common.issues.length >= 1000)
++        return;
+     const overrideMap = (0, errors_js_1.getErrorMap)();
+     const issue = (0, exports.makeIssue)({
+         issueData: issueData,
+diff --git a/v3/helpers/parseUtil.js b/v3/helpers/parseUtil.js
+index 91b2afb81b4358fb84d637bc963a868517c6a516..e8aefb4ecf151291bf5575bdb40947db033d2242 100644
+--- a/v3/helpers/parseUtil.js
++++ b/v3/helpers/parseUtil.js
+@@ -30,6 +30,9 @@ export const makeIssue = (params) => {
+ };
+ export const EMPTY_PATH = [];
+ export function addIssueToContext(ctx, issueData) {
++    // GoodVibes: a value with a thousand problems is refused anyway. One noted for each entry of a long list takes all memory (GHSA-mrhx-c7xc-m3w5).
++    if (ctx.common.issues.length >= 1000)
++        return;
+     const overrideMap = getErrorMap();
+     const issue = makeIssue({
+         issueData: issueData,

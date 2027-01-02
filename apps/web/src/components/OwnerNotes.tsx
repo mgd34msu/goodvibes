@@ -1,7 +1,8 @@
 /** The notes about the person: a new one, and all there are, page by page. */
 import { memo } from 'react';
 import {
-  addOwnerNote, NOTE_ABOUT, NOTE_TOLD, takeBackOwnerNote, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft, type ProgramRpcCall,
+  addOwnerNote, deleteOwnerNote, NOTE_ABOUT, NOTE_TOLD, undoOwnerNoteChange, type GoodVibesClient, type OwnerNote, type OwnerNoteDraft,
+  type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import type { OwnChanges } from '../lib/optimistic-changes.ts';
@@ -60,20 +61,30 @@ export function OwnerNotes({ client, notes: { list, reading }, own, onNotify }: 
       onNotify(said, 'success');
     });
   };
-  /** Takes back this note, or the last one. */
-  const takeBack = async (note?: OwnerNote): Promise<void> => {
-    await run((c) => own.change(() => takeBackOwnerNote(callOf(c), note?.id), (gone): { profile?: number } => (gone === undefined ? {} : { profile: 1 })), (gone) => {
-      list.change((all) => all.filter(({ id }) => id !== (note?.id ?? gone)));
-      onNotify(note ? 'Deleted the note' : gone === undefined ? 'There is nothing to take back' : 'Took back the last change', 'info');
+  const remove = useStableCallback((note: OwnerNote) => void run((c) => own.change(() => deleteOwnerNote(callOf(c), note.id), () => ({ profile: 1 })), () => {
+    list.change((all) => all.filter(({ id }) => id !== note.id));
+    onNotify('Deleted the note', 'info');
+  }));
+  const undo = async (): Promise<void> => {
+    await run((c) => own.change(() => undoOwnerNoteChange(callOf(c)), ({ note }): { profile?: number } => (note ? { profile: 1 } : {})), ({ note, isBack, said }) => {
+      if (note) {
+        list.change((all) => {
+          const others = all.filter(({ id }) => id !== note.id);
+          const at = isBack ? others.findIndex(({ createdAt }) => createdAt < note.createdAt) : -1;
+          // One that is older than all rows shown comes with the next ones
+          if (at < 0) return isBack && !list.hasMore ? [...others, note] : others;
+          return [...others.slice(0, at), note, ...others.slice(at)];
+        });
+      }
+      onNotify(said, 'info');
     });
   };
-  const remove = useStableCallback((note: OwnerNote) => void takeBack(note));
 
   return (
     <div className="gv-card" data-testid="owner-notes-panel">
       <div className="gv-row-between">
         <strong>Notes About You{countOf(reading?.isShown ? list.total : 0)}</strong>
-        <button type="button" className="gv-btn" onClick={() => void takeBack()}>Undo Last Change</button>
+        <button type="button" className="gv-btn" onClick={() => void undo()}>Undo Last Change</button>
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, fontSize: 12 }}>
         <Field label="The note is about">

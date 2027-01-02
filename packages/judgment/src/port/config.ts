@@ -5,6 +5,7 @@ import { JudgmentError, type JudgmentFailureReason } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
 import { validEndpointURL } from './endpoint-validation.ts';
 import { captureJudgmentBackendSettings, type JudgmentBackendSettings } from './backend-settings.ts';
+import { DECISION_MODEL_PROFILES, type JudgmentAdapterKind } from './model-profiles.ts';
 export { isPinnedJudgmentModel, validEndpointURL } from './endpoint-validation.ts';
 
 /** The hosted System One endpoint. */
@@ -86,6 +87,25 @@ function isLoopbackIPv4(host: string): boolean {
 export function endpointKind(baseURL: string): JudgmentEndpoint['kind'] {
   const host = new URL(baseURL).hostname;
   return LOOPBACK_HOSTS.has(host) || isLoopbackIPv4(host) ? 'local' : 'hosted';
+}
+
+/** A server the way it is asked. */
+export function decisionEndpoint(
+  baseURL: string,
+  apiKey: string,
+  adapter: JudgmentAdapterKind | undefined,
+  authentication: 'bearer' | 'none' = apiKey ? 'bearer' : 'none',
+): JudgmentEndpoint {
+  // Laya answers with a name of its own, whichever of its models was asked.
+  const responseModels = adapter === 'laya' ? DECISION_MODEL_PROFILES.find((profile) => profile.adapter === adapter)?.responseModels : undefined;
+  return {
+    kind: endpointKind(baseURL),
+    baseURL,
+    apiKey,
+    authentication,
+    ...(adapter !== undefined ? { adapter } : {}),
+    ...(responseModels !== undefined ? { responseModels } : {}),
+  };
 }
 
 /**

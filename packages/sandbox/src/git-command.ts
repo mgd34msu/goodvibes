@@ -6,6 +6,7 @@ import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFi
 import { lineFor } from './git-identity.ts';
 import { calledByGit, filesForSubmodules, PROGRAMS, worksInSubmodules } from './git-in-submodules.ts';
 import type { LaterGitFolders } from './git-lazy-folders.ts';
+import { lastingGitFolder } from './lasting-git.ts';
 import { ASKS, BY_NAME, BY_NAME_AS_IT_IS, calledAs, type Gate, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { BY_VARIABLE, STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-landlock-steps.ts';
@@ -41,8 +42,9 @@ import { coreSetting, folderOfGitFolder, hasSeparateSettings, hooksPathOf } from
  * repositories.
  */
 export interface GitCommand {
-  /** Comes first on `PATH`. */
+  /** Comes first on `PATH`, apart from what `first` names before it. */
   readonly folder: string;
+  readonly first?: string | undefined;
   readonly readable: readonly string[];
   readonly writable: readonly string[];
   /** Where the second folders of submodules come while the command runs, and the names of those that are there already. */
@@ -73,7 +75,7 @@ function isSmallShell(shell: string): boolean {
 export function withNamedGits(argv: readonly string[], { folder }: Pick<GitCommand, 'folder'>): readonly string[] {
   const [shell = '', option = '', text = '', ...more] = argv;
   if (!/^(?:.*\/)?(?:ba)?sh$/.test(shell) || !/^-\w*c$/.test(option)) return argv;
-  const named = [...new Set(text.match(/(?<![\w.~$}/-])(?:\/[\w.+-]+)+\/git(?![\w./-])/g) ?? [])].filter(isProgram);
+  const named = [...new Set(text.match(/(?<![\w.~$}/-])(?:\/[\w.+-]+)+\/git(?![\w./-])/g) ?? [])].filter((path) => path !== join(lastingGitFolder(), 'git') && isProgram(path));
   if (named.length === 0) return argv;
   // These have no functions with such names, but aliases, from the next line on.
   if (isSmallShell(shell)) {
@@ -932,7 +934,7 @@ unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
-  [ "$gv_git" != ${quoted(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
+  [ "$gv_git" != ${quoted(join(own, 'git'))} ] && [ "$gv_git" != ${quoted(join(lastingGitFolder(), 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
   gv_git=
 done
 if [ -z "$gv_git" ]; then

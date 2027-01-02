@@ -2,6 +2,7 @@
 import {
   acknowledgeReminder,
   addGift,
+  broughtUpText,
   changeGift,
   changePlan,
   comingOccasions,
@@ -254,7 +255,7 @@ class DatesScreen extends PagesScreen<Page> {
       lines: [
         ...(reminder ? [{ text: reminderText(reminder) }] : []),
         { text: `${occasionDay(date)} · ${OCCASION_KINDS[date.kind]}` },
-        { text: `GoodVibes brings it up: ${OCCASION_REMINDERS[date.actionKind].toLowerCase()}` },
+        { text: broughtUpText(date) },
         ...(gifts?.length === 0 ? [{ text: 'No gifts noted yet.' }] : []),
       ],
       rows: [

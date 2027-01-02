@@ -17,7 +17,7 @@ import { libraryForCalledGit, withFirst } from './git-preload.ts';
 import { databaseMounts } from './database-sockets.ts';
 import { isInSystemFolder, missingLinks, type ForGit } from './git-sandbox.ts';
 import { globalSettings, SECOND_SETTINGS } from './global-settings.ts';
-import { closedAmongFiles, gitForClosedFiles } from './git-closed-files.ts';
+import { closedForGit, gitForClosedFiles } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-config-discovery.ts';
 import { closedGitSettings, findSystemFile, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
@@ -466,8 +466,8 @@ function wrapCommand(
           .filter((path) => !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path))))
       : [];
     const closedFiles = options.noOtherPrograms || options.ownFolderOnly || forGit
-      ? new Map<string, readonly string[]>()
-      : closedAmongFiles(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null);
+      ? []
+      : closedForGit(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null, { home: realHome, folders: [realCwd, ...attached], argv });
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
@@ -1402,7 +1402,7 @@ function wrapCommand(
             },
           )
         : null;
-      const callsGit = closedFiles.size > 0 ? libraryForCalledGit(realHome) : null;
+      const callsGit = closedFiles.length > 0 ? libraryForCalledGit(realHome) : null;
       const closedGit = gitForClosedFiles(realHome, closedFiles, ownGit ? { folder: ownGit.folder, isAlone: false } : null, callsGit === null ? null : {});
       const firstGit = closedGit ? CLOSED_GIT_AT : ownGit?.folder;
       const startOfCommand = text.startOf(firstGit === undefined ? effectiveArgv : withNamedGits(effectiveArgv, { folder: firstGit }), sessionFolder
@@ -1647,7 +1647,7 @@ function wrapCommand(
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings, ownSettings?.beside);
     const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
     const effectivePrivateTmpDir = options.privateTmpDir?.trim() || ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-    const callsGit = hasHelper && closedFiles.size > 0 ? libraryForCalledGit(rawHome) : null;
+    const callsGit = hasHelper && closedFiles.length > 0 ? libraryForCalledGit(rawHome) : null;
     const closedGit = gitForClosedFiles(
       rawHome, closedFiles, otherGit ? { folder: otherGit.folder, isAlone: Boolean(ownGit) && isAlone } : null, isAlone || callsGit ? { tmp: effectivePrivateTmpDir } : null,
     );

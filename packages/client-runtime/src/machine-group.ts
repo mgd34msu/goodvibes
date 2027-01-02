@@ -290,11 +290,14 @@ export function clockOffLine({ workers }: Machines, { id, isThis }: GroupMachine
   return `I${text.slice(1)}. ${help}`;
 }
 
-/** Whether the machine can be woken, and why not.Undefined for one that is on, and for a service that doesn't know of it. */
-export function wakeOf({ workers }: Machines, { id, isThis, isConnected, isDisconnected }: GroupMachine): { readonly whyNot?: string | undefined } | undefined {
+/** Whether the machine can be woken, and why not. Undefined for one that is on, and for a service that doesn't know of it. */
+export function wakeOf(
+  { workers }: Machines, { id, isThis, isConnected, isDisconnected, isDisconnectedThere }: GroupMachine,
+): { readonly whyNot?: string | undefined } | undefined {
   // One the user has disconnected may well be on.
   const worker = isThis || isConnected || isDisconnected ? undefined : workers.find((one) => one.id === id);
-  return worker?.isOn === false ? { whyNot: worker.whyNoWake } : undefined;
+  if (worker?.isOn !== false || (isDisconnectedThere && worker.whyNoWake !== undefined)) return undefined;
+  return { whyNot: worker.whyNoWake };
 }
 
 export const projectsOf = ({ projects }: Machines, { id }: GroupMachine): readonly string[] => projects.get(id) ?? [];

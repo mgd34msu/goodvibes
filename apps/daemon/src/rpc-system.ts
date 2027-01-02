@@ -1140,7 +1140,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const desiredList: string[] = [];
         for (const modId of p.value) {
           if (!optInMap.has(modId)) {
-            throw new Error(`Unknown opt-in module: ${modId}`);
+            throw new Error(`There is no module "${modId}".`);
           }
           assertModuleAllowedByManagedPolicy(modId);
           if (!desiredList.includes(modId)) desiredList.push(modId);
@@ -1558,7 +1558,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ moduleId: z.string().min(1), enabled: z.boolean() }),
     handler: async (p) => {
       const entry = optInMap.get(p.moduleId);
-      if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
+      if (!entry) throw new Error(`There is no module "${p.moduleId}".`);
       return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('GoodVibes is stopping.');

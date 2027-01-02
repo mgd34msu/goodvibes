@@ -1377,8 +1377,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           if (args[1] === 'remove' && args[2]) {
-            await ctx.client.call('permissions.neverRun.remove', { id: args[2] });
-            ctx.write(`${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
+            const { removed } = await ctx.client.call<{ readonly removed?: boolean }>('permissions.neverRun.remove', { id: args[2] });
+            ctx.write(removed === false
+              ? `There is no "${sanitizeDisplayText(args[2])}" in the list of commands that never run.\n`
+              : `${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
             return;
           }
           if (ctx.openWorkspaceModal) {
@@ -1441,8 +1443,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {
         if (args[0] === 'revoke' && args[1]) {
-          await ctx.client.call('permissions.rules.revoke', { id: args[1] });
-          ctx.write(`The rule ${sanitizeDisplayText(args[1])} is gone.\n`);
+          const { revoked } = await ctx.client.call<{ readonly revoked?: boolean }>('permissions.rules.revoke', { id: args[1] });
+          ctx.write(revoked === false ? `There is no rule "${sanitizeDisplayText(args[1])}".\n` : `The rule ${sanitizeDisplayText(args[1])} is gone.\n`);
           return;
         }
         if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {

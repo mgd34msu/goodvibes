@@ -143,7 +143,7 @@
 }
 
 .gv-autonomy-slider.is-yolo .gv-autonomy-badge {
-  background: linear-gradient(90deg, #fbbf24, #f43f5e, #d946ef, #00f5d4);
+  background: linear-gradient(90deg, #fbbf24, #fb7185, #e879f9, #00f5d4);
   background-size: 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;

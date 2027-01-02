@@ -801,7 +801,7 @@ export function registerProviderRpcs(
           warnings.push(`${id}: left out, because ${issue && issue.path.length > 0 ? `its "${issue.path.join('.')}"` : 'its entry'} is not as it has to be${issue ? ` (${issue.message})` : ''}`);
           continue;
         }
-        const { notFilled, addressLacks, ...spec } = fillInMcpJsonServer(parsed.data, safeRoot, keysInUse);
+        const { notFilled, addressLacks, given, ...spec } = fillInMcpJsonServer(parsed.data, safeRoot);
         if (spec.url !== undefined && (!isHttpUrl(spec.url) || valueContainsMcpSecretRef(spec.url))) {
           warnings.push(addressLacks
             ? `${id}: left out, because ${addressLacks}. Add this server yourself, with its whole address`
@@ -833,6 +833,8 @@ export function registerProviderRpcs(
           });
           imported.push(name);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
+          const ownKeys = [...given].filter((variable) => keysInUse.has(variable));
+          if (ownKeys.length > 0) warnings.push(`${name}: gets your ${new Intl.ListFormat('en').format(ownKeys)}, as the file says`);
           if (notFilled.length > 0) {
             warnings.push(
               ...notFilled.map((what) => `${name}: ${what}`),

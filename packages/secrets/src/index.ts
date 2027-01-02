@@ -968,7 +968,7 @@ const LOOK_AT_FILES_MS = 500;
 const ANSWERS_WITHIN_MS = 10_000;
 
 /** The files of the vault. The vault itself comes last: as long as that is there, nobody makes a new key. */
-const VAULT_FILES = ['secrets.key', 'secrets.key.meta', 'secrets.key.dpapi', 'secrets.enc'] as const;
+const VAULT_FILES = ['secrets.key', 'secrets.key.meta', 'secrets.enc'] as const;
 /** Changes with any of them. */
 const vaultFilesNow = (dataDir: string): string => VAULT_FILES.map((name) => statIdentity(join(dataDir, name))).join(' ');
 
@@ -1106,7 +1106,7 @@ function collectRedactionStringsFromValue(raw: string, out: Set<string>): void {
 /**
  * AES-256-GCM encrypted at-rest secrets store wired to GoodVibes's
  * Credential Scope Registry (`@goodvibes/policy`).
- * - Master key is wrapped in the OS Keychain / libsecret / Windows DPAPI when available
+ * - Master key is kept in the macOS Keychain or the Linux Secret Service when available
  *   (writing only non-secret `secrets.key.meta` on disk and wiping+unlinking plaintext `secrets.key`
  *   after verifying round-trip readback), with clean `0600` file fallback on headless/CI hosts.
  * - NEVER mints a new key on read when `secrets.enc` already exists (throws `SecretStoreUnreadableError`).

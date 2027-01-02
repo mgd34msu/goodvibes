@@ -1,6 +1,6 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
 import { foundText, listedChats, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
-import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
+import { unrefTimer, type FoundChat, type SessionRecord } from '@goodvibes/contracts';
 import { opensHere, type Reach } from '../restricted-connection.ts';
 import { CHAT_SCREENS, filterSessionModalEntries, type ChatScreen, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
@@ -30,7 +30,9 @@ export function sessionEntries(known: Omit<Known, 'modulesOff' | 'rights'>): Ses
   const { loadedSessions, olderMessagesBySession, messagesBySession } = known;
   const sessions = listedChats(known);
   const ids = new Set(sessions.map(({ id }) => id));
-  const parents = new Set(sessions.map(({ parentSessionId }) => parentSessionId));
+  /** What each chat was forked from. An agent is no branch of the chat that started it. */
+  const forkedFrom = ({ agent, parentSessionId }: SessionRecord): string | undefined => (agent ? undefined : parentSessionId);
+  const parents = new Set(sessions.map(forkedFrom));
   return sessions.map((s) => ({
     id: s.id,
     title: s.title,
@@ -40,7 +42,7 @@ export function sessionEntries(known: Omit<Known, 'modulesOff' | 'rights'>): Ses
     branchName: s.branchName,
     pinned: s.pinned,
     archived: s.archived,
-    hasBranches: parents.has(s.id) || (s.parentSessionId !== undefined && ids.has(s.parentSessionId)),
+    hasBranches: parents.has(s.id) || ids.has(forkedFrom(s) ?? ''),
     // Known once it was loaded
     messageCount: loadedSessions?.[s.id] ? (olderMessagesBySession?.[s.id] ?? 0) + (messagesBySession[s.id] ?? []).length : undefined,
     updatedAt: s.updatedAt,

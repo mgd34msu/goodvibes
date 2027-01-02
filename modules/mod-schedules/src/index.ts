@@ -1856,6 +1856,15 @@ export function createSchedulesModule(
         });
         options.onTickerReady?.(ticker);
       }
+      /** A one-time schedule for a time that has passed would run at once. The minute it is now has not passed. */
+      const assertToCome = ({ kind, runAt, timezone, enabled = true }: CreateScheduleInput): void => {
+        if (kind !== 'at' || !enabled) return;
+        const zone = userZone();
+        const at = parseRunAtMs(runAt, timezone ?? zone);
+        const now = currentNow().getTime();
+        if (at >= now - (now % MINUTE_MS)) return;
+        throw new Error(`This time has passed: ${clockText(at, zone)}. It is ${clockText(now, zone)} now.`);
+      };
       const changed = (): void => {
         ticker?.reschedule();
         options?.onChanged?.();
@@ -1874,7 +1883,9 @@ export function createSchedulesModule(
         description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone, overlap policy, and projectId',
         inputSchema: createScheduleInputSchema.and(z.object({ from: StartedFromSchema.optional() })),
         handler: async ({ from, ...input }) => {
-          const created = assertActive().create({
+          const s = assertActive();
+          assertToCome(input);
+          const created = s.create({
             ...input,
             projectId: projectAskedOrFrom(options?.resolveProject, input.projectId, from),
           }, userZone());
@@ -1974,6 +1985,7 @@ export function createSchedulesModule(
           const { refusal } = chats.ofTool(toolCtx?.sessionId);
           if (refusal !== undefined) return { output: refusal, isError: true };
           const input = i as CreateScheduleInput;
+          assertToCome(input);
           const created = s.create({
             ...input,
             projectId: projectAskedOrFrom(

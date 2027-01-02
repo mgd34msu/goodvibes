@@ -440,7 +440,8 @@ export class HarnessProviderService {
       loggedIn: false,
       supported: true,
       isUnknown: true,
-      ...(isStarting ? { detail: `${shared.name} is still starting.` } : {}),
+      // It may still be starting, or be a server of the user's that doesn't answer.
+      ...(isStarting ? { detail: `${shared.name} has not answered yet.` } : {}),
     };
     if (auth.loggedIn && auth.supported) this.subscriptions.set(driverId, auth.subscriptionType !== undefined);
     // An ACP agent names them itself, once it has started.

@@ -876,8 +876,7 @@ export class MuseAgentDriver implements AgentDriver {
     };
 
     const readModels = async (): Promise<void> => {
-      const { reasoningEffort } = chosen;
-      if (!reasoningEffort || reasoningEffort === 'none' || models.length > 0) return;
+      if (!chosen.reasoningEffort || models.length > 0) return;
       models = museModels(await request('model/list', {}, 5_000).catch(() => null));
     };
 

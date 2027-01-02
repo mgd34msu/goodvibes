@@ -1265,12 +1265,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const session = answeredSession(ctx);
-        const levels = (await effortItems(ctx.client, session)).map((item) => item.id);
-        if (!eff || !levels.includes(eff)) {
-          ctx.write(levels.length > 0 ? `Usage: /effort <${levels.map(sanitizeDisplayText).join('|')}>\n` : 'This model has no thinking levels to choose from.\n');
+        // What leaves it to the program comes first in the list, and is typed as `none` where the model has no level of that name.
+        const levels = new Map((await effortItems(ctx.client, session)).map(({ id }) => [id || 'none', id]));
+        const level = eff && levels.get(eff);
+        if (!eff || level === undefined) {
+          ctx.write(levels.size > 0 ? `Usage: /effort <${[...levels.keys()].map(sanitizeDisplayText).join('|')}>\n` : 'This model has no thinking levels to choose from.\n');
           return;
         }
-        await setSessionEffort(ctx.client, session, eff);
+        await setSessionEffort(ctx.client, session, level);
         ctx.write(`Reasoning effort: ${sanitizeDisplayText(eff)}.\n`);
       },
     }),

@@ -128,6 +128,7 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
   /** What is asked before something else than was opened is replaced. */
   const [question, setQuestion] = useState<string>();
   const { steps, projectId = openProjectId } = draft;
+  const places = projectPlaces(projects, saved ? undefined : projectId);
 
   const change = (next: (now: WorkflowDraft) => Partial<WorkflowDraft>): void => type((typed) => {
     const now = keptDraft(typed['draft']) ?? untouched;
@@ -150,7 +151,7 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
       const now = await client.call<SavedWorkflow>('workflows.define', {
         ...definition,
         // Given as where it was made, a replaced one would keep its project, and the form names this one
-        ...(saved || !projectId ? {} : isReplacing && projects.length > 1 ? { projectId } : { from: { projectId } }),
+        ...(saved || !projectId ? {} : isReplacing && places.length > 1 ? { projectId } : { from: { projectId } }),
         ...(isReplacing ? { replace: true } : {}),
       });
       type((typed) => {
@@ -204,7 +205,7 @@ export function WorkflowForm({ client, hostId, machines, saved, workflows = [], 
         />
       ))}
       <MachinesLine {...machines} />
-      <ProjectSelect label="Project of the workflow" places={projectPlaces(projects)} value={saved ? '' : projectId ?? ''} onChange={(id) => change(() => ({ projectId: id }))} />
+      <ProjectSelect label="Project of the workflow" places={places} value={saved ? '' : projectId ?? ''} onChange={(id) => change(() => ({ projectId: id }))} />
       <div className="gv-row-wrap">
         <button
           type="button"

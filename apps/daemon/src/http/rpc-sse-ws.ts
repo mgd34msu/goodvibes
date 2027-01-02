@@ -64,6 +64,7 @@ import {
 } from '../auth-principals.ts';
 import { CleanedReplies } from '../streamed-reply-redaction.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { projectsToPickFrom } from '../folder-project-lookup.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import { tellingQuestions } from '../remote-work-questions.ts';
 import { eventWithContents } from '../tool-output-files.ts';
@@ -437,8 +438,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     }
 
     // 3. Single registered project fallback
-    if (projects.length === 1) {
-      return enrichWithAdditionalWorkspaces(validateRegisteredProject(projects[0]!));
+    const [only, ...others] = projectsToPickFrom(projects);
+    if (only && others.length === 0) {
+      return enrichWithAdditionalWorkspaces(validateRegisteredProject(only));
     }
 
     // 4. Fail closed (0 or >1 registered projects with no explicit selector) — NEVER fall back to process.cwd()

@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { folderOfChat, limitedLine, listedChats, usersProjects, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { folderOfChat, limitedLine, listedChats, listedProjects, usersProjects, type GoodVibesClient } from '@goodvibes/client-runtime';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -15,9 +15,12 @@ export interface StartedIn {
 type Worked = Pick<ReturnType<Client['getState']>, 'projects' | 'sessions' | 'assistantProject'>;
 
 function lastProject(worked: Worked): Worked['projects'][number] | undefined {
-  const projects = usersProjects(worked.projects);
-  const last = listedChats(worked)[0]?.projectId;
-  return projects.find(({ id }) => id === last) ?? projects[0];
+  const all = usersProjects(worked.projects);
+  const listed = listedProjects(all);
+  // One that was taken off the list only when there is no other
+  const projects = new Map((listed.length > 0 ? listed : all).map((project) => [project.id, project]));
+  const last = listedChats(worked).find(({ projectId }) => projects.has(projectId));
+  return last ? projects.get(last.projectId) : [...projects.values()][0];
 }
 
 /** The project for work that is started in this folder: the one it is in already, or a new one. */

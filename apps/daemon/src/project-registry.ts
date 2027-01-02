@@ -15,6 +15,8 @@ const ToldProjectSchema = HandoffProjectSchema.extend({
   id: z.string().min(1),
   /** What the project was called by on any machine. The first of them all is its key. */
   keys: z.array(z.string().min(1)).min(1),
+  /** The user took it off the list of that machine. */
+  offList: z.literal(true).optional(),
 });
 type ToldProject = z.infer<typeof ToldProjectSchema>;
 interface PlacedProject extends ToldProject {
@@ -99,7 +101,11 @@ export class KnownProjects {
     const here = this.daemon.sink.listProjects();
     const own = this.nodeId();
     if (!svc || svc.otherMemberIds().length === 0) {
-      return here.map(({ id, name }) => ({ key: id, name, machines: [{ nodeId: own, name: this.computer, isThisOne: true, isOn: true, projectId: id }] }));
+      return here.map(({ id, name, offList }) => ({
+        key: id,
+        name,
+        machines: [{ nodeId: own, name: this.computer, isThisOne: true, isOn: true, projectId: id, ...(offList ? { offList } : {}) }],
+      }));
     }
     const machines = new Map<string, Omit<KnownProject['machines'][number], 'projectId'>>();
     const machineOf = (nodeId: string): Omit<KnownProject['machines'][number], 'projectId'> => {
@@ -118,7 +124,7 @@ export class KnownProjects {
         key,
         ...(formerKeys.length > 0 ? { formerKeys: [...formerKeys] } : {}),
         name: first.name,
-        machines: projects.map(({ nodeId, id }) => ({ ...machineOf(nodeId), projectId: id })),
+        machines: projects.map(({ nodeId, id, offList }) => ({ ...machineOf(nodeId), projectId: id, ...(offList ? { offList } : {}) })),
       };
     }).sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -142,7 +148,7 @@ export class KnownProjects {
   private ownNow(svc: ClusterService, here: readonly ProjectRecord[]): PlacedProject[] {
     const nodeId = this.nodeId();
     const told = new Map(this.told(svc, nodeId).map((project) => [project.id, project]));
-    return here.map(({ id, name }) => ({ ...(this.described.get(id) ?? told.get(id)), keys: told.get(id)?.keys ?? [id], id, name, nodeId }));
+    return here.map(({ id, name, offList }) => ({ ...(this.described.get(id) ?? told.get(id)), keys: told.get(id)?.keys ?? [id], id, name, offList, nodeId }));
   }
 
   /** Tells the group which projects are here. */

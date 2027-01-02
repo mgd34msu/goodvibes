@@ -667,6 +667,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'preview.remove': SCOPED_WRITE_FORBIDDEN,
   'preview.scan': SCOPED_WRITE_FORBIDDEN,
   'project.findSame': ADMIN_FORBIDDEN,
+  'project.takeOffList': ADMIN_FORBIDDEN,
   'project.upsert': ADMIN_FORBIDDEN,
   'projects.everywhere': ADMIN_FORBIDDEN,
   'providers.connections.check': ADMIN_FORBIDDEN,

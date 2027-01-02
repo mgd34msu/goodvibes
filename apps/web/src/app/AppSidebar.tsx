@@ -21,8 +21,10 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { PluginText, SessionRecord } from '@goodvibes/contracts';
+import {
+  listedProjects, SECRET_WANTED, secretPromptIn, takeProjectOffList, type ClientRuntimeState, type EnvironmentPoolRecord, type ProgramRpcCall,
+} from '@goodvibes/client-runtime';
+import type { PluginText, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import { ShortcutHint } from '../components/ShortcutHint.tsx';
 import type { SettingsSection } from '../components/SettingsModal.tsx';
@@ -34,8 +36,10 @@ import { useNewNames, type NewNames, type Renamed } from '../lib/rename-drafts.t
 import { useOwner } from '../lib/owner-state.ts';
 import { fitAbove } from '../lib/plugin-ui-state.ts';
 import { hasDestination, mayDoEverything, type Reach } from '../lib/rights.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { ALT_KEY, MOD_KEY } from '../lib/shortcut-registry.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { UiTheme } from '../lib/themes.ts';
 import { useWithKey } from '../lib/touch-keyboard.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -324,7 +328,8 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
 
 /** The chats: the pinned ones, those of each project, and the newest of all. Only a chat that changed is drawn again. */
 function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) {
-  const { projects, sessions, filteredSessions, pinnedSet, archivedSet, showArchived, showFilterInput, filterText, newNames } = props;
+  const { sessions, filteredSessions, pinnedSet, archivedSet, showArchived, showFilterInput, filterText, newNames } = props;
+  const projects = listedProjects(props.projects);
   const isEverythingHere = mayDoEverything(props.rights);
   const list = useRef<HTMLDivElement>(null);
   const [closedParts, setPartClosed] = useKeptIds('gv_sidebar_closed_parts');
@@ -335,7 +340,10 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
     if (chat.projectId !== projectId) props.onMoveSession(chat.id, projectId);
   });
   const onMove = useStableCallback((chat: SessionRecord, button: HTMLElement) => setMoving({ chat, button }));
-  const canMove = isEverythingHere && projects.length > 1;
+  const takeOffList = (project: ProjectRecord): void => void takeProjectOffList(props.callRpc, project).then(
+    (said) => props.onNotify(`${said} To bring it back, add ${project.path} again.`, 'success'),
+    (err: unknown) => { if (!isStepUpCancelledError(err)) props.onNotify(errMsg(err), 'error'); },
+  );
 
   const isFiltered = filterText !== '';
   const pinned = useMemo(() => sessions
@@ -362,13 +370,14 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
     onForkSession: useStableCallback((id: string) => void props.onForkSession(id)),
     onToggleArchive: useStableCallback(props.onToggleArchive),
     onRequestDeleteSession: useStableCallback(props.onRequestDeleteSession),
-    onCarry: canMove ? onPress : undefined,
-    onMove: canMove ? onMove : undefined,
   };
+  const canMove = (s: SessionRecord): boolean => isEverythingHere && projects.some(({ id }) => id !== s.projectId);
   const rowOf = (s: SessionRecord): ReactNode => (
     <SidebarSessionRow
       key={s.id}
       session={s}
+      onCarry={canMove(s) ? onPress : undefined}
+      onMove={canMove(s) ? onMove : undefined}
       isActive={s.id === props.activeSessionId && props.destination === 'chat'}
       newName={newNames.names[s.id]?.text}
       isPinned={pinnedSet.has(s.id)}
@@ -434,6 +443,7 @@ function SidebarChats(props: AppSidebarProps & { readonly newNames: NewNames }) 
                 setProjectOpen(project.id, true);
                 props.onNewChat(project.id);
               }}
+              onTakeOffList={isEverythingHere ? () => takeOffList(project) : undefined}
               sessions={sessions}
               pinnedSet={pinnedSet}
               archivedSet={archivedSet}

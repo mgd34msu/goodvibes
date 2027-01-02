@@ -269,7 +269,7 @@ import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './data-version.ts';
 import { readPlan } from './checkout-integrity.ts';
 import { isDatabaseLost, whyNoFolder, whyNotStarted } from './start-failure-reason.ts';
-import { projectFolderOf, projectOfFolder } from './folder-project-lookup.ts';
+import { projectFolderOf, projectOfFolder, projectsToPickFrom } from './folder-project-lookup.ts';
 import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
 
@@ -1046,7 +1046,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     ): ProjectRecord => {
       const caller = requestPrincipalStorage.getStore();
       const allProjects = sink.listProjects();
-      const projects = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const allowed = allProjects.filter((p) => isPrincipalAllowedProject(caller, p.id));
       if (explicitProjectId && explicitProjectId.trim()) {
         // Also the folder of the assistant, which nothing picks by itself
         const found = sink.getProject(explicitProjectId.trim());
@@ -1057,14 +1057,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       if (hint?.sessionId) {
         const sess = sink.getSession(hint.sessionId);
         if (sess) {
-          const bySess = projects.find((p) => p.id === sess.projectId);
+          const bySess = allowed.find((p) => p.id === sess.projectId);
           if (bySess) return bySess;
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        const holding = projectOfFolder(hint.cwd, allowed, sink.listSessions());
         if (holding) return holding;
       }
+      const projects = projectsToPickFrom(allowed);
       if (projects.length === 1) {
         return projects[0]!;
       }
@@ -1100,7 +1101,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return process.cwd();
       }
       try {
-        const projects = sink.listProjects();
+        const projects = projectsToPickFrom(sink.listProjects());
         if (projects.length === 1) {
           return projects[0]!.path;
         }

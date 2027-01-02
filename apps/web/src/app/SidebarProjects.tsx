@@ -1,6 +1,6 @@
 /** The parts of the list in the sidebar, and the projects in it: folders that open to show their chats and take chats that are put down on them. */
 import { Suspense, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, Folder, FolderOpen, Plus } from 'lucide-react';
+import { ChevronDown, Folder, FolderOpen, Plus, X } from 'lucide-react';
 import { isRefused, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
 import { LoadMore } from '../components/LoadMore.tsx';
@@ -68,13 +68,15 @@ function ProjectChats({ project, sessions, pinnedSet, archivedSet, rowOf }: {
   );
 }
 
-export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, ...chats }: {
+export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, onTakeOffList, ...chats }: {
   readonly project: ProjectRecord;
   readonly isOpen: boolean;
   /** A chat of another project is held over it. */
   readonly isTarget: boolean;
   readonly onToggle: () => void;
   readonly onNewChat: () => void;
+  /** Only on a connection that may do that. */
+  readonly onTakeOffList: (() => void) | undefined;
   readonly sessions: readonly SessionRecord[];
   readonly pinnedSet: ReadonlySet<string>;
   readonly archivedSet: ReadonlySet<string>;
@@ -90,6 +92,11 @@ export function ProjectFolder({ project, isOpen, isTarget, onToggle, onNewChat, 
         <button type="button" className="gv-icon-btn" title={`New chat in ${project.name}`} aria-label={`New chat in ${project.name}`} onClick={onNewChat}>
           <Plus size={13} />
         </button>
+        {onTakeOffList && (
+          <button type="button" className="gv-icon-btn" title="Take it off the list" aria-label={`Take ${project.name} off the list`} onClick={onTakeOffList}>
+            <X size={13} />
+          </button>
+        )}
       </div>
       {isOpen && <ProjectChats project={project} {...chats} />}
     </div>

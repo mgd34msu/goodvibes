@@ -36,6 +36,29 @@ export const assistantsChat = ({ sessions }: Pick<Known, 'sessions'>): SessionRe
 /** Where work can begin: all projects but the assistant's folder. */
 export const usersProjects = (projects: readonly ProjectRecord[]): readonly ProjectRecord[] => projects.filter(({ assistant }) => !assistant);
 
+const inList = new WeakMap<readonly ProjectRecord[], readonly ProjectRecord[]>();
+
+/**
+ * The projects to list and to choose from: those the user didn't take off the list. Anything else about a project, such as
+ * its name for a chat, is found among all of them. For the same projects it is the same list.
+ */
+export function listedProjects(projects: readonly ProjectRecord[]): readonly ProjectRecord[] {
+  const before = inList.get(projects);
+  if (before) return before;
+  const others = projects.filter(({ offList }) => !offList);
+  const found = others.length === projects.length ? projects : others;
+  inList.set(projects, found);
+  return found;
+}
+
+/** Where a chat begins when nothing says where. On a connection that may not add a project it can be one off the list. */
+export const projectToBeginIn = (projects: readonly ProjectRecord[], mayAddOne: boolean): ProjectRecord | undefined =>
+  listedProjects(projects)[0] ?? (mayAddOne ? undefined : projects[0]);
+
+/** The same with those that are chosen already, by their ID or folder. The user may have taken one off the list since. */
+export const projectsToChoose = (projects: readonly ProjectRecord[], ...chosen: readonly (string | undefined)[]): readonly ProjectRecord[] =>
+  projects.filter(({ id, path, offList }) => !offList || chosen.includes(id) || chosen.includes(path));
+
 /** The folder a chat works in: its worktree, or else its project. Undefined when neither is known. */
 export function folderOfChat(session: Pick<SessionRecord, 'projectId' | 'worktreePath'> | undefined, { projects, assistantProject }: Omit<Known, 'sessions'>): string | undefined {
   if (!session) return undefined;

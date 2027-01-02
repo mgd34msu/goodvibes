@@ -1,6 +1,6 @@
 /** The board as pages of the terminal app: the cards of a project by their columns, changing, moving and taking one, and what comes onto it. */
 import {
-  addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone,
+  addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, projectsToChoose, putOnBoard, takeBoardCard, whyNotDone,
   whyNotLoaded, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
@@ -108,8 +108,9 @@ class BoardScreen extends PagesScreen<Page> {
   }
 
   private get projectNames(): ReadonlyMap<string, string> {
-    const names = new Map(this.client.getState().projects.map(({ id, name }) => [id, name]));
-    for (const id of [this.projectId, ...(this.cards ?? []).map(({ projectId }) => projectId)]) if (id && !names.has(id)) names.set(id, id);
+    const meant = [this.projectId, ...(this.cards ?? []).map(({ projectId }) => projectId)];
+    const names = new Map(projectsToChoose(this.client.getState().projects, this.openProject, ...meant).map(({ id, name }) => [id, name]));
+    for (const id of meant) if (id && !names.has(id)) names.set(id, id);
     return names;
   }
 

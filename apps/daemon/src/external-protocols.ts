@@ -34,6 +34,7 @@ import {
 import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { lineOfSignal, promptOfSignal } from './execution-runtime.ts';
+import { projectsToPickFrom } from './folder-project-lookup.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestPieces, type HttpRequestHelpers } from './http/shared.ts';
 import { UnreadReply } from './http/reply-backpressure.ts';
@@ -641,9 +642,9 @@ export class ExternalProtocolsHandler {
       const allowed = new Set(principal.workspaceIds);
       return projectId
         ? projects.find((p) => p.id === projectId && allowed.has(p.id))
-        : projects.find((p) => allowed.has(p.id));
+        : projectsToPickFrom(projects.filter((p) => allowed.has(p.id)))[0];
     }
-    return projectId ? this.daemon.sink.getProject(projectId) : projects[0];
+    return projectId ? this.daemon.sink.getProject(projectId) : projectsToPickFrom(projects)[0];
   }
 
   /**

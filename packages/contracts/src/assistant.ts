@@ -234,6 +234,8 @@ export const KnownProjectSchema = z.object({
     projectId: z.string().min(1),
     /** When that machine was last heard of, for one that is off. */
     lastOnAt: z.number().int().optional(),
+    /** The user took it off the list there. */
+    offList: z.literal(true).optional(),
   })).min(1),
 });
 export type KnownProject = z.infer<typeof KnownProjectSchema>;
@@ -251,14 +253,17 @@ export function projectCalled(projects: readonly KnownProject[], called: string)
   if (byKey) return byKey;
   const plain = (name: string): string => name.toLowerCase().replaceAll(/[\s_-]+/g, '');
   const exact = projects.filter(({ name }) => name === called);
-  const found = exact.length > 0 ? exact : projects.filter(({ name }) => plain(name) === plain(called));
+  const alike = exact.length > 0 ? exact : projects.filter(({ name }) => plain(name) === plain(called));
+  const isListed = ({ machines }: KnownProject): boolean => machines.some(({ offList }) => !offList);
+  // One that was taken off the list is meant only when no other is called that.
+  const found = alike.some(isListed) ? alike.filter(isListed) : alike;
   const [first, ...others] = found;
   if (first && others.length === 0) return first;
   if (first) {
     const all = found.map(({ key, machines }) => `${key} (on ${machines.map(({ name }) => name).join(', ')})`).join(', ');
     throw new Error(`There are ${found.length} projects that are called "${called}". Name the one you mean by its ID: ${all}.`);
   }
-  const names = projects.map(({ name }) => `"${name}"`).join(', ');
+  const names = projects.filter(isListed).map(({ name }) => `"${name}"`).join(', ');
   throw new Error(`The user has no project called "${called}" on any of their machines. ${names ? `They have ${names}.` : 'They have none yet.'}`);
 }
 

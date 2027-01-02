@@ -131,7 +131,7 @@ import { registerUsageRpcs } from './rpc-usage.ts';
 import { checkpointOf } from './safety-checkpoints.ts';
 import { sharedKeys } from './credential-replication.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
-import { createProjectResolver, projectFolderFor, projectFolderOf } from './folder-project-lookup.ts';
+import { createProjectResolver, projectFolderFor, projectFolderOf, projectsToPickFrom } from './folder-project-lookup.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',
@@ -792,7 +792,7 @@ export function populateOptInCatalog(deps: {
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
       const caller = requestPrincipalStorage.getStore();
-      const projects = sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = projectsToPickFrom(sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id)));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
     getProjectRoots: () => {

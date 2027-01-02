@@ -387,7 +387,8 @@ export class ProgramConversations {
       };
       const note = this.whatIsMissing(program, read, unusable);
       sink.importSessions(
-        { ...(isNewProject ? { project } : {}), sessions: [{ session }] },
+        // Taking over a conversation of a folder puts its project back in the list.
+        { ...(isNewProject || project.offList ? { project: { ...project, offList: undefined } } : {}), sessions: [{ session }] },
         () => {
           if (note) sink.storeNote({ id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt });
           conversations.takeOver(sessionId, key, {

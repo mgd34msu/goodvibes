@@ -59,6 +59,7 @@ import { JobsHere } from './cluster-incoming-jobs.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, type StartedFrom } from './cluster-job-origin.ts';
 import { callNameOf, isThere, postToWorker, stopThere } from './cluster-worker-http.ts';
+import { projectsToPickFrom } from './folder-project-lookup.ts';
 import { chosenFor } from './handoff-security.ts';
 import { machineIdOf, machineName } from './mesh-request-client.ts';
 import type { CutOffWork, JobSessions } from './interrupted-work-resume.ts';
@@ -1183,7 +1184,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         nodeIds = free();
       }
       const projects = getDaemon().sink.listProjects();
-      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
+      const [only, ...others] = projectsToPickFrom(projects);
+      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : others.length === 0 ? only : undefined;
       if (!project) return null;
       const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal, onWaiting: context?.onWaiting });
       return 'whyNone' in at ? at : { nodeId: at.nodeId, name: machineName(svc, at.nodeId), fencingToken, projectId: at.projectId };

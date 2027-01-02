@@ -6,6 +6,7 @@ import {
   conversationTitle,
   lastUsedText,
   NO_CONVERSATIONS_YET,
+  projectsToChoose,
   whyNotDone,
   type ConversationRow,
   type GoodVibesClient,
@@ -147,7 +148,7 @@ export function ImportConversations(props: {
           </label>
           <select className="gv-select" aria-label="Folder" value={projectId ?? ''} onChange={(e) => setProjectId(e.target.value || undefined)}>
             <option value="">All folders</option>
-            {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            {projectsToChoose(projects, projectId).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
           <select className="gv-select" aria-label="Program" value={program ?? ''} onChange={(e) => setProgram(e.target.value || undefined)}>
             <option value="">All programs</option>

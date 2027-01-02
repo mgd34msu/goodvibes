@@ -1,6 +1,7 @@
 /** The forms of the messaging channels as pages of the terminal app: a new channel, and the sign-in its service needs. */
 import {
   CHANNEL_KINDS,
+  projectsToChoose,
   saveChannelSignIn,
   type ChannelSignIn,
 } from '@goodvibes/client-runtime';
@@ -110,7 +111,7 @@ class ChannelForm extends PagesScreen<Page> {
   }
 
   private projectView(): View {
-    const { projects } = this.tui.client.getState();
+    const projects = projectsToChoose(this.tui.client.getState().projects, this.draft.projectId);
     const query = this.screen.search.trim().toLowerCase();
     const choose = (projectId: string) => (): void => {
       this.draft = { ...this.draft, projectId };

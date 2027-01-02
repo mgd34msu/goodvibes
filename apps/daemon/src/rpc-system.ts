@@ -384,6 +384,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   });
 
   ctx.registerRpc({
+    method: 'project.takeOffList',
+    riskClass: 'admin',
+    description: 'Take a project off the list. Its folder, its chats and all that runs in it stay, and adding the folder again brings it back',
+    inputSchema: z.object({ id: z.string().min(1) }),
+    handler: async (p) => {
+      const project = engine.takeProjectOffList(p.id);
+      if (!project) throw new Error('This project is not there any more.');
+      return project;
+    },
+  });
+
+  ctx.registerRpc({
     method: 'project.findSame',
     riskClass: 'read',
     description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',

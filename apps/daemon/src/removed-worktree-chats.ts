@@ -14,12 +14,15 @@ export function chatsIn(sink: EventSink, folder: string): string[] {
   ));
 }
 
-/** Throws when one of these chats is at work, such as an agent or a copy of the chat the worktree was made for. */
-export function assertNobodyAtWork({ sink, engine }: Pick<DaemonContext, 'sink' | 'engine'>, sessionIds: readonly string[], worktree: string): void {
-  const atWork = sessionIds.flatMap((id) => {
-    const session = sink.getSession(id);
-    return session && leftOff(engine, session).stillToCome ? [`"${session.title}"`] : [];
-  });
+/** The names of those of these chats that are at work, such as an agent or a copy of the chat a worktree was made for. */
+export const atWorkOf = ({ sink, engine }: Pick<DaemonContext, 'sink' | 'engine'>, sessionIds: readonly string[]): string[] => sessionIds.flatMap((id) => {
+  const session = sink.getSession(id);
+  return session && leftOff(engine, session).stillToCome ? [session.title] : [];
+});
+
+/** Throws when one of these chats is at work. */
+export function assertNobodyAtWork(ctx: Pick<DaemonContext, 'sink' | 'engine'>, sessionIds: readonly string[], worktree: string): void {
+  const atWork = atWorkOf(ctx, sessionIds).map((title) => `"${title}"`);
   if (atWork.length > 0) throw new Error(`${atWork.join(', ')} ${atWork.length === 1 ? 'is' : 'are'} still at work in its worktree, so that stays: ${worktree}`);
 }
 

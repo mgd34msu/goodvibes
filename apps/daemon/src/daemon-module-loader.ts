@@ -116,7 +116,7 @@ import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { isRemoteAccessOn } from './remote-access-state.ts';
-import { assertNobodyAtWork, chatsIn, goOnInProject } from './removed-worktree-chats.ts';
+import { assertNobodyAtWork, atWorkOf, chatsIn, goOnInProject } from './removed-worktree-chats.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentCopyRpcs, registerAgentModelRpcs } from './rpc-agent-models.ts';
@@ -1409,6 +1409,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     nextCheckpointNumber: (sessionId) => sink.nextCheckpointNumber(sessionId),
     foldersOfChat: (sessionId) => daemonCtx.execution?.checkpointFoldersOf(sessionId),
     onWorktreeRemoved: () => { void daemonCtx.codeIndexes.removeGone().catch(() => {}); },
+    chatsAtWorkIn: (folder) => atWorkOf(daemonCtx, chatsIn(sink, folder)),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

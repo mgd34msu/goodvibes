@@ -2221,6 +2221,8 @@ export function createVcsGitModule(options?: {
   /** The folders that go into a checkpoint of a chat. Without it, a checkpoint is of the folder in the call alone. */
   readonly foldersOfChat?: ((sessionId: string) => FoldersOfChat | undefined) | undefined;
   readonly onWorktreeRemoved?: (() => void) | undefined;
+  /** The names of the chats that are at work in a folder, for the question before it is removed. */
+  readonly chatsAtWorkIn?: ((folder: string) => readonly string[]) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
   const commits = new UserCommits(containment, options ?? {});
@@ -2358,7 +2360,11 @@ export function createVcsGitModule(options?: {
         riskClass: 'read',
         description: 'Tell what would be lost with a git worktree: files, commits and work in its submodules',
         inputSchema: z.object({ repoRoot: z.string().min(1), worktreePath: z.string().min(1) }),
-        handler: async (input) => inspectWorktreeRemoval(input.repoRoot, input.worktreePath, containment),
+        handler: async (input) => {
+          const loss = await inspectWorktreeRemoval(input.repoRoot, input.worktreePath, containment);
+          const atWork = options?.chatsAtWorkIn?.(input.worktreePath) ?? [];
+          return { ...loss, notes: [...atWork.map((chat) => `The chat "${chat}" is at work in it.`), ...loss.notes] };
+        },
       });
       ctx.registerRpc({
         method: 'git.checkpoint.create',

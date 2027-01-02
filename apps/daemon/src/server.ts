@@ -1252,7 +1252,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       readonly sessionId: string;
       readonly cwd?: string | undefined;
       readonly prompt: string;
-    }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+    }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly asks?: true | undefined; readonly reason?: string | undefined }> => {
       const ofReply = getActiveTurnSignalRef(input.sessionId);
       const signal = ofReply ? AbortSignal.any([daemonShutdownAbort.signal, ofReply]) : daemonShutdownAbort.signal;
       const res = live.hooksEngine
@@ -1269,6 +1269,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         return {
           allowed: false,
           prompt: input.prompt,
+          ...(res.decision === 'ask' ? { asks: true as const } : {}),
           reason: res.reason || `${res.deniedBy ? `The hook "${res.deniedBy}"` : 'A hook'} refused this without a reason.`,
         };
       }

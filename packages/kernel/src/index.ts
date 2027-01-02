@@ -152,6 +152,7 @@ export {
   type EnqueueOutboxEffectOptions,
   type OutboxEffectHandler,
   type OutboxHandlerOptions,
+  type PreHookOutcome,
   type SessionEngineOptions,
   type TurnExecutionContext,
   type TurnExecutor,

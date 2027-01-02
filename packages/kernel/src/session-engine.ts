@@ -198,6 +198,8 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
+  /** A hook asked before the reply, and the user said no: the reply is stopped, and nothing has failed. */
+  readonly deniedByUser?: true | undefined;
 }
 
 export interface PostHookOutcome {
@@ -209,7 +211,7 @@ export type CutOffFor = 'pause' | 'message';
 
 export interface SessionLifecycleHooks {
   /** `signal` is aborted when the turn is stopped. */
-  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string; readonly signal: AbortSignal }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string; readonly explicitOwnerTurn: boolean; readonly signal: AbortSignal }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
@@ -293,6 +295,8 @@ export interface AskOwnerInput {
   readonly scopes: readonly ApprovalScope[];
   readonly questions?: readonly ApprovalQuestion[] | undefined;
   readonly outlivesTurn?: boolean | undefined;
+  /** It is about the reply itself, which has done nothing yet. */
+  readonly isBeforeReply?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -2830,7 +2834,7 @@ export class SessionEngine {
     if (unavailableAfter) {
       return { allowed: false, scope: 'once', reason: unavailableAfter };
     }
-    if (outcome.approved) {
+    if (outcome.approved && !input.isBeforeReply) {
       this.markTurnExecutedTool(input.sessionId, input.turnId);
     }
     return {
@@ -3432,6 +3436,7 @@ export class SessionEngine {
             turnId,
             prompt,
             cwd: session.worktreePath ?? project?.path ?? '',
+            explicitOwnerTurn,
             signal: controller.signal,
           });
           if (this.disposed || this.sink.isClosed()) return () => {};
@@ -3449,7 +3454,8 @@ export class SessionEngine {
           }
           if (!hookRes.allow || hookRes.decision === 'deny') {
             return () => {
-              this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
+              if (hookRes.deniedByUser) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
+              else this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? REFUSED_BY_HOOK);
               this.sink.markOutboxDone(row.id);
             };
           }

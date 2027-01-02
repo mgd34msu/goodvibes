@@ -411,7 +411,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     const takenBack = rpcCalls.filter(({ method }) => method === 'session.rewind' || method === 'turn.resend');
     expect(takenBack.map(({ method, params }) => [method, params['restoreWorkspace']])).toEqual([['session.rewind', false], ['turn.resend', false]]);
 
-    // 3. Full-screen TUI refuses local workspace modals and skips local refreshGitDirty while sshActive
+    // 3. Full-screen TUI refuses local workspace modals and asks Git nothing about folders here while sshActive
     const dir = makeTmp('gv-tui-ssh-');
     const tuiCalls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
     const { client: tuiClient } = createMockTuiClient(

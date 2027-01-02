@@ -132,6 +132,7 @@ import { refreshCanAnswer } from './model-guide.ts';
 import type { EnteredLine, LineKind } from './input-line-queue.ts';
 import { chatScreens, endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './session-list.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
+import { hasChanges, readFolderInGit } from './git-changes.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
 import { NEW_MCP_FORM } from './mcp-form.ts';
@@ -191,6 +192,7 @@ import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, followCopy, formatCopyReceipt } from './selection-clipboard.ts';
 import { followModuleSwitches, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './settings-toggles.ts';
+import { askSignColumns, SAMPLE_COLUMNS, SAMPLE_ROW, SignColumnAnswers } from './sign-columns.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import { loadContextSize } from './context-size.ts';
@@ -223,6 +225,7 @@ import {
   getCurrentAutonomyLevel,
   getGeneralAutonomyLevel,
   getTuiTheme,
+  gitOfChat,
   hasOwnLevel,
   hydrateSessionFolds,
   hydrateSessionTranscript,
@@ -352,25 +355,23 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     clearTimeout(recolorTimer);
   };
 
-  const refreshGitDirty = (): void => {
-    if (tui.deps.sshActive) {
-      if (tui.gitDirty) {
-        tui.gitDirty = false;
-        renderNow();
-      }
-      return;
-    }
-    const hostGen = tui.hostGen;
-    void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: sessionFolder(tui) })
-      .then((res) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const nextDirty = (res?.files?.length ?? 0) > 0;
-        if (nextDirty !== tui.gitDirty) {
-          tui.gitDirty = nextDirty;
-          renderNow();
-        }
-      })
-      .catch(() => {});
+  /** What is beside Changes in the settings. */
+  const changesValue = (): string => (hasChanges(gitOfChat(tui)) ? 'not committed' : 'Open');
+  /** The folder Git was asked about last, and how often it was asked. Only the last answer counts. */
+  let gitFolder: string | undefined;
+  let gitQuestion = 0;
+  const refreshGit = (): void => {
+    const question = gitQuestion += 1;
+    gitFolder = sessionFolder(tui);
+    if (tui.deps.sshActive || getActiveSession(tui).machine) return;
+    const { hostGen } = tui;
+    void readFolderInGit((method, params) => tui.client.call(method, params), gitFolder).then((git) => {
+      if (tui.closed || tui.hostGen !== hostGen || gitQuestion !== question) return;
+      tui.git = git;
+      const { activeWorkspaceModal: open } = tui;
+      if (open?.kind === 'settings') open.entries = open.entries.map((entry) => (entry.id === 'open:changes' ? { ...entry, value: changesValue() } : entry));
+      renderNow();
+    });
   };
 
   let stopFollowingCommits = (): void => {};
@@ -381,7 +382,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     stopFollowingCommits = followBegunCommits(tui.dataDir, tui.client, (note, isError) => {
       if (tui.closed) return;
       showNote(tui, note, isError);
-      refreshGitDirty();
+      refreshGit();
       renderNow();
     });
   };
@@ -402,12 +403,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const refreshPluginCommands = (): Promise<void> => refreshPluginCommandsLive(tui, renderNow);
 
+  /** The level the service was asked about last, and how often it was asked. Only the last answer counts. */
+  let levelAskedAbout: AutonomyLevel | undefined;
+  let levelQuestion = 0;
   const refreshAutonomyFallback = (): void => {
-    const hostGen = tui.hostGen;
+    const question = levelQuestion += 1;
+    const level = levelAskedAbout = getCurrentAutonomyLevel(tui);
+    const { hostGen } = tui;
     void tui.client.call<DecisionModelState>('autonomy.get', { sessionId: tui.activeSessionId })
       .then((res) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        tui.decisionModel = res ?? {};
+        if (tui.closed || tui.hostGen !== hostGen || levelQuestion !== question) return;
+        tui.decisionModel = { ...res, level };
         renderNow();
       })
       .catch(() => {});
@@ -1135,8 +1141,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'autonomy') {
       const res = await tui.client.call<DecisionModelState & { configuredLevel?: AutonomyLevel }>('autonomy.get', { sessionId: tui.activeSessionId }).catch(() => null);
       if (isStaleOpen()) return;
-      const curLvl = res?.configuredLevel ?? getCurrentAutonomyLevel(tui);
-      tui.decisionModel = res ?? {};
+      const level = getCurrentAutonomyLevel(tui);
+      const curLvl = res?.configuredLevel ?? level;
+      tui.decisionModel = { ...res, level };
       tui.activeWorkspaceModal = {
         kind: 'autonomy',
         selectedIndex: Math.max(0, AUTONOMY_LEVELS.indexOf(curLvl)),
@@ -1296,7 +1303,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         stored('display.showThinking'),
         stored('display.showUsage'),
         mayCall(rights, 'modules.list') ? ask('open:modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {})) : undefined,
-        tui.client.call<DecisionModelState>('autonomy.get', {}).catch(() => null),
+        tui.client.call<DecisionModelState>('autonomy.get', { sessionId: openSessionId }).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
         mayCall(rights, 'mcp.servers.list') ? ask('open:mcp', tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {})) : undefined,
         Promise.all([...PROGRAM_SWITCHES, ...OWN_AGENT_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => ({
@@ -1320,7 +1327,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ]);
       if (isStaleOpen()) return;
       const signInProvider = signInProviderIn(signInRes);
-      tui.decisionModel = autonomyRes ?? {};
+      tui.decisionModel = { ...autonomyRes, level: getCurrentAutonomyLevel(tui) };
       const newModel = typeof newModelRes?.value === 'string' && newModelRes.value ? newModelRes.value : undefined;
       const optInMods = modRes?.modules?.filter((m) => !m.builtIn);
       const enabledModCount = optInMods?.filter((m) => m.enabled).length;
@@ -1473,7 +1480,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:theme',
           category: 'Appearance',
           label: 'Theme',
-          description: 'The colors of this app. "auto" takes those of your terminal. Your own themes are in the list too.',
+          description: 'The colors of this app. "auto" is light or dark, as your terminal is. Your own themes are in the list too.',
           kind: 'cycle',
           settingKey: 'display.theme',
           value: tui.themeId,
@@ -1551,7 +1558,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Changes',
           description: 'What was changed in the project since the last commit, and in this chat.',
           kind: 'action',
-          value: tui.gitDirty ? 'not committed' : 'Open',
+          value: changesValue(),
         },
         {
           id: 'open:sessions',
@@ -1761,6 +1768,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modulesTotal: optInMods?.length,
       };
       tui.activeWorkspaceModal = settings;
+      refreshGit();
       if (isEverythingHere) showVersions(tui, { renderNow }, settings);
       findPrograms();
       syncSpinner();
@@ -1812,7 +1820,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'changes') {
-      await openChangesModal(tui, { renderNow, setTransientStatus, refreshGitDirty });
+      await openChangesModal(tui, { renderNow, setTransientStatus, refreshGit });
       return;
     }
 
@@ -2078,7 +2086,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       model: [
         { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: nameOfProgram(cur.driverId) },
         { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
-        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
+        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" is light or dark, as your terminal is. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
       'sign-in': [
         { id: SIGN_IN_SETTING, label: 'Provider to Sign In To', kind: 'text', description: 'The one /login signs in to when you give it no name. Space or Enter goes on to the next one.', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },
@@ -2226,6 +2234,30 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     });
   };
 
+  /** Everything again, also what was kept of it. */
+  const drawAnew = (): void => {
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
+    redrawStreamedReply(tui);
+    rebuildTranscriptLines(tui);
+    tui.compositor.invalidate();
+    renderNow();
+  };
+
+  /** To be asked before the first picture, which covers the place. What is on the screen when the answers come is drawn anew. */
+  const askHowSignsAreDrawn = (): void => {
+    if (process.env['TERM'] === 'dumb') return;
+    if (!process.stdout.isTTY && !deps.subscribeStdin) return;
+    const { cols, rows } = tui.getSize();
+    if (cols < SAMPLE_COLUMNS || rows < SAMPLE_ROW) return;
+    const answers = new SignColumnAnswers();
+    tui.decoder.onSampleDrawn = (column) => {
+      if (answers.take(column) && !tui.closed) drawAnew();
+    };
+    tui.writeStdout(askSignColumns());
+  };
+
   let autonomyApplySeq = 0;
   const applyAutonomyLevel = async (nextLvl: AutonomyLevel, isGeneral = false): Promise<void> => {
     const seq = ++autonomyApplySeq;
@@ -2251,8 +2283,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.explicitAutonomyOverride = appliedLvl;
         deps.onAutonomyLevelChanged?.(appliedLvl);
       }
-      if (!staysOwn && setRes && typeof setRes.fallbackActive === 'boolean') {
-        tui.decisionModel = setRes;
+      if (!staysOwn && tui.activeSessionId === targetSessionId && typeof setRes?.fallbackActive === 'boolean') {
+        tui.decisionModel = { ...setRes, level: appliedLvl };
       } else {
         refreshAutonomyFallback();
       }
@@ -2302,6 +2334,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       }
       tui.activeModeOverride = undefined;
       tui.explicitAutonomyOverride = undefined;
+      refreshAutonomyFallback();
+      refreshGit();
       tui.pendingYoloConfirmUntil = 0;
       tui.keybindings.cancelLeader();
       tui.resolvingApprovalIds.clear();
@@ -2444,7 +2478,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       syncSpinner();
       refreshAutonomyFallback();
       refreshCanAnswer(tui, { renderNow });
-      refreshGitDirty();
+      refreshGit();
       followCommits();
       renderNow();
     },
@@ -3239,7 +3273,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     startSubscriptionAuthFlow,
     openInBrowser: openUrlInBrowserBestEffort,
     lendTerminal,
-    refreshGitDirty,
+    refreshGit,
     followCommits,
     refreshAutonomyFallback,
     resyncActiveSession,
@@ -3332,6 +3366,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
     if (!reconnectedNow && st.listChanges?.machines !== prevState.listChanges?.machines) followUsageMachines(tui, actions);
     if (st.reasoningEffort !== prevState.reasoningEffort) showThinkingLevel(tui);
+    // The open chat can have another folder or level now, and a new one is only known here once it is in the list.
+    const areChatsNew = st.sessions !== prevState.sessions || st.projects !== prevState.projects;
+    if (reconnectedNow || st.listChanges?.git !== prevState.listChanges?.git || (areChatsNew && sessionFolder(tui) !== gitFolder)) refreshGit();
+    if (reconnectedNow || (areChatsNew && getCurrentAutonomyLevel(tui) !== levelAskedAbout)) refreshAutonomyFallback();
     if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {
       refreshCanAnswer(tui, actions);
@@ -3514,13 +3552,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
-    // The rows have other numbers on a window of another width, so other text would be marked.
-    tui.selection.clear();
-    tui.kbSelCursor = null;
-    redrawStreamedReply(tui);
-    rebuildTranscriptLines(tui);
-    tui.compositor.invalidate();
-    renderNow();
+    drawAnew();
   };
 
   const restoreTtySync = (): void => {
@@ -3599,12 +3631,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     // Hydrate daemon's authoritative 6-level autonomy state (`off..yolo`, distinguishing `medium` vs `high`) + fallback posture
     refreshCanAnswer(tui, { renderNow });
-    const startupHostGen = tui.hostGen;
-    void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', { sessionId: tui.activeSessionId })
+    const { hostGen: startupHostGen, sessionSwitchGen: startupSwitchGen } = tui;
+    void tui.client.call<DecisionModelState>('autonomy.get', { sessionId: tui.activeSessionId })
       .then((res) => {
-        if (tui.closed || tui.hostGen !== startupHostGen) return;
+        if (tui.closed || tui.hostGen !== startupHostGen || tui.sessionSwitchGen !== startupSwitchGen) return;
         let dirty = Boolean(res?.fallbackActive);
-        tui.decisionModel = res ?? {};
         if (tui.explicitAutonomyOverride === undefined) {
           const parsed = res?.level ? parseAutonomyLevel(res.level) : null;
           if (parsed && !tui.sawSettingsUpdate) {
@@ -3613,12 +3644,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             dirty = true;
           }
         }
+        levelAskedAbout = getCurrentAutonomyLevel(tui);
+        tui.decisionModel = { ...res, level: levelAskedAbout };
         if (dirty) renderNow();
       })
       .catch(() => {});
 
     loadReplyDetails();
-    refreshGitDirty();
+    refreshGit();
     followCommits();
     void refreshPluginCommands();
     tui.dateReminders.read(tui.client, renderNow);
@@ -3628,6 +3661,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
     // receive real terminal foreground/background colors
     triggerPaletteProbe();
+    askHowSignsAreDrawn();
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);

@@ -337,10 +337,6 @@ export class GoodVibesClient {
     return this.transport.activeRoute;
   }
 
-  getRouteSelector(): MultiRouteSelector {
-    return this.transport.routeSelector;
-  }
-
   getRelayTunnel(): RelayTunnelConnection | null {
     return this.transport.relayTunnel;
   }

@@ -363,7 +363,7 @@ describe('inline renderer and paste', () => {
   test('dimGrid does not double-dim wide-glyph continuation cells', () => {
     const buf = new TerminalBuffer(6, 1);
     const line = stringToLine('\x1b[38;2;200;100;50m\x1b[48;2;40;60;80m中A\x1b[0m', { width: 6 });
-    buf.blitLine(0, line);
+    buf.shareRow(0, line);
     dimGrid(buf, { isLight: false, scrimColor: '#000000', amount: 0.62 });
 
     const expectedFg = mixHex('#c86432', '#000000', 0.62);
@@ -422,7 +422,7 @@ describe('inline renderer and paste', () => {
   test('SelectionManager.applyHighlight with anchor=bottom skips empty top padding rows', () => {
     const grid = new TerminalBuffer(10, 6);
     for (let y = 0; y < 6; y += 1) {
-      grid.blitLine(y, stringToLine(y < 4 ? '          ' : `row-${y - 4}     `, { width: 10 }));
+      grid.shareRow(y, stringToLine(y < 4 ? '          ' : `row-${y - 4}     `, { width: 10 }));
     }
     const sel = new SelectionManager();
     sel.startDrag(0, 0);

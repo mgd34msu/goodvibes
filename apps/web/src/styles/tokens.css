@@ -119,8 +119,8 @@
   --tok-attr:    #be185d;
   --tok-meta:    #b45309;
 }
-/* What is open stands out from the sidebar, which is nearly as gray */
-:root[data-theme='light'] .gv-sidebar { --surface-2: #e1e1e7; }
+/* What is open stands out from the sidebar, which is nearly as gray, and gray words on it can still be read */
+:root[data-theme='light'] .gv-sidebar { --surface-2: #e3e3e9; }
 
 /* GoodVibes Neon — opt-in vaporwave midnight palette */
 [data-theme='neon'] {

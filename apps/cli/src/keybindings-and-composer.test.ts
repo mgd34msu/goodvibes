@@ -123,7 +123,7 @@ describe('keybindings and composer', () => {
     const oscFilter = new OscPaletteFilter();
     expect(oscFilter.feed('\x1b]')).toBe('');
     expect(oscFilter.hasPendingEscape()).toBe(true);
-    expect(oscFilter.flushOnTimeout()).toBe('\x1b]');
+    expect(oscFilter.flushOnTimeoutWithOscHandoff()).toBe('\x1b]');
     expect(oscFilter.hasPendingEscape()).toBe(false);
 
     // 1b. OscPaletteFilter aborts unterminated OSC 11 immediately on Ctrl+C (`\x03`) without swallowing it

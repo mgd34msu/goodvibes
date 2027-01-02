@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { GoodVibesClient, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import type { Line, SurfaceLayer } from './cell-grid.ts';
@@ -1010,15 +1013,21 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
   });
 
   test('the list of keys names each action with the keys it has now, and none that has no key', () => {
-    const kb = new KeybindingsManager();
-    const listed = (): string => layerToPlainText(buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb }));
-    for (const shown of ['Ctrl+K', 'm/d/c', 'b/p/s', 'Ctrl+D']) expect(listed()).toContain(shown);
+    const listed = (kb: KeybindingsManager): string => layerToPlainText(buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb }));
+    const usual = listed(new KeybindingsManager());
+    for (const shown of ['Ctrl+K', 'm/d/c', 'b/p/s', 'Ctrl+D']) expect(usual).toContain(shown);
 
-    kb.setBinding('palette.open', ['ctrl+l']);
-    kb.setBinding('modal.mcp', ['leader x']);
-    kb.setBinding('fleet.toggle', []);
-    for (const shown of ['Ctrl+L', 'b/x/s']) expect(listed()).toContain(shown);
-    for (const gone of ['Ctrl+K', 'F2', 'the fleet']) expect(listed()).not.toContain(gone);
+    const dir = mkdtempSync(join(tmpdir(), 'gv-list-of-keys-'));
+    try {
+      const file = join(dir, 'keybindings.json');
+      const overrides = { 'palette.open': ['ctrl+l'], 'modal.mcp': ['leader x'], 'fleet.toggle': [] };
+      writeFileSync(file, JSON.stringify({ version: 1, overrides }), { mode: 0o600 });
+      const changed = listed(new KeybindingsManager(file));
+      for (const shown of ['Ctrl+L', 'b/x/s']) expect(changed).toContain(shown);
+      for (const gone of ['Ctrl+K', 'F2', 'the fleet']) expect(changed).not.toContain(gone);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -2,6 +2,7 @@ import { isNotInstalled, levelCountsFor, nameOfProgram, programCalled, programIn
 import { AUTONOMY_LEVEL_SPECS, type AutonomyLevel, type ProgramSwitch, type ReasoningEffort } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { SurfaceLayer } from '../cell-grid.ts';
+import { folderInGitLine, type FolderInGit } from '../git-changes.ts';
 import {
   beginModal,
   clipText,
@@ -267,6 +268,8 @@ export interface SettingsModalEntry {
 
 /** What the service says of the decision model along with the level. */
 export interface DecisionModelState {
+  /** The level it is said of. */
+  readonly level?: AutonomyLevel | undefined;
   readonly decisionModelAvailable?: boolean | undefined;
   /** One is set and does not answer. */
   readonly decisionModelFails?: boolean | undefined;
@@ -300,8 +303,8 @@ export interface SettingsLiveContext {
   readonly activeTheme?: TuiThemePalette | undefined;
   readonly contextUsedTokens?: number | undefined;
   readonly contextWindow?: number | undefined;
-  readonly gitBranch?: string | undefined;
-  readonly gitDirty?: boolean | undefined;
+  /** Of the folder of the open chat, once Git has answered. */
+  readonly git?: FolderInGit | undefined;
   readonly sessionCount?: number | undefined;
   readonly mcpServerCount?: number | undefined;
   readonly modulesEnabled?: number | undefined;
@@ -553,12 +556,9 @@ export function buildSettingsModal(input: {
             px = frame.canvas.put(px + 1, y, pr.id, { fg: pr.configured ? tokens.text : tokens.textFaint, bg: p.bg }) + 2;
           }
           y += 2;
-        } else if (focused?.id === 'open:changes' && live && y <= p.bottom) {
+        } else if (focused?.id === 'open:changes' && live?.git && y <= p.bottom) {
           showedWidget = true;
-          const summary = live.gitBranch
-            ? `Branch ${live.gitBranch}, ${live.gitDirty ? 'with changes that are not committed' : 'everything committed'}`
-            : 'This folder is not in a Git repository.';
-          frame.canvas.put(p.l, y, clipText(summary, p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, clipText(folderInGitLine(live.git), p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:sessions' && typeof live?.sessionCount === 'number' && y <= p.bottom) {
           showedWidget = true;

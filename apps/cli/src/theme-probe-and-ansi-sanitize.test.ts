@@ -11,9 +11,9 @@ import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandContext } from './commands.ts';
 import { handleExtendedSubcommand } from './subcommands.ts';
 import { InlineViewportRenderer } from './tui/accessible.ts';
-import { DiffEngine, stringToLine, TerminalBuffer } from './tui/cell-grid.ts';
+import { DiffEngine, stringToLine, SYNC_END, SYNC_START, TerminalBuffer } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
-import { SYNC_OUTPUT_END, SYNC_OUTPUT_START, TerminalInputDecoder, TuiCompositor, type CompositorRenderState } from './tui/compositor.ts';
+import { TerminalInputDecoder, TuiCompositor, type CompositorRenderState } from './tui/compositor.ts';
 import { buildOscPaletteProbeBatch } from './tui/palette-probe.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
@@ -626,8 +626,8 @@ describe('theme probe and ansi sanitize', () => {
       viewport.renderInline(['status line', 'prompt > ']);
       viewport.commitLines(['committed output']);
       const viewportJoined = inlineChunks.join('');
-      expect(viewportJoined).not.toContain(SYNC_OUTPUT_START);
-      expect(viewportJoined).not.toContain(SYNC_OUTPUT_END);
+      expect(viewportJoined).not.toContain(SYNC_START);
+      expect(viewportJoined).not.toContain(SYNC_END);
 
       // 3b. Non-TTY TuiCompositor default caps respect TERM=dumb (no DEC 2026, no color SGR)
       const compWrites: string[] = [];
@@ -663,8 +663,8 @@ describe('theme probe and ansi sanitize', () => {
       compositor.enter();
       compositor.render(state);
       const frameOut = compWrites[1] ?? '';
-      expect(frameOut).not.toContain(SYNC_OUTPUT_START);
-      expect(frameOut).not.toContain(SYNC_OUTPUT_END);
+      expect(frameOut).not.toContain(SYNC_START);
+      expect(frameOut).not.toContain(SYNC_END);
       expect(frameOut).not.toMatch(/\x1b\[(?:3[0-9]|4[0-9]|38;|48;)/);
 
       // 3c. Inline CLI session under TERM=dumb suppresses DEC 2026, SGR, and `/clear` screen-clear escape
@@ -685,8 +685,8 @@ describe('theme probe and ansi sanitize', () => {
       expect(code).toBe(0);
       const joined = outChunks.join('') + errChunks.join('');
       expect(joined).toContain('This is a new chat.');
-      expect(joined).not.toContain(SYNC_OUTPUT_START);
-      expect(joined).not.toContain(SYNC_OUTPUT_END);
+      expect(joined).not.toContain(SYNC_START);
+      expect(joined).not.toContain(SYNC_END);
       expect(joined).not.toContain('\x1b[2J');
       expect(joined).not.toContain('\x1b[');
     } finally {
@@ -702,14 +702,14 @@ describe('theme probe and ansi sanitize', () => {
     const oldBuf = new TerminalBuffer(24, 3);
     const newBuf = new TerminalBuffer(24, 3);
 
-    oldBuf.blitLine(0, stringToLine('HEADER ROW ONE', { width: 24 }));
-    oldBuf.blitLine(1, stringToLine('BODY ROW TWO', { width: 24 }));
-    oldBuf.blitLine(2, stringToLine('FOOTER ROW THREE', { width: 24 }));
+    oldBuf.shareRow(0, stringToLine('HEADER ROW ONE', { width: 24 }));
+    oldBuf.shareRow(1, stringToLine('BODY ROW TWO', { width: 24 }));
+    oldBuf.shareRow(2, stringToLine('FOOTER ROW THREE', { width: 24 }));
     oldBuf.clearDirty();
 
-    newBuf.blitLine(0, stringToLine('HEADER ROW ONE', { width: 24 }));
-    newBuf.blitLine(1, stringToLine('BODY ROW TWO', { width: 24 }));
-    newBuf.blitLine(2, stringToLine('FOOTER ROW THREE', { width: 24 }));
+    newBuf.shareRow(0, stringToLine('HEADER ROW ONE', { width: 24 }));
+    newBuf.shareRow(1, stringToLine('BODY ROW TWO', { width: 24 }));
+    newBuf.shareRow(2, stringToLine('FOOTER ROW THREE', { width: 24 }));
     newBuf.clearDirty();
 
     // Without clearScreen, identical clean buffers emit nothing

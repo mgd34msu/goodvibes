@@ -78,12 +78,19 @@ export function readHistory(
   db.exec('DROP TABLE IF EXISTS temp.picked');
   db.query(`
     CREATE TEMP TABLE picked AS
-    SELECT at / ${QUARTER_MS} AS quarter, program, source, model, speed, folder, conversation, max(at) AS last_at, ${FIRST_SUMS}
+    SELECT at / ${QUARTER_MS} AS quarter, program, source, model, speed, folder, conversation, source AS read_from, max(at) AS last_at, ${FIRST_SUMS}
     FROM usage_entries
     WHERE at >= ? AND at < ? AND model NOT IN (${ids(leftOut.models)}) AND program NOT IN (${ids(leftOut.programs)})
     GROUP BY 1, 2, 3, 4, 5, 6, 7
   `).run(request.from, request.to);
   try {
+    // What the user added to a conversation that the records have too belongs to that one.
+    const noted = store.nameId('');
+    db.exec(`
+      UPDATE picked SET read_from = records.source
+      FROM (SELECT program, conversation, min(source) AS source FROM picked WHERE source <> ${noted} GROUP BY 1, 2) AS records
+      WHERE picked.source = ${noted} AND records.program = picked.program AND records.conversation = picked.conversation
+    `);
     const slots = usageSlots(request);
     const rows = new Map<string, UsageRow>();
     const byQuarter = db.query<UsageFigures & OwnerRow & { quarter: number; model: number; speed: UsageSpeed }, []>(
@@ -97,18 +104,18 @@ export function readHistory(
     }
 
     const counts = db.query<OwnerRow & { conversations: number }, []>(
-      'SELECT program, source, count(DISTINCT conversation) AS conversations FROM picked GROUP BY 1, 2',
+      'SELECT program, read_from AS source, count(DISTINCT conversation) AS conversations FROM picked GROUP BY 1, 2',
     ).all().map((row): UsageSourceCount => ({ ...owner(row), conversations: row.conversations }));
 
     const projects = db.query<UsageFigures & OwnerRow & { folder: number; conversations: number }, []>(
-      `SELECT program, source, folder, count(DISTINCT conversation) AS conversations, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3`,
+      `SELECT program, source, folder, count(DISTINCT iif(read_from = source, conversation, NULL)) AS conversations, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3`,
     ).all().map((row): UsageProject => {
       const folder = nameOf(row.folder);
       return { ...owner(row), ...(folder ? { folder } : {}), conversations: row.conversations, ...sentFigures(row) };
     });
 
     const conversations = db.query<UsageFigures & OwnerRow & { conversation: number; folder: number; last_at: number }, []>(`
-      SELECT program, source, conversation, folder, max(last_at) AS last_at, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3
+      SELECT program, read_from AS source, conversation, folder, max(last_at) AS last_at, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3
       ORDER BY sum(${SUMMED_COST}) DESC, sum("input" + "cacheRead" + "cacheWrite" + "output") DESC LIMIT ${SHOWN_CONVERSATIONS}
     `).all().map((row): UsageConversation => {
       const folder = nameOf(row.folder);

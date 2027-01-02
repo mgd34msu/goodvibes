@@ -1641,14 +1641,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'project.upserted': {
         const p = event.project;
         this.db.query(`
-          INSERT INTO projects (id, name, path, created_at, updated_at, assistant)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO projects (id, name, path, created_at, updated_at, assistant, unlisted)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             path = excluded.path,
             updated_at = excluded.updated_at,
-            assistant = excluded.assistant
-        `).run(p.id, p.name, p.path, p.createdAt, p.updatedAt, p.assistant ? 1 : null);
+            assistant = excluded.assistant,
+            unlisted = excluded.unlisted
+        `).run(p.id, p.name, p.path, p.createdAt, p.updatedAt, p.assistant ? 1 : null, p.unlisted ? 1 : null);
         break;
       }
       case 'session.created':

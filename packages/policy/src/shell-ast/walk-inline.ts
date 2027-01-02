@@ -19,7 +19,8 @@ import {
   type WalkContext,
   type WalkProgramCallContext,
 } from './walk-types.ts';
-import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS } from './option-flag-specs.ts';
+import { BUN_DENO_BENIGN_SUB_BOOL_FLAGS, BUN_DENO_BENIGN_SUB_VALUE_FLAGS, NODE_BOOL_LONG_FLAGS } from './option-flag-specs.ts';
+import { isFolder } from './walk-paths.ts';
 import { BUN_VALUE_FLAGS } from './walk-wrappers.ts';
 
 export function handleInlineInterpreter(
@@ -102,18 +103,12 @@ export function handleInlineInterpreter(
               '--test-concurrency', '--test-shard', '--test-timeout',
               '--trace-event-file-pattern', '--trace-event-categories',
               '--secure-heap', '--secure-heap-min', '--allow-fs-read', '--allow-fs-write',
+              // of tsx
+              '--tsconfig', '--include', '--exclude', '--ignore',
             ]),
             preloadShorts: new Set(['r']),
             preloadLongs: new Set(['--require', '--import', '--loader', '--experimental-loader']),
-            knownBoolLongs: new Set([
-              '--no-warnings', '--no-deprecation', '--throw-deprecation', '--trace-warnings',
-              '--trace-deprecation', '--preserve-symlinks', '--preserve-symlinks-main',
-              '--expose-gc', '--check', '--watch', '--test', '--experimental-strip-types',
-              '--experimental-vm-modules', '--pending-deprecation', '--frozen-intrinsics',
-              '--disallow-code-generation-from-strings', '--help', '--version',
-              '--inspect', '--inspect-brk', '--inspect-wait', '--trace-events-enabled',
-              '--permission', '--experimental-permission',
-            ]),
+            knownBoolLongs: NODE_BOOL_LONG_FLAGS,
           }
         : isBunOrDenoProg
           ? {
@@ -272,6 +267,7 @@ export function handleInlineInterpreter(
     let firstPositionalIdx = -1;
     let fallbackPositionalIdx = -1;
     let extraScriptCandidateIdx = -1;
+    let likelyScriptIdx = -1;
     let lastWasUnlistedLongFlag = false;
     let lastUnlistedLongFlagName: string | undefined;
     const phpFileWords: ShellWord[] = [];
@@ -388,10 +384,22 @@ export function handleInlineInterpreter(
       }
     };
 
+    /** Node takes the word behind `-p` for code only when it isn't an option. So `-p -e <code>` prints what the code of `-e` gives. */
+    const onlyPrints = (at: number): boolean => isNodeProg && rest[at + 1]?.value.startsWith('-') === true;
+
+    const isFileOnDisk = ({ value, built }: ShellWord): boolean => {
+      if (built || interpState.cwdOpaque) return false;
+      const path = resolve(interpState.cwd, value);
+      return isThere(path) && !isFolder(path);
+    };
+    const isScriptOnDisk = (word: ShellWord): boolean =>
+      (isNodeProg || isBunOrDenoProg) && /\.[cm]?[jt]sx?$/i.test(word.value) && isFileOnDisk(word);
+
     try {
     let stopOptionScan = false;
     for (let ci = 0; ci < rest.length && !stopOptionScan; ci += 1) {
       const w = rest[ci]!;
+      if (prog === 'tsx' && ci === 0 && w.value === 'watch') continue;
       if (w.value === '--') {
         firstPositionalIdx = ci + 1;
         break;
@@ -400,6 +408,8 @@ export function handleInlineInterpreter(
         // If immediately preceded by an unlisted `--long-flag` (e.g. `node --report-filename /etc/hostname -e '...'`
         // or `node --unlisted-flag ./package.json ./evil.js`), consume as value when another flag follows,
         // or also inspect the following candidate token so unlisted value flags can never hide the real script.
+        // A script that is there is most likely the one that runs, and what follows are words for it: another one is read only if it is there too.
+        if (lastWasUnlistedLongFlag && likelyScriptIdx < 0 && isScriptOnDisk(w)) likelyScriptIdx = ci;
         if (lastWasUnlistedLongFlag && ci + 1 < rest.length && rest[ci + 1]!.value.startsWith('-')) {
           if (fallbackPositionalIdx < 0) fallbackPositionalIdx = ci;
           lastWasUnlistedLongFlag = false;
@@ -407,7 +417,7 @@ export function handleInlineInterpreter(
         }
         if (lastWasUnlistedLongFlag && ci + 1 < rest.length) {
           extraScriptCandidateIdx = ci + 1;
-          if (lastUnlistedLongFlagName && !lastUnlistedLongFlagName.startsWith('--no-')) {
+          if (likelyScriptIdx < 0 && lastUnlistedLongFlagName && !lastUnlistedLongFlagName.startsWith('--no-')) {
             noteUnread(cantTell(lastUnlistedLongFlagName, prog));
           }
         }
@@ -643,6 +653,7 @@ export function handleInlineInterpreter(
         const eq = w.value.indexOf('=');
         const rawFlagName = eq > 0 ? w.value.slice(0, eq) : w.value;
         const flagName = isNodeProg ? rawFlagName.replace(/_/g, '-') : rawFlagName;
+        if (flagName === '--print' && eq < 0 && onlyPrints(ci)) continue;
         if (inlineCodeSpec.longFlags.has(flagName)) {
           sawInlineCode = true;
           if (isElixirProg && flagName === '--rpc-eval') {
@@ -739,6 +750,8 @@ export function handleInlineInterpreter(
             sawInteractiveFlag = true;
             continue;
           }
+          const isLastChar = k + 1 === w.value.length;
+          if (ch === 'p' && (isLastChar ? onlyPrints(ci) : isNodeProg && w.value[k + 1] === 'e')) continue;
           if (inlineCodeSpec.shortChars.has(ch)) {
             sawInlineCode = true;
             const attached = w.value.slice(k + 1);
@@ -895,6 +908,13 @@ export function handleInlineInterpreter(
     }
     if (firstPositionalIdx < 0 && !sawInlineCode && fallbackPositionalIdx >= 0) {
       firstPositionalIdx = fallbackPositionalIdx;
+    }
+    let otherScripts = [extraScriptCandidateIdx].flatMap((at) => rest[at] ?? []);
+    if (likelyScriptIdx >= 0) {
+      otherScripts = [firstPositionalIdx, extraScriptCandidateIdx].flatMap((at) => (
+        at !== likelyScriptIdx && rest[at] && isFileOnDisk(rest[at]) ? rest[at] : []));
+      if (sawInlineCode) inspectScriptFile(rest[likelyScriptIdx]!, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
+      else firstPositionalIdx = likelyScriptIdx;
     }
 
     for (const phpFile of phpFileWords) {
@@ -1300,16 +1320,11 @@ export function handleInlineInterpreter(
         ) {
           inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'javascript');
         }
-        if (
-          !sawInlineCode
-          && extraScriptCandidateIdx >= 0
-          && extraScriptCandidateIdx < rest.length
-        ) {
-          const extraCand = rest[extraScriptCandidateIdx]!;
-          if (extraCand.value === '-') {
+        for (const other of sawInlineCode ? [] : otherScripts) {
+          if (other.value === '-') {
             inspectStdinCode(prog);
-          } else if (extraCand.built || extraCand.value.includes('/') || /\.[cm]?[jt]sx?$/.test(extraCand.value)) {
-            inspectScriptFile(extraCand, interpState, depth, false, interpPiped, false, 'javascript');
+          } else if (other.built || other.value.includes('/') || /\.[cm]?[jt]sx?$/.test(other.value)) {
+            inspectScriptFile(other, interpState, depth, false, interpPiped, false, 'javascript');
           }
         }
       } else if (prog === 'swift') {
@@ -1329,12 +1344,11 @@ export function handleInlineInterpreter(
         } else {
           inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
         }
-        if (extraScriptCandidateIdx >= 0 && extraScriptCandidateIdx < rest.length) {
-          const extraCand = rest[extraScriptCandidateIdx]!;
-          if (extraCand.value === '-') {
+        for (const other of otherScripts) {
+          if (other.value === '-') {
             inspectStdinCode(prog);
           } else {
-            inspectScriptFile(extraCand, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
+            inspectScriptFile(other, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
           }
         }
       }

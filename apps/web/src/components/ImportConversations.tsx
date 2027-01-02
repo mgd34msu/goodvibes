@@ -10,7 +10,7 @@ import {
   type ConversationRow,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import type { ProjectRecord } from '@goodvibes/contracts';
+import { listedProjects, type ProjectRecord } from '@goodvibes/contracts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -147,7 +147,7 @@ export function ImportConversations(props: {
           </label>
           <select className="gv-select" aria-label="Folder" value={projectId ?? ''} onChange={(e) => setProjectId(e.target.value || undefined)}>
             <option value="">All folders</option>
-            {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            {listedProjects(projects, projectId).map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
           <select className="gv-select" aria-label="Program" value={program ?? ''} onChange={(e) => setProgram(e.target.value || undefined)}>
             <option value="">All programs</option>

@@ -35,6 +35,31 @@ function varint(value: bigint): Buffer {
   return Buffer.from(bytes);
 }
 
+/** Of the first 100 bytes, which say how the database is stored: how large a page is, and nothing when that can't be. */
+function pageSizeIn(head: Buffer): number | undefined {
+  const size = head.readUInt16BE(16) === 1 ? 65_536 : head.readUInt16BE(16);
+  return size < 512 ? undefined : size;
+}
+
+/**
+ * The first page says how many there are. When the end of the file is missing, SQLite opens nothing of the rest because of
+ * that, so it gets the number of those that are there. `path` is a copy of the database.
+ */
+export function countPagesAnew(path: string): void {
+  const file = openSync(path, 'r+');
+  try {
+    const head = Buffer.alloc(100);
+    const size = readSync(file, head, 0, 100, 0) < 100 ? undefined : pageSizeIn(head);
+    if (size === undefined) return;
+    const pages = Math.ceil(fstatSync(file).size / size);
+    if (head.readUInt32BE(28) <= pages) return;
+    head.writeUInt32BE(pages, 28);
+    writeAllSync(file, head.subarray(28, 32), 28);
+  } finally {
+    closeSync(file);
+  }
+}
+
 /**
  * In a large table some pages only say on which other pages the rows are. When one of them is damaged, thousands of rows can't
  * be reached although their own pages are in order. SQLite also keeps a list of which page leads to which, and from that the
@@ -45,9 +70,9 @@ export function mendPageLinks(path: string): void {
   try {
     const head = Buffer.alloc(100);
     if (readSync(file, head, 0, 100, 0) < 100) return;
-    const size = head.readUInt16BE(16) === 1 ? 65_536 : head.readUInt16BE(16);
+    const size = pageSizeIn(head);
     // Without that list there is nothing to go by.
-    if (size < 512 || head.readUInt32BE(52) === 0) return;
+    if (size === undefined || head.readUInt32BE(52) === 0) return;
     new PageLinks(file, size, size - head.readUInt8(20), Math.floor(fstatSync(file).size / size)).mend();
   } finally {
     closeSync(file);

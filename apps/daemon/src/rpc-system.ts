@@ -376,8 +376,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
-      // The folder of a project there already is can be away for a while, as on a drive.
-      if (!existing && !sink.listProjects().some((project) => project.path === path)) assertProjectFolder(path, p.createFolder === true);
+      // The folder of a project that is only changed, by its id, can be away for a while, as on a drive.
+      const isChanged = p.id !== undefined && sink.listProjects().some((project) => project.path === path);
+      if (!existing && !isChanged) assertProjectFolder(path, p.createFolder === true);
       const { id, name } = existing ?? p;
       const upserted = engine.upsertProject({
         name,
@@ -388,6 +389,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (!p.orProjectAbove) daemon.projectPlaces.take(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'project.unlist',
+    riskClass: 'admin',
+    description: 'Take a project off the list. Its folder, its chats and what runs in it stay. `project.upsert` with its folder brings it back',
+    inputSchema: z.object({ projectId: z.string().min(1) }),
+    handler: async ({ projectId }) => {
+      const project = sink.listProjects().find(({ id }) => id === projectId);
+      if (!project) throw new Error(`Project not found: ${projectId}`);
+      return project.unlisted ? project : engine.upsertProject({ ...project, unlisted: true });
     },
   });
 

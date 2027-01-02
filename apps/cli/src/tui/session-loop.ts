@@ -59,6 +59,7 @@ import {
 import { ASSISTANT_NAME } from '@goodvibes/contracts/assistant-calls';
 import { isSwitchedOn } from '@goodvibes/contracts/module-start-failures';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
+import { keepLogOffScreen } from '@goodvibes/redaction';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../pending-commits.ts';
 import type { RemovalByHost } from '../cli-hosts.ts';
@@ -272,6 +273,7 @@ import { openHomeScreen } from './home-screen.ts';
 import { openJiraScreen } from './jira-screen.ts';
 import { openLinearScreen } from './linear-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
+import { openProjectsScreen } from './projects-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { openDiagnosticsScreen } from './diagnostics-screen.ts';
@@ -1241,6 +1243,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
     if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'rooms') { openRoomScreen(tui, actions); return; }
+    if (kind === 'projects') { openProjectsScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'cloudflare') { openCloudflareScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
@@ -2632,6 +2635,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it, with your cards, shipping addresses and limits for shops' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
+      { id: '__modal:projects', label: 'Projects', category: 'Screen', detail: 'The folders you work in: begin a chat in one, add one, take one off the list' },
       { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
       { id: '__modal:rooms', label: 'Rooms', category: 'Screen', detail: 'Ask several agents in one conversation, each by its name' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
@@ -2685,6 +2689,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
     if (picked.id === '__modal:chat-handover') { await openWorkspaceModal('chat-handover'); return; }
     if (picked.id === '__modal:rooms') { await openWorkspaceModal('rooms'); return; }
+    if (picked.id === '__modal:projects') { await openWorkspaceModal('projects'); return; }
     if (picked.id === '__modal:import') { await openWorkspaceModal('import'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
@@ -3552,8 +3557,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.compositor.invalidate();
     renderNow();
   };
+  let unshownLog: (() => readonly string[]) | undefined;
   const onProcessExit = (): void => {
     restoreTtySync();
+    // An error ends it here, and that is the last line.
+    for (const line of unshownLog?.() ?? []) process.stderr.write(`${line}\n`);
     try {
       writeDownNow();
     } catch { /* what was written down before is there */ }
@@ -3570,6 +3578,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resolveLoop();
     };
 
+    unshownLog = keepLogOffScreen();
     tui.compositor.enter();
     if (!deps.subscribeStdin) {
       if (process.stdin.isTTY) {
@@ -3752,6 +3761,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('SIGCONT', onSigcont);
     process.off('exit', onProcessExit);
     tui.compositor.leave();
+    unshownLog?.();
     const kept = keepAllUnsent(tui);
     typedHistory.finish();
     tui.lines.close();

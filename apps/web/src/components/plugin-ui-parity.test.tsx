@@ -879,6 +879,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         connection="connected"
         approvalsCount={0}
         projects={[]}
+        canMoveChats={false}
         activeProjectName={undefined}
         newProjectPath=""
         onChangeNewProjectPath={() => {}}

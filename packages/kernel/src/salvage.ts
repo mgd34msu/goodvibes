@@ -29,10 +29,10 @@ import {
 } from '@goodvibes/sandbox';
 import { deleteAside } from './bulk-message-writes.ts';
 import { putChatsTogether, type ChatsPutTogether } from './chats-after-damage.ts';
-import { mendPageLinks } from './damaged-page-links.ts';
+import { countPagesAnew, mendPageLinks } from './damaged-page-links.ts';
 import { copyReadableRows, quoteIdent, type TableCopy } from './damaged-table-copy.ts';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from './home-lock.ts';
-import { CORE_MIGRATIONS, runSchemaMigrations } from './migrations.ts';
+import { CORE_MIGRATIONS, keepMigrationsKnown, runSchemaMigrations } from './migrations.ts';
 
 export type SalvageDatabaseName = 'goodvibes.db' | 'decisions.db';
 
@@ -173,6 +173,8 @@ function triggerReferencesExcludedTable(sql: string, excludedNames: ReadonlySet<
   return false;
 }
 
+const hasLoss = ({ rowsFailed, isLossKnown }: TableCopy): boolean => rowsFailed > 0 || !isLossKnown;
+
 const tooDamaged = (path: string, cause: unknown): Error => new Error(
   `This file is damaged too badly to be repaired: ${path}. It was left as it is. If you have a backup, use it: goodvibes backup import <file> --force. Without one, give the damaged file another name, and GoodVibes makes a new one.`,
   { cause },
@@ -181,6 +183,7 @@ const tooDamaged = (path: string, cause: unknown): Error => new Error(
 /** Brings changes that are still in a file of their own into the copy, and mends the pages of it that only lead to others. */
 function mendStagedCopy(stagedSrcDb: string, hasSidecars: boolean): void {
   try {
+    countPagesAnew(stagedSrcDb);
     if (hasSidecars) {
       const db = new Database(stagedSrcDb);
       try {
@@ -205,6 +208,7 @@ function openStagedSourceDb(
   warnings: string[],
 ): Database {
   const tryOpen = (pathToOpen: string): Database => {
+    countPagesAnew(pathToOpen);
     const db = new Database(pathToOpen);
     db.exec('PRAGMA trusted_schema = OFF;');
     db.exec('PRAGMA query_only = ON;');
@@ -747,7 +751,11 @@ export async function salvageGoodVibesHomeDatabase(
         warnings.push(`Skipped table "${tbl.name}": DDL failed (${err instanceof Error ? err.message : String(err)}).`);
         continue;
       }
-      const report = { table: tbl.name, ...copyReadableRows(srcDb, targetDb, tbl.name, tbl.sql) };
+      let report = { table: tbl.name, ...copyReadableRows(srcDb, targetDb, tbl.name, tbl.sql) };
+      if (tbl.name === 'schema_migrations' && hasLoss(report)) {
+        const kept = keepMigrationsKnown(srcDb, targetDb, now);
+        report = { ...report, rowsCopied: report.rowsCopied + kept, rowsFailed: Math.max(0, report.rowsFailed - kept) };
+      }
       tableReports.push(report);
       totalRowsCopied += report.rowsCopied;
       totalRowsFailed += report.rowsFailed;
@@ -812,7 +820,7 @@ export async function salvageGoodVibesHomeDatabase(
       settledApprovals = inv.settledApprovals;
       settledFleetNodes = inv.settledFleetNodes;
       rebuiltFtsTables = inv.rebuiltFtsTables;
-      const isHit = (name: string): boolean => tableReports.some(({ table, rowsFailed, isLossKnown }) => table === name && (rowsFailed > 0 || !isLossKnown));
+      const isHit = (name: string): boolean => tableReports.some((report) => report.table === name && hasLoss(report));
       try {
         putTogether = putChatsTogether(targetDb, canonicalDir, { projects: isHit('projects'), sessions: isHit('sessions'), messages: isHit('messages') });
       } catch (err) {

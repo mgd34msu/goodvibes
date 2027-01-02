@@ -80,13 +80,14 @@ import {
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import {
-  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, hasNetworkIsolationBackend, notesOnChanges, realPath, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  askGitBeforehand, assertLeadsWhereAdded, escapesRelative, hasNetworkIsolationBackend, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   createWorktreeCopy,
   findGitRepoRoot,
   hasFirstCommit,
+  isIgnoredFolder,
   NEEDS_FIRST_COMMIT,
   removeManagedWorktree,
 } from '@goodvibes/vcs-git';
@@ -136,7 +137,7 @@ import { removeUnheldFiles } from './tool-output-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectInstructions } from './project-instructions.ts';
-import { isSameFolder, projectFolderOf, projectOfFolder } from './folder-project-lookup.ts';
+import { isSameFolder, projectFolderOf, projectOfFolder, realFolder } from './folder-project-lookup.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { aboutOwnTools, isForOwnTool, labelOfOwnCall, type UseOwnTool } from './native-tool-server.ts';
 import { asHistory, isWrittenElsewhere } from './unprompted-turns.ts';
@@ -153,6 +154,7 @@ import { noteReadOutside, readableOutputs, workflowSources } from './workflow-so
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
+const SHARES_THE_FOLDER = 'Worktree isolation was requested, but the subagent is sharing the workspace folder:';
 /** A program that starts faster is not worth a line in the chat. */
 const SHOW_START_AFTER_MS = 3_000;
 /** Everything else has its turn between the steps that end a longer reply. */
@@ -604,19 +606,15 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         // When Git can't be asked, making the worktree says why.
         const hasFiles = resolvedRepoRoot !== null
           && await hasFirstCommit(resolvedRepoRoot, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => true);
+        const relSubdir = resolvedRepoRoot === null ? '' : relative(realFolder(resolvedRepoRoot), realFolder(startFolder));
+        const hasSubdir = relSubdir !== '' && !escapesRelative(relSubdir);
         if (resolvedRepoRoot && !hasFiles) {
           // One that nobody asked for shares the folder it is started from, so that the agent finds the files.
           if (req.worktree === true) throw new Error(NEEDS_FIRST_COMMIT);
+        } else if (resolvedRepoRoot && hasSubdir && await isIgnoredFolder(resolvedRepoRoot, relSubdir, { requireOsContainment: () => policy.requiresOsContainment() }).catch(() => false)) {
+          // A project in a folder that the repository around it ignores. A copy would have nothing of it.
+          if (req.worktree === true) worktreeWarning = `${SHARES_THE_FOLDER} the Git repository "${resolvedRepoRoot}" ignores "${startFolder}", so a worktree would have none of its files.`;
         } else if (resolvedRepoRoot) {
-          let canonStartFolder = resolve(startFolder);
-          try { canonStartFolder = realPath(canonStartFolder); } catch { /* ignore */ }
-          let canonRepoRoot = resolve(resolvedRepoRoot);
-          try { canonRepoRoot = realPath(canonRepoRoot); } catch { /* ignore */ }
-          const relSubdir = relative(canonRepoRoot, canonStartFolder);
-          const hasSubdir =
-            relSubdir.length > 0
-            && relSubdir !== '.'
-            && !escapesRelative(relSubdir);
           const slug = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
           const branch = `${COPY_BRANCH}${slug}`;
           const targetPath = join(dataDir, 'worktrees', `subagent-${slug}`);
@@ -642,7 +640,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             // One that nobody asked for shares the folder it is started from then.
           }
         } else if (req.worktree === true) {
-          worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
+          worktreeWarning = `${SHARES_THE_FOLDER} ${whyNoWorktree}`;
         }
       }
 
@@ -1543,7 +1541,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     answersAhead.turns = {
       begin: (turn, one) => answer(answersInCalls.withChosen(turn) ?? turn, { notesOnFiles: 0 }, one),
       hasHooks: () => live.hooksEngine?.hasRules('pre-turn', 'turn', 'pre:turn:start') === true || pluginHost.hasHooks('pre-turn', 'turn'),
-      bookUsage: ({ session, model }, usage) => { bookUsage(daemon, session.id, 'native',model ?? 'native', usage); },
+      bookUsage: ({ session, model }, usage) => { bookUsage(daemon, session.id, 'native', model ?? 'native', usage); },
     };
     /** @param into only as far as its model is asked, and nothing of it is shown or stored */
     const answer = async (ctx: AnsweredTurn, prepared: Prepared, into?: BegunAhead): Promise<void> => {
@@ -2193,6 +2191,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             untold: reopened || driver.id === 'native' ? reopened?.untold
               : sink.newestMessages(ctx.session.id, ({ id }) => id === ctx.userMessageId)
                 .flatMap(({ id, unasked }) => (unasked && !storedMessages.some((m) => m.id === id) ? [id] : [])),
+            begunWith: reopened ? reopened.begunWith : storedMessages.flatMap(({ id, isSummary }) => (isSummary ? [id] : [])),
             isWorkStopped: reopened?.isWorkStopped,
             instructionsHash: (startedSession.hasInstructions ? undefined : reopened?.instructionsHash)
               ?? instructionsHash(liveSec.systemPrompt),

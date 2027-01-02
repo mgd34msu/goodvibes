@@ -799,7 +799,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (sayingItself > 0 || env.event.isOfReply) return;
       writeInline(`\n${ansiWrap(theme.muted, 'This chat went back to an earlier message.')}\n`);
       repaintPromptFn?.();
-    } else if (env.event.type === 'session.noted' &&env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
+    } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
       inlineTurnActive = true;

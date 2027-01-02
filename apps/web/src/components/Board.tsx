@@ -5,6 +5,7 @@ import {
   addBoardCard, deleteBoardCard, editBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone,
   whyNotLoaded, type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
+import { listedProjects } from '@goodvibes/contracts';
 import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, BOARD_WITHOUT_PROJECT, cardTakenLine, heldBackLine, INCOMING_IS_CHECKED, REWORDED_MEANWHILE,
   TEXT_NOT_CHECKED, type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
@@ -99,14 +100,15 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
   const { act: actOnItem, isBusy: isCheckingItem } = useAct(client, onNotify);
 
   const projectNames = useMemo(() => {
-    const names = new Map(state.projects.map(({ id, name: called }) => [id, called]));
-    for (const id of [shownProject, ...(cards ?? []).map(({ projectId }) => projectId)]) {
-      if (id && !names.has(id)) names.set(id, id);
+    const names = new Map(listedProjects(state.projects).map(({ id, name: called }) => [id, called]));
+    for (const id of [shownProject, openProject, ...(cards ?? []).map(({ projectId }) => projectId)]) {
+      const called = state.projects.find((project) => project.id === id)?.name;
+      if (id && !names.has(id) && (called || id !== openProject)) names.set(id, called ?? id);
     }
     return names;
-  }, [cards, state.projects, shownProject]);
+  }, [cards, state.projects, shownProject, openProject]);
   const newIn = shownProject || openProject || BOARD_WITHOUT_PROJECT;
-  const goesTo = shownProject || state.projects.length < 2 ? undefined : projectNames.get(newIn);
+  const goesTo = shownProject || projectNames.size < 2 ? undefined : projectNames.get(newIn);
   const shown = (cards ?? []).filter(({ projectId }) => !shownProject || projectId === shownProject);
   const setRewording = (id: string, to: Rewording | undefined): void => setRewordings((now) => ({ ...now, [id]: to }));
 

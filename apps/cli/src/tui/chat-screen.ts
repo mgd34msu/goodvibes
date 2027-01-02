@@ -14,7 +14,7 @@ import {
   type ChatPlace,
   type LeftWorktree,
 } from '@goodvibes/client-runtime';
-import { shortTitle, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
+import { listedProjects, shortTitle, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { ChatComparison } from './chat-comparison.ts';
 import { showListAgain, type SessionsModal } from './session-list.ts';
@@ -93,7 +93,7 @@ class ChatScreen extends PagesScreen<Page> {
       case 'projects': return {
         title: 'Move It To',
         lines: [{ text: 'It works in the folder of that project from then on.' }],
-        rows: this.client.getState().projects.map((project) => ({
+        rows: listedProjects(this.client.getState().projects, chat.projectId).map((project) => ({
           id: project.id,
           label: sanitizeDisplayText(project.name),
           detail: sanitizeDisplayText(project.path),
@@ -201,7 +201,7 @@ class ChatScreen extends PagesScreen<Page> {
   private moveRows({ projectId }: SessionRecord): readonly Row[] {
     const { projects, rights } = this.client.getState();
     // Only on a connection that may do everything.
-    if (projects.length < 2 || rights !== undefined) return [];
+    if (listedProjects(projects, projectId).length < 2 || rights !== undefined) return [];
     const here = projects.find(({ id }) => id === projectId);
     return [{ id: 'move', label: 'Move it to another project…', right: here && `now in ${sanitizeDisplayText(here.name)}`, run: () => this.open({ at: 'projects' }) }];
   }

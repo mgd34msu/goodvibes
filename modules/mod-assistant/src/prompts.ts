@@ -141,13 +141,17 @@ function whatThereIs({ zone, projects, things, due, open, lastWritten }: LookAt)
 
 const nowLine = ({ now, zone }: LookAt): string => `It is ${clockText(now, zone)} (${zone}).`;
 
-export function lookPrompt(look: LookAt): string {
+/** @param hasBriefing whether the user gets a daily briefing, which tells them what isn't told them now */
+export function lookPrompt(look: LookAt, hasBriefing: boolean): string {
   return [
     `${nowLine(look)} Find out what is behind what stands below, as far as that helps, and do what is yours to do. Then decide:`,
     [
       '- Does the user need to know it from you today? Then write one short message with `assistant_tell`: what it is, what it means for them, and what you have done or propose. Give the number of the thing it is about.',
       '- Is there something to come back to, such as a date, a deadline or an answer that is awaited? Put it on your list with `assistant_keep`.',
-      '- Is it worth neither? Then end without a message. That is the usual case: a message that wasn\'t worth it costs the user more than one that comes with the next briefing.',
+      `- Is it worth neither? Then end without a message. That is the usual case${
+        hasBriefing
+          ? ': a message that wasn\'t worth it costs the user more than one that comes with the next briefing.'
+          : '. But the user gets no daily briefing: what they would miss and you don\'t tell them now, they don\'t hear of at all.'}`,
       '- Has the user been told already? Don\'t tell them again unless something has changed or its day has come near.',
     ].join('\n'),
     ...whatThereIs(look),

@@ -74,7 +74,7 @@ export class ProjectPlaces {
     this.giveBack = () => { unsubscribe(); takeBack(); };
   }
 
-  /** The user names a folder to work in. It is made when it isn't there yet, as one that is missing later counts as moved or renamed. */
+  /** The user attaches a folder to write in. It is made when it isn't there yet, as one that is missing later counts as moved or renamed. */
   add(path: string): void {
     try {
       mkdirSync(placeOf(resolve(path)), { recursive: true });

@@ -372,8 +372,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
-      // The folder of a project there already is can be away for a while, as on a drive.
-      if (!existing && !sink.listProjects().some((project) => project.path === path)) assertProjectFolder(path, p.createFolder === true);
+      // The folder of a project that is only changed, by its id, can be away for a while, as on a drive.
+      const isChanged = p.id !== undefined && sink.listProjects().some((project) => project.path === path);
+      if (!existing && !isChanged) assertProjectFolder(path, p.createFolder === true);
       const { id, name } = existing ?? p;
       const upserted = engine.upsertProject({
         name,
@@ -381,7 +382,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(id !== undefined ? { id } : {}),
       });
       // Starting to work in a folder is not adding it again.
-      if (!p.orProjectAbove) daemon.projectPlaces.add(path);
+      if (!p.orProjectAbove) daemon.projectPlaces.take(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },

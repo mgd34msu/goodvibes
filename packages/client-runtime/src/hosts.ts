@@ -334,23 +334,49 @@ export const HOW_TO_GET_ADDRESS = 'Tailscale Serve or a tunnel gives a computer 
 const LINK_LEADS_HERE = `This link leads to the computer you are on. Enter the address of the other one too, which begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`;
 const isOnThisComputer = (url: string): boolean => isLoopbackHostName(new URL(url).hostname);
 
+/** The saved host that a text for a relay is from, and the key to it. That one is paired already, so no pairing code came with the text. */
+async function hostOfRelayText<Host extends SavedHost>(
+  { readKey }: HostStore<Host>, saved: readonly Host[], text: string,
+): Promise<{ readonly host: Host; readonly key: HostKey }> {
+  const { readRelayCode } = await import('./relay-code-sign-in.ts');
+  const kept = await Promise.all(saved.map(async (host) => {
+    const key = await readKey(host).catch(() => undefined);
+    const relay = key?.relay ? await parseRelayPairingPayload(key.relay).catch(() => undefined) : undefined;
+    return key ? [{ host, key, token: key.token, relay }] : [];
+  }));
+  const reading = readRelayCode(text, kept.flat());
+  if (!reading?.isForPaired) throw new Error('A relay needs a pairing code too. "goodvibes pair" on the other computer shows one.');
+  if (!reading.own) {
+    throw new Error('This text is for a device that is paired already, and this computer isn\'t paired with that one. On the other computer, have it show the code for a new device. A pairing code comes with that.');
+  }
+  return reading.own;
+}
+
 /** Saves a host, and pairs this computer with it when there is a code. Nothing is changed unless all of it works. */
-export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Host>, typed: TypedHost, signal?: AbortSignal): Promise<Host> {
+export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Host>, form: TypedHost, signal?: AbortSignal): Promise<Host> {
   const saved = await store.list();
-  const typedLabel = typed.label.trim();
-  const before = typed.id === undefined ? findHostByName(saved, typedLabel) : saved.find((host) => host.id === typed.id);
-  const inAddress = readPairingCode(typed.url);
-  const inCode = readPairingCode(typed.pairingCode);
+  const named = form.id === undefined ? findHostByName(saved, form.label) : saved.find((host) => host.id === form.id);
+  const inAddress = readPairingCode(form.url);
+  const inCode = readPairingCode(form.pairingCode);
   const code = inCode.code || (inAddress.address ? inAddress.code : '');
 
-  const relayText = typed.relayUrl.replace(/\s+/g, '');
+  const relayText = form.relayUrl.replace(/\s+/g, '');
   const isNewRelay = relayText.startsWith(RELAY_TEXT);
-  if (relayText && !isNewRelay && relayText !== before?.relayUrl) {
+  if (relayText && !isNewRelay && relayText !== named?.relayUrl) {
     throw new Error(`For a relay it needs the text from the other computer that begins with "${RELAY_TEXT}".`);
   }
-  if (isNewRelay && !code) throw new Error('A relay needs a pairing code too. "goodvibes pair" on the other computer shows one.');
   const newRelay = isNewRelay ? await parseRelayPairingPayload(relayText) : undefined;
   const relayUrl = newRelay ? normalizeDaemonWsUrl(newRelay.relayUrl)?.httpBaseUrl : relayText;
+  const own = newRelay && !code ? await hostOfRelayText(store, saved, relayText) : undefined;
+  if (own && named && named.id !== own.host.id) throw new Error(`This text for a relay is from ${quoted(own.host)}, not from ${quoted(named)}.`);
+  const before = own?.host ?? named;
+  let typed = form;
+  if (own && !named) {
+    // It was added once more, and stays as it is in the list but for what was entered.
+    const { label, url, routeTier, isDefault } = typedHostOf(own.host);
+    typed = { ...form, label: form.label.trim() || label, url: form.url.trim() || url, routeTier: form.routeTier ?? routeTier, isDefault: form.isDefault || isDefault };
+  }
+  const typedLabel = typed.label.trim();
   // The text for a relay tells what the computer is called
   const label = typedLabel || newRelay?.label?.trim() || '';
 
@@ -370,9 +396,10 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
     routeTier: ownAddress ? typed.routeTier ?? wayTo(url) : 'relay',
     ...(typed.isDefault ? { isDefault: true } : {}),
   };
-  if (!code) return store.save(host, before);
+  if (!code && !own) return store.save(host, before);
 
   const saveWithKey = await store.openKeys();
+  if (own) return saveWithKey(host, { ...own.key, relay: relayText });
   const oldKey = before && await store.readKey(before).catch(() => undefined);
   const way = isNewRelay ? relayText : isOverRelayOnly(host) ? oldKey?.relay : undefined;
   if (isOverRelayOnly(host) && !way) throw new Error(`For a relay it needs the text from the other computer that begins with "${RELAY_TEXT}".`);

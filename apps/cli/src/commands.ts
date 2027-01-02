@@ -1158,7 +1158,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'work',
       category: 'fleet',
-      summary: 'Work contracts: tasks the agent works on until its criteria are met',
+      summary: 'Work contracts: goals with criteria that the work of each attempt is checked against',
       usage: '/work [list|create <title> :: <goal>]',
       complete: (a) => (a.length <= 1 ? ['list', 'create'] : []),
       async run(args, ctx) {

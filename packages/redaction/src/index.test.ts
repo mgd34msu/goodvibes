@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactForModel, redactLocalText, redactLogText, redactValue, redactValueInSteps, TextCleaner } from './index.ts';
+import {
+  redactExportText, redactForModel, redactLocalText, redactLogText, redactValue, redactValueInSteps, TextCleaner, type ExportRedactionContext,
+} from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1042,15 +1044,23 @@ describe('@goodvibes/redaction tiers', () => {
   test('a text that comes in pieces is cleaned like the whole one wherever it is cut, and only what may be hidden waits', () => {
     const context = { homeDirectory: '/home/alice', userName: 'alice', profileValues: ['Alice Miller', 'alice@example.test', 'Ali', 'Rose'] };
     const text = 'ls /home/alice/work /home/alice.old: Alice Miller, alice and Ali, not Alicia. Rose and ROSE rose early. \u{1F600} Write to alice@example.test. Look in /home/alice. By alice...';
-    const inPieces = (pieces: readonly string[]): string => {
+    const inPieces = (pieces: readonly string[], of: ExportRedactionContext = context): string => {
       const cleaner = new TextCleaner();
-      return pieces.map((piece) => cleaner.next(piece, context)).join('') + cleaner.rest(context);
+      return pieces.map((piece) => cleaner.next(piece, of)).join('') + cleaner.rest(of);
     };
     const whole = redactExportText(text, context);
     expect(whole).toEndWith('Look in /home/[REDACTED]. By [REDACTED]...');
     expect(whole).toContain('[REDACTED_PROFILE] and [REDACTED_PROFILE] rose early.');
     expect(inPieces(text.split(''))).toBe(whole);
     for (let cut = 0; cut <= text.length; cut += 1) expect(inPieces([text.slice(0, cut), text.slice(cut)])).toBe(whole);
+
+    // The name of an account that is an everyday word is hidden only where it is that name.
+    const asUser = { homeDirectory: '/srv/web', userName: 'user' };
+    const ofUser = 'The user asks: -rw-r--r-- 1 user user 12 /home/user/a, user@box:~$ USER=user ~user/b, chown user:user c. Each user of apps/user/index.ts';
+    const shown = redactExportText(ofUser, asUser);
+    expect(shown).toBe('The user asks: -rw-r--r-- 1 [REDACTED] [REDACTED] 12 /home/[REDACTED]/a, [REDACTED]@box:~$ USER=[REDACTED] ~[REDACTED]/b, '
+      + 'chown [REDACTED]:[REDACTED] c. Each user of apps/user/index.ts');
+    for (let cut = 0; cut <= ofUser.length; cut += 1) expect(inPieces([ofUser.slice(0, cut), ofUser.slice(cut)], asUser)).toBe(shown);
 
     const cleaner = new TextCleaner();
     expect(cleaner.next('This is in /home/ali', context)).toBe('This is in ');

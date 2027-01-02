@@ -4,38 +4,10 @@ import type { PatternHeader } from './decision.ts';
 
 export type { PatternHeader } from './decision.ts';
 
-/** The patterns and compounds that issue calls, as the decision log names them. */
-export type PatternName =
-  | 'battery'
-  | 'dispatch'
-  | 'judge'
-  | 'rerank'
-  | 'existence'
-  | 'reply'
-  | 'alignment'
-  | 'fidelity'
-  | 'policy'
-  | 'select'
-  | 'date-parts'
-  | 'count'
-  | 'coarsen'
-  | 'ladder'
-  | 'call'
-  | 'extraction'
-  | 'structure.stitch'
-  | 'structure.classify'
-  | 'rank-recheck.wide'
-  | 'rank-recheck.recheck'
-  | 'hierarchy'
-  | 'composite'
-  | 'fan-out'
-  | 'features'
-  | 'compound-split';
+/** What issues calls, as the decision log names it. */
+export type PatternName = 'battery' | 'rerank' | 'fidelity' | 'select' | 'composite';
 
 export interface CallOptions {
-  readonly beforeAttempt?: () => void;
-  readonly beforeAsyncAttempt?: () => void | Promise<void>;
-  readonly onRetry?: (progress: import('../port/types.ts').JudgmentRetryProgress) => void;
   readonly signal?: AbortSignal;
   /** The decision site, recorded in the decision log. */
   readonly site?: string;
@@ -49,15 +21,14 @@ export interface CallOptions {
 type DecisionIdOf = JudgmentResult<Questions>['decisionId'];
 
 /** The attribution a call carries into the decision log. */
-export function contextFor(header: PatternHeader, pattern: PatternName, options: Pick<CallOptions, 'site' | 'fixture'> & Pick<DecisionContext, 'commitments'> = {}): DecisionContext {
-  const { site, fixture, commitments } = options;
+export function contextFor(header: PatternHeader, pattern: PatternName, options: Pick<CallOptions, 'site' | 'fixture'> = {}): DecisionContext {
+  const { site, fixture } = options;
   return {
     battery: header.name,
     batteryVersion: header.version,
     pattern,
     ...(site === undefined ? {} : { site }),
     ...(fixture === undefined ? {} : { fixture }),
-    ...(commitments === undefined ? {} : { commitments }),
   };
 }
 
@@ -93,7 +64,7 @@ export function askAs<const Q extends Questions>(
   pattern: PatternName,
   state: EntryType,
   questions: Q,
-  options: CallOptions & Pick<DecisionContext, 'commitments'> = {},
+  options: CallOptions = {},
 ): Promise<JudgmentResult<Q>> {
   const request: JudgmentRequest<Q> = {
     state,
@@ -101,9 +72,6 @@ export function askAs<const Q extends Questions>(
     ...sharedContextFor(header, Object.keys(questions)),
     ...(header.model === undefined ? {} : { model: header.model }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
-    ...(options.beforeAttempt === undefined ? {} : { beforeAttempt: options.beforeAttempt }),
-    ...(options.beforeAsyncAttempt === undefined ? {} : { beforeAsyncAttempt: options.beforeAsyncAttempt }),
-    ...(options.onRetry === undefined ? {} : { onRetry: options.onRetry }),
     context: contextFor(header, pattern, options),
   };
   return options.shorter === undefined ? port.ask(request) : askWithinLimits(port, request, options.shorter);

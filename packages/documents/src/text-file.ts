@@ -36,7 +36,7 @@ const waiting: Array<() => void> = [];
 let active = 0;
 /** Files that gave no text, with the reason and the time from which they may be tried again. */
 const failed = new Map<string, { readonly problem: string; readonly until: number }>();
-/** Files whose text was made by a version that wrote reading aids into it or left out what came after its beginning. */
+/** Files whose text was made by a version that wrote the numbers of Excel files without their formats. */
 const outdated = new Set<string>();
 
 function workerFile(): string | URL {
@@ -201,11 +201,11 @@ export async function officeTextFile(path: string, signal?: AbortSignal): Promis
 }
 
 /**
- * Makes the texts of the Office files in this folder anew, once: earlier versions wrote the reading aids of Japanese and
- * Chinese into them, and only the first rows of a large sheet. Who asks for one of them meanwhile gets the new one.
+ * Makes the texts of the Office files in this folder anew, once: earlier versions wrote the numbers of Excel files without
+ * their currency, units and leading zeros. Who asks for one of them meanwhile gets the new one.
  */
 export async function renewOfficeTexts(folder: string): Promise<void> {
-  const done = join(folder, '.texts-without-reading-aids');
+  const done = join(folder, '.texts-with-number-formats');
   if (existsSync(done)) return;
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const names = new Set(readdirSync(folder, { recursive: true, encoding: 'utf8' }));
@@ -213,5 +213,8 @@ export async function renewOfficeTexts(folder: string): Promise<void> {
   for (const file of files) outdated.add(file);
   for (const file of files) await officeTextFile(file);
   // What was only too slow just now is tried again after the next start.
-  if (files.every((file) => (failed.get(file)?.until ?? Infinity) === Infinity)) await writeFile(done, '', { mode: 0o600 });
+  if (files.some((file) => (failed.get(file)?.until ?? Infinity) !== Infinity)) return;
+  await writeFile(done, '', { mode: 0o600 });
+  // Says the same of an older version.
+  await rm(join(folder, '.texts-without-reading-aids'), { force: true });
 }

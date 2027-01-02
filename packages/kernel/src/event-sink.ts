@@ -2858,8 +2858,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.commitRaw(
       [
         ...(project ? [{ event: { type: 'project.upserted' as const, project } }] : []),
-        // The reply that started an agent names it already.
-        ...sessions.map(({ session }) => ({ event: { type: 'session.created' as const, session }, sessionId: session.id })),
+        // The reply that started an agent names it already, so only its record says what it is.
+        ...sessions.map(({ session, isAgent }) => ({
+          event: { type: 'session.created' as const, session: isAgent ? { ...session, agent: true as const } : session },
+          sessionId: session.id,
+        })),
         ...events,
       ],
       [],

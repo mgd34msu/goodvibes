@@ -12,7 +12,6 @@ export type {
   ContractStatus,
   ContractTaskRecord,
   ContractTaskStatus,
-  ContractVerificationSnapshot,
   ContractWorktreeDiff,
   ContractWorktreeInfo,
   ContractWorktreeMergeResult,
@@ -21,8 +20,6 @@ export type {
   LongText,
   PickWinnerResult,
   StructuredCriterion,
-  VerifyAttemptOptions,
-  VerifyAttemptResult,
   WorkContractRecord,
 } from './types.ts';
 export type { RefusedResult } from './refusal.ts';

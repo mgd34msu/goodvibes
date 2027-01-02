@@ -71,7 +71,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { readTypedFile } from './file-path-input.ts';
 
 type Page =
-  | { readonly at: 'month' | 'calendars' | 'kind' | 'new-feed' }
+  | { readonly at: 'month' | 'calendars' | 'kind' | 'new-feed' | 'import' }
   | { readonly at: 'event' | 'delete'; readonly event: CalendarEvent }
   /** Without an event a new one. */
   | { readonly at: 'form'; readonly event?: CalendarEvent | undefined }
@@ -103,6 +103,7 @@ const MODULE = 'mod-calendar';
 /** An event that is told of is in this month or in one of the next. */
 const MONTHS_LOOKED_THROUGH = 3;
 const NEW_FEED = { label: '', url: '' };
+const NO_FILE = { path: '', name: '' };
 const PROVIDERS = Object.keys(CALENDAR_PROVIDERS) as ReadonlyArray<CalendarAccount['provider']>;
 
 const MONTH = monthFormat({ month: 'long', year: 'numeric' });
@@ -171,6 +172,8 @@ class CalendarScreen extends PagesScreen<Page> {
   private answeredWhole: string | undefined;
   private account: CalendarAccountDraft = EMPTY_CALENDAR_ACCOUNT;
   private feed = NEW_FEED;
+  /** The file that is about to be imported. */
+  private file = NO_FILE;
 
   private readonly saving: Saving;
 
@@ -396,9 +399,15 @@ class CalendarScreen extends PagesScreen<Page> {
     return this.typedAddress || answeringAddress(event, this.calendars?.accounts ?? [], this.owner.email);
   }
 
-  private importFile(path: string): void {
-    this.screen.editor = undefined;
-    this.change('Importing', async () => importIcs(this.client, (await readTypedFile(path)).trim(), undefined));
+  private importFile(): void {
+    const { file } = this;
+    const back = this.backFromHere();
+    this.change('Importing', async () => {
+      const said = await importIcs(this.client, (await readTypedFile(file.path)).trim(), file.name || undefined);
+      back();
+      if (this.file === file) this.file = NO_FILE;
+      return said;
+    });
   }
 
   redraw(): void {
@@ -427,11 +436,13 @@ class CalendarScreen extends PagesScreen<Page> {
   protected override isFilledIn(page: Page): boolean {
     if (page.at === 'account-form') return !Bun.deepEquals({ ...this.account, provider: '' }, { ...accountStart(page.again), provider: '' });
     if (page.at === 'new-feed') return `${this.feed.label}${this.feed.url}` !== '';
+    if (page.at === 'import') return `${this.file.path}${this.file.name}` !== '';
     return page.at === 'form' && page.event !== undefined && !Bun.deepEquals(eventDraft(page.event), this.draft);
   }
 
   protected override drop(page: Page): void {
     if (page.at === 'new-feed') this.feed = NEW_FEED;
+    if (page.at === 'import') this.file = NO_FILE;
   }
 
   protected view(page: Page): View {
@@ -444,6 +455,7 @@ class CalendarScreen extends PagesScreen<Page> {
       case 'account-form': return this.accountFormView(page.again);
       case 'kind': return this.kindView();
       case 'new-feed': return this.newFeedView();
+      case 'import': return this.importView();
       case 'account': return this.accountView(this.calendars?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
       case 'remove': return this.removeView(page.account);
       case 'settings': return this.settingsView(this.calendars?.withoutAccount.find(({ provider }) => provider === page.calendar.provider) ?? page.calendar);
@@ -482,11 +494,7 @@ class CalendarScreen extends PagesScreen<Page> {
         ...(isThisMonth ? [] : [{ id: 'today', label: 'Back to this month', run: () => this.goTo(thisMonth()) }]),
         ...days,
         { id: 'calendars', heading: 'More', label: 'Other calendars and feeds', ...this.calendarsStanding(), run: () => this.open({ at: 'calendars' }) },
-        {
-          id: 'import',
-          label: 'Import a calendar file',
-          run: () => this.edit({ label: 'Path of the .ics file', enter: 'import', before: '', save: (_, path) => this.importFile(path) }),
-        },
+        { id: 'import', label: 'Import a calendar file', run: () => this.open({ at: 'import' }) },
         file?.isReading
           ? { id: 'stop-export', label: CALENDAR_FILE.stop, decides: true, run: file.stop }
           : { id: 'export', label: 'Save all events as a calendar file', run: () => this.saveAll() },
@@ -844,6 +852,22 @@ class CalendarScreen extends PagesScreen<Page> {
           this.back();
         },
       })),
+    };
+  }
+
+  private importView(): View {
+    const { file } = this;
+    return {
+      title: 'Import a calendar file',
+      lines: [],
+      rows: [
+        this.field({ id: 'path', label: 'Path of the .ics file', value: file.path }, (path) => { this.file = { ...file, path: path.trim() }; }),
+        this.field(
+          { id: 'name', label: 'Calendar name', value: file.name, help: 'Shown at the events of this file, so that you can tell them from others.', whenEmpty: 'if you like' },
+          (name) => { this.file = { ...file, name: name.trim() }; },
+        ),
+        ...(file.path ? [{ id: 'import', label: 'Import it', decides: true, run: () => this.importFile() }] : []),
+      ],
     };
   }
 

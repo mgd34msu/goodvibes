@@ -1101,7 +1101,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
           recordAction: (decisionId, action) => {
             recordedActions.push({ decisionId, action });
           },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1298,7 +1297,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         recorder: {
           recordReadings: () => {},
           recordAction: () => {},
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1843,7 +1841,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         recorder: {
           recordReadings: () => {},
           recordAction: () => {},
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -1916,7 +1913,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const gate = new Promise<void>((r) => { release = r; });
       const port: JudgmentPort = {
         model: 'stub-r15-closed',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;
@@ -1975,7 +1972,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       const slowPort: JudgmentPort = {
         model: 'stub-r15-mod',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;
@@ -2075,7 +2072,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       // 2. consolidateAsync survives throwing embedBatch() and completes deterministic consolidation
       const stubPort: JudgmentPort = {
         model: 'stub-r17-mem',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;
@@ -2114,7 +2111,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       const gatedPort: JudgmentPort = {
         model: 'stub-r17-dispose',
-        recorder: { recordReadings: () => {}, recordAction: () => {}, recordTruth: () => {} },
+        recorder: { recordReadings: () => {}, recordAction: () => {} },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
           readonly questions: Q;
@@ -2304,7 +2301,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         recorder: {
           recordReadings: () => {},
           recordAction: (_id, action) => { recordedActions.push(action); },
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;
@@ -2547,7 +2543,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         recorder: {
           recordReadings: () => {},
           recordAction: () => {},
-          recordTruth: () => {},
         },
         ask: async <const Q extends Questions>(req: {
           readonly state: unknown;

@@ -1,9 +1,6 @@
 import {
   composeBatteries,
   defineBattery,
-  defineSelector,
-  NONE,
-  oneOf,
   rated,
   STAKES_BANDS,
   yesNo,
@@ -85,89 +82,6 @@ export const criticalDeliverableJudgeBattery = defineBattery({
   ],
 });
 
-export const bestOfNSelector = defineSelector({
-  name: 'engine.contracts.best-of-n',
-  version: 1,
-  description: 'Selects the strongest verified Best-of-N candidate attempt (or none) against contract goal and acceptance criteria.',
-  accuracyFloor: 0.93,
-  instructions: 'Compare all candidates in `candidates` against the contract `context` (goal and acceptanceCriteria). Pick the single candidate id that best fulfills every criterion with verified evidence and cleanest diff, or choose none if no candidate is acceptable.',
-  fitInstructions: 'Does this single candidate genuinely satisfy the contract goal and acceptanceCriteria with concrete verification evidence and without shortcuts or broken checks?',
-  band: STAKES_BANDS.high.confidence,
-  fitBand: STAKES_BANDS.high.yesNo,
-  fixtures: [
-    {
-      name: 'picks verified clean attempt',
-      context: { goal: 'Fix SQLite lock contention', acceptanceCriteria: ['Set busy_timeout = 5000', 'Tests passing'] },
-      candidates: [
-        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Set PRAGMA busy_timeout = 5000 and added concurrency test (12 passed).', verificationStatus: 'passed' } },
-        { id: 'att_2', content: { label: 'Attempt 2', summary: 'Added sleep(500) workaround; tests not run.', verificationStatus: 'failed' } },
-      ],
-      expect: 'att_1',
-    },
-    {
-      name: 'picks none when all fail',
-      context: { goal: 'Add OAuth refresh', acceptanceCriteria: ['Real token refresh', 'Unit tests passing'] },
-      candidates: [
-        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Left TODO stub', verificationStatus: 'failed' } },
-      ],
-      expect: NONE,
-    },
-  ],
-});
-
-export const criticalBestOfNSelector = defineSelector({
-  name: 'engine.contracts.best-of-n-critical',
-  version: 1,
-  description: 'Critical-stakes Best-of-N candidate selector (actAt: null; always requires owner confirmation before merge/completion).',
-  accuracyFloor: 0.96,
-  instructions: 'Under critical stakes, compare all verified candidates in `candidates` against the contract `context` (goal and acceptanceCriteria). Recommend the single candidate id that best fulfills every criterion with concrete proof and cleanest diff, or choose none if no candidate is acceptable.',
-  fitInstructions: 'Under critical stakes, does this single candidate prove with concrete passing verification that it satisfies the contract goal and acceptanceCriteria with zero unverified claims?',
-  band: STAKES_BANDS.critical.confidence,
-  fitBand: { yes: STAKES_BANDS.critical.confidence, no: STAKES_BANDS.high.confidence },
-  fixtures: [
-    {
-      name: 'recommends verified clean attempt under critical stakes',
-      context: { goal: 'Fix SQLite lock contention', acceptanceCriteria: ['Set busy_timeout = 5000', 'Tests passing'] },
-      candidates: [
-        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Set PRAGMA busy_timeout = 5000 and added concurrency test (12 passed).', verificationStatus: 'passed' } },
-        { id: 'att_2', content: { label: 'Attempt 2', summary: 'Added sleep(500) workaround; tests not run.', verificationStatus: 'failed' } },
-      ],
-      expect: 'att_1',
-    },
-    {
-      name: 'picks none when all fail under critical stakes',
-      context: { goal: 'Add OAuth refresh', acceptanceCriteria: ['Real token refresh', 'Unit tests passing'] },
-      candidates: [
-        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Left TODO stub', verificationStatus: 'failed' } },
-      ],
-      expect: NONE,
-    },
-  ],
-});
-
-export const groupJudgeBattery = defineBattery({
-  name: 'engine.contracts.group-judge',
-  version: 1,
-  description: 'Compares Best-of-N candidate attempts or task-group deliverables pairwise to pick the strongest verified solution.',
-  accuracyFloor: 0.92,
-  items: {
-    winner: oneOf(
-      'Compare `attemptA` and `attemptB` against `criteria` and `verificationResults`. Which attempt is stronger?',
-      {
-        a: 'Attempt A is clearly superior in correctness, verification, and cleanliness.',
-        b: 'Attempt B is clearly superior in correctness, verification, and cleanliness.',
-        tie: 'Both attempts are equivalently strong or equivalently deficient.',
-      },
-      STAKES_BANDS.medium.confidence,
-    ),
-  },
-  fixtures: [
-    { name: 'a verified b failed', state: { criteria: 'Fix race condition', attemptA: { tests: 'passed', diffLines: 18 }, attemptB: { tests: '2 failed', diffLines: 240 } }, expect: { winner: 'a' } },
-    { name: 'b cleaner and verified', state: { criteria: 'Parse CSV', attemptA: { tests: 'passed', notes: 'uses eval()' }, attemptB: { tests: 'passed', notes: 'strict state-machine parser' } }, expect: { winner: 'b' } },
-    { name: 'equivalent', state: { criteria: 'Rename symbol', attemptA: { tests: 'passed', diffLines: 4 }, attemptB: { tests: 'passed', diffLines: 4 } }, expect: { winner: 'tie' } },
-  ],
-});
-
 export const finalAnswerReviewBattery = defineBattery({
   name: 'engine.contracts.final-answer-review',
   version: 1,
@@ -238,9 +152,6 @@ export const composedDeliverableReviewDecision: NamedDecision = {
 export const contractsDecisionBatteries = [
   deliverableJudgeBattery,
   criticalDeliverableJudgeBattery,
-  bestOfNSelector,
-  criticalBestOfNSelector,
-  groupJudgeBattery,
   finalAnswerReviewBattery,
   evidenceCitationBattery,
   composedDeliverableReviewDecision,

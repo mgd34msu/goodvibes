@@ -106,12 +106,6 @@ export interface SystemOneResult<Q extends Questions> {
   readonly usage: Usage;
 }
 
-export interface ModelCard {
-  readonly name: string;
-  readonly description: string;
-  readonly release_date: string;
-}
-
 export interface SystemOneRequest<Q extends Questions = Questions> {
   state: EntryType;
   questions: Q;

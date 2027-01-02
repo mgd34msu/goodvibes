@@ -56,7 +56,7 @@ describe('mod-owner-profile', () => {
     db.close();
   });
 
-  test('6//P3: refuses open-disclosure override on addresses, wires batteries, and masks closed notes on export', async () => {
+  test('an address is told only when that was chosen, and is hidden in exports either way, as closed notes are', async () => {
     const db = new Database(':memory:');
     let calls = 0;
     const fakePort = {
@@ -68,14 +68,14 @@ describe('mod-owner-profile', () => {
     const store = new OwnerProfileStore(db, { judgmentPort: () => fakePort as never });
     store.update({ displayName: 'Jordan Dev', email: 'jordan@example.test', phone: '+1-555-0199', aliases: ['Jordy'] });
 
-    // P1-6 #1: Passing disclosure: 'open' CANNOT override closed disclosure on postal addresses or `addresses` section
-    const forcedAddr1 = store.addNote({ section: 'general', text: '1600 Amphitheatre Parkway, Mountain View', disclosure: 'open' });
-    expect(forcedAddr1.disclosure).toBe('closed');
-    const forcedAddr2 = store.addNote({ section: 'addresses', text: 'PO Box 999, Austin TX', disclosure: 'open' });
-    expect(forcedAddr2.disclosure).toBe('closed');
+    const chosen = await store.addNoteClassified({ section: 'general', text: '1600 Amphitheatre Parkway, Mountain View', disclosure: 'open' });
+    expect(chosen.disclosure).toBe('open');
+    const unchosen = await store.addNoteClassified({ section: 'addresses', text: 'PO Box 999, Austin TX' });
+    expect(unchosen.disclosure).toBe('closed');
+    expect(calls).toBe(0);
 
-    // The decision model is asked once for a note, and what it takes for an address is not told
-    const classified = await store.addNoteClassified({ section: 'general', text: 'Apartment 4B near Central Station', disclosure: 'open' });
+    // The decision model is asked once, and only about a note for which it matters
+    const classified = await store.addNoteClassified({ section: 'preferences', text: 'Apartment 4B near Central Station' });
     expect(calls).toBe(1);
     expect(classified.disclosure).toBe('closed');
     expect(classified.classification?.isPostalAddress).toBe(true);
@@ -83,6 +83,7 @@ describe('mod-owner-profile', () => {
     // P3-2: exportMaskValues includes closed notes and anonymizeForExport scrubs them
     const masks = store.exportMaskValues();
     expect(masks).toContain('PO Box 999, Austin TX');
+    expect(masks).toContain('1600 Amphitheatre Parkway, Mountain View');
     expect(masks).toContain('Jordan Dev');
     const anon = store.anonymizeForExport('Send package for Jordan Dev to PO Box 999, Austin TX');
     expect(anon).not.toContain('PO Box 999, Austin TX');
@@ -115,7 +116,7 @@ describe('mod-owner-profile', () => {
       await mod.setup(mockCtx);
 
       storeRef!.update({ displayName: 'Jordan Dev', email: 'jordan@example.test', phone: '+1-555-0199' });
-      const closedNote = storeRef!.addNote({ section: 'general', text: '123 Main St, Austin TX', disclosure: 'open' });
+      const closedNote = storeRef!.addNote({ section: 'preferences', text: '123 Main St, Austin TX' });
       expect(closedNote.disclosure).toBe('closed');
 
       // Non-address notes with numbers + words ending in "st" or starting with "dr" MUST stay open in open-default `preferences` section!
@@ -178,7 +179,7 @@ describe('mod-owner-profile', () => {
       expect(seenPrompts.length).toBe(0);
 
       const text = `Prefers Rust; the router password=${['Zq', 'pass', '1', 'wort'].join('')}`;
-      const note = await store.addNoteClassified({ section: 'work', text, sessionId: 'sess-clean-r4' });
+      const note = await store.addNoteClassified({ section: 'preferences', text, sessionId: 'sess-clean-r4' });
       expect(note.text).toBe(text);
       expect(seenPrompts.length).toBe(1);
     } finally {
@@ -299,7 +300,7 @@ describe('mod-owner-profile', () => {
     }
   });
 
-  test('an address in a note is never told, and the decision model settles what is one', async () => {
+  test('an address in a note about what the person likes is not told by itself, and the decision model settles what is one', async () => {
     const db = new Database(':memory:');
     try {
       let isAddress = 0.5;
@@ -307,21 +308,19 @@ describe('mod-owner-profile', () => {
         ask: async () => ({ answers: { is_postal_address: { type: 'noul', noul: isAddress } }, recordAction: () => {} }),
       };
       const store = new OwnerProfileStore(db, { judgmentPort: () => mockPort as never });
-      const alwaysTold = async (text: string, section: 'general' | 'addresses' = 'general'): Promise<string> =>
-        (await store.addNoteClassified({ section, text, disclosure: 'open' })).disclosure;
+      const told = async (text: string): Promise<string> => (await store.addNoteClassified({ section: 'preferences', text })).disclosure;
 
       // Not sure, so neither is told
-      expect(await alwaysTold('Ship packages to 742 Evergreen Terrace, Springfield')).toBe('closed');
-      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      expect(await told('Ship packages to 742 Evergreen Terrace, Springfield')).toBe('closed');
+      expect(await told('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
       isAddress = 0.99;
-      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      expect(await told('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
       isAddress = 0.01;
-      expect(await alwaysTold('I saw 2 Sesame Street shows')).toBe('open');
-      expect(await alwaysTold('The blue house by the lake', 'addresses')).toBe('closed');
+      expect(await told('I saw 2 Sesame Street shows')).toBe('open');
 
       // Without a decision model
       const alone = new OwnerProfileStore(db);
-      const aloneTold = (text: string): string => alone.addNote({ section: 'general', text, disclosure: 'open' }).disclosure;
+      const aloneTold = (text: string): string => alone.addNote({ section: 'preferences', text }).disclosure;
       for (const text of [
         'Ship packages to 742 Evergreen Terrace, Springfield', 'i live at 5 maple drive in austin', '12 rue de Rivoli, Paris', 'Via Roma 12, Milano', 'Flat 2, SW1A 2AA',
       ]) expect([text, aloneTold(text)]).toEqual([text, 'closed']);

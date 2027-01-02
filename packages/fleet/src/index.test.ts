@@ -7,7 +7,7 @@ import {
 } from './index.ts';
 
 describe('fleet', () => {
-  test('hides always-on background services by default while showing active subagents & open harnesses', () => {
+  test('hides always-on background services by default while showing active subagents & open harnesses', async () => {
     const sink = new EventSink(':memory:');
     try {
       const fleet = new FleetCoordinator(sink);
@@ -23,7 +23,7 @@ describe('fleet', () => {
       // Opt-in toggle reveals background platform services
       expect(fleet.listNodes(true).length).toBe(3);
 
-      const stopped = fleet.stopNode(active.id);
+      const stopped = await fleet.stopNodeAsync(active.id);
       expect(stopped?.status).toBe('done');
       expect(fleet.getProcessNode(active.id)?.state).toBe('interrupted');
     } finally {
@@ -31,7 +31,7 @@ describe('fleet', () => {
     }
   });
 
-  test('supports pause/resume/steer/interrupt/kill verbs, ProcessCapabilities, and records controlFailure without falsely marking done', () => {
+  test('supports pause/resume/steer/interrupt/kill verbs, ProcessCapabilities, and records controlFailure without falsely marking done', async () => {
     const sink = new EventSink(':memory:');
     try {
       let shouldFailStop = true;
@@ -59,7 +59,7 @@ describe('fleet', () => {
       });
 
       // Failing interrupt MUST NOT mark node done; must surface controlFailure
-      expect(() => fleet.stopNode(sub.id)).toThrow(/worker IPC unreachable/);
+      expect(() => fleet.interruptNode(sub.id)).toThrow(/worker IPC unreachable/);
       const afterFail = fleet.getProcessNode(sub.id)!;
       expect(afterFail.status).toBe('running');
       expect(afterFail.state).toBe('running');
@@ -78,7 +78,7 @@ describe('fleet', () => {
       expect(resumed).toEqual([sub.id]);
 
       // Steer succeeds on conversational subagent
-      fleet.steerNode(sub.id, 'Focus on tests first');
+      await fleet.steerNodeAsync(sub.id, 'Focus on tests first');
       expect(steered).toEqual(['Focus on tests first']);
       expect(fleet.getProcessNode(sub.id)?.activity?.text).toContain('Focus on tests first');
 
@@ -665,7 +665,6 @@ describe('fleet', () => {
         // Existing sibling subagent bound to killed S1 immediately becomes non-steerable
         expect(fleet.getProcessNode(sub.id)?.capabilities.steerable).toBe(false);
         await expect(fleet.steerNodeAsync(sub.id, 'bypass')).rejects.toThrow(/has ended already|takes no messages/);
-        expect(() => fleet.steerNode(sub.id, 'bypass')).toThrow(/has ended already|takes no messages/);
         expect(steerCalls).toBe(0);
 
         // setAttention on already-terminal killed/done nodes MUST NOT stamp needsAttention

@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver, DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
 import { RemoteAccessService } from '@goodvibes/mod-remote-access';
-import { runContained } from '@goodvibes/sandbox';
-import { createWorktree } from '@goodvibes/vcs-git';
 import { LOCAL_EMBEDDINGS_KEY_BINDING_SETTING } from './auth-principals.ts';
 import { startDaemon } from './server.ts';
 
@@ -817,98 +815,6 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       expect(daemon.engine.policy.listRules().some((r) => r.toolName === 'exec' && r.action === 'deny')).toBe(true);
       expect(daemon.sink.getSetting('permissions.mode', '')).toBe('plan');
       expect(daemon.sink.getAutonomyLevel()).toBe('off');
-    } finally {
-      await daemon.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('H12: contract worktree provisioner rejects dirty worktree verification and rejects post-verification HEAD drift before merge', async () => {
-    const dir = makeTempDir('gv-c10-h12-');
-    const repo = join(dir, 'repo');
-    mkdirSync(repo, { recursive: true });
-    const gitExec = async (cwd: string, args: string[]): Promise<string> => {
-      const res = await runContained(['git', ...args], {
-        cwd,
-        workspaceRoot: cwd,
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Test',
-          GIT_AUTHOR_EMAIL: 'test@example.test',
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.test',
-        },
-      });
-      if (res.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
-      return res.stdout.trim();
-    };
-    await gitExec(repo, ['init', '-b', 'main']);
-    writeFileSync(join(repo, 'README.md'), 'initial\n');
-    await gitExec(repo, ['add', 'README.md']);
-    await gitExec(repo, ['commit', '-m', 'init']);
-
-    const daemon = await startDaemon({ port: 0, dataDir: join(dir, 'data'), writeDiscoveryFile: false, managedPolicy: null });
-    try {
-      const proj = daemon.engine.upsertProject({ name: 'repo', path: repo });
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-contracts', enabled: true })).ok).toBe(true);
-
-      const created = await callRpc<{ id: string }>(daemon.url, daemon.token, 'contracts.create', {
-        projectId: proj.id,
-        title: 'H12 Contract',
-        goal: 'Create verified artifact',
-        criteria: ['artifact exists'],
-        expectedArtifacts: ['out.txt'],
-      });
-      expect(created.ok).toBe(true);
-      const contractId = created.result!.id;
-
-      const wtPath = join(dir, 'data', 'worktrees', 'h12-wt-1');
-      const wt = await createWorktree({ repoRoot: repo, branchName: 'gv/contract-h12-att1', worktreePath: wtPath });
-
-      const added = await callRpc<{ id: string }>(daemon.url, daemon.token, 'contracts.attempts.add', {
-        contractId,
-        label: 'Attempt 1',
-        driverId: 'native',
-        worktreePath: wt.path,
-        branchName: wt.branch,
-        summary: 'Candidate attempt 1 summary',
-      });
-      expect(added.ok).toBe(true);
-      const attemptId = added.result!.id;
-
-      // 1. Write uncommitted `out.txt` in worktree -> verifyAttempt MUST FAIL because worktree is dirty (clean === false)
-      writeFileSync(join(wt.path, 'out.txt'), 'uncommitted artifact\n');
-      const dirtyVerify = await callRpc(daemon.url, daemon.token, 'contracts.verifyAttempt', {
-        attemptId,
-        touchedPaths: ['out.txt'],
-      });
-      expect(dirtyVerify.ok).toBe(false);
-
-      // 2. Commit `out.txt` cleanly -> verifyAttempt MUST PASS and pin `verifiedHeadSha`
-      await gitExec(wt.path, ['add', 'out.txt']);
-      await gitExec(wt.path, ['commit', '-m', 'add verified artifact']);
-      const cleanVerify = await callRpc<{ verificationStatus: string }>(daemon.url, daemon.token, 'contracts.verifyAttempt', {
-        attemptId,
-        touchedPaths: ['out.txt'],
-      });
-      expect(cleanVerify.ok).toBe(true);
-      expect(cleanVerify.result?.verificationStatus).toBe('passed');
-
-      // 3. Post-verification TOCTOU: commit an unverified malicious change onto the branch tip
-      writeFileSync(join(wt.path, 'out.txt'), 'unverified post-verification tampering\n');
-      await gitExec(wt.path, ['add', 'out.txt']);
-      await gitExec(wt.path, ['commit', '-m', 'tamper after verification']);
-
-      // 4. `contracts.pickWinner` with merge MUST refuse because branch tip no longer matches `verifiedHeadSha`
-      const pickRes = await callRpc<{ ok: boolean; error?: string }>(daemon.url, daemon.token, 'contracts.pickWinner', {
-        contractId,
-        attemptId,
-        merge: true,
-      });
-      expect(pickRes.ok === false || pickRes.result?.ok === false).toBe(true);
-      // Confirm tampered file was NEVER merged into main repo
-      const mainFiles = await gitExec(repo, ['ls-files']);
-      expect(mainFiles).not.toContain('out.txt');
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

@@ -434,7 +434,6 @@ export function createDefaultOptInCatalog(deps: {
   readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
-  readonly hasDecisionId?: ((id: string) => boolean) | undefined;
   readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
   readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
@@ -1946,7 +1945,6 @@ export function createDefaultOptInCatalog(deps: {
         requireOsContainment: deps.requireOsContainment,
         judgmentPort: deps.judgmentPort,
         whyModelFails: deps.whyModelFails,
-        hasDecisionId: deps.hasDecisionId,
         isNonOwnerSession: deps.isNonOwnerSession,
         getSessionProjectId: deps.getSessionProjectId,
         exposure: deps.exposure,

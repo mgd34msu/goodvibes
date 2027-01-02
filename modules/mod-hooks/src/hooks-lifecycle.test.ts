@@ -29,7 +29,7 @@ describe('mod-hooks', () => {
       message: 'Confirm network call',
       priority: 10,
     });
-    const askRes = engine.dispatch('pre-tool', 'web_fetch', { effectClass: 'network' });
+    const askRes = await engine.dispatchAsync('pre-tool', 'web_fetch', { effectClass: 'network' });
     expect(askRes.allowed).toBe(false);
     expect(askRes.decision).toBe('ask');
 
@@ -42,7 +42,7 @@ describe('mod-hooks', () => {
       message: 'Check branch before pushing',
       priority: 20,
     });
-    const pathRes = engine.dispatch('pre-tool', 'exec', { eventPath: 'pre:git:push-force' });
+    const pathRes = await engine.dispatchAsync('pre-tool', 'exec', { eventPath: 'pre:git:push-force' });
     expect(pathRes.allowed).toBe(true);
     expect(pathRes.warnings.length).toBe(1);
 
@@ -73,7 +73,7 @@ describe('mod-hooks', () => {
     db.close();
   });
 
-  test('7//P3: command runner, prompt runner (act/abstain/no-port), caught HTTP/command errors, and hooks.dispatch RPC async execution', async () => {
+  test('7//P3: command runner, prompt runner (act/abstain/no-port), and caught HTTP/command errors', async () => {
     const db = new Database(':memory:');
     try {
       // 1. Command runner: rich JSON allow + updatedInput + additionalContext, ask, neverRun block, and bad-cwd fail-closed trace
@@ -241,23 +241,6 @@ describe('mod-hooks', () => {
       const hitRes = await promptEngine.dispatchAsync('pre-tool', 'sql_exec', { summary: 'DROP TABLE prod' });
       expect(hitRes.allowed).toBe(false);
       expect(hitRes.deniedBy).toBe('prompt-guard');
-
-      // 4. hooks.dispatch RPC runs dispatchAsync (including command/prompt runners, NOT sync-only!)
-      const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-      const mod = createHooksModule(promptEngine);
-      const mockCtx: ModuleContext = {
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'fleet.removed', nodeId: 'n' } }),
-      };
-      await mod.setup(mockCtx);
-      const rpcRes = (await rpcs.get('hooks.dispatch')!({
-        stage: 'pre-tool',
-        toolName: 'sql_exec',
-        summary: 'DROP TABLE prod',
-      })) as { allowed: boolean; deniedBy?: string };
-      expect(rpcRes.allowed).toBe(false);
-      expect(rpcRes.deniedBy).toBe('prompt-guard');
     } finally {
       db.close();
     }
@@ -373,7 +356,6 @@ describe('mod-hooks', () => {
       expect(riskByMethod.get('hooks.remove')).toBe('admin');
       expect(riskByMethod.get('hooks.list')).toBe('admin');
       expect(riskByMethod.get('hooks.traces')).toBe('admin');
-      expect(riskByMethod.get('hooks.dispatch')).toBe('admin');
       await mod.dispose?.();
     } finally {
       db.close();
@@ -1256,23 +1238,23 @@ describe('mod-hooks', () => {
     const db = new Database(':memory:');
     try {
       const eng = new HookChainEngine(db);
-      // Sync dispatch(): priority-10 ask followed by priority-50 allow and priority-100 deny -> deny wins
+      // priority-10 ask followed by priority-50 allow and priority-100 deny -> deny wins
       eng.register({ name: 'ask-all', stage: 'pre-tool', toolPattern: '*', action: 'ask', message: 'Confirm?', priority: 10 });
       eng.register({ name: 'allow-read', stage: 'pre-tool', toolPattern: 'read', action: 'allow', message: 'Read ok', priority: 50 });
       eng.register({ name: 'deny-exec', stage: 'pre-tool', toolPattern: 'exec', action: 'deny', message: 'Exec forbidden', priority: 100 });
 
-      const syncDeny = eng.dispatch('pre-tool', 'exec');
-      expect(syncDeny.allowed).toBe(false);
-      expect(syncDeny.decision).toBe('deny');
-      expect(syncDeny.deniedBy).toBe('deny-exec');
+      const denied = await eng.dispatchAsync('pre-tool', 'exec');
+      expect(denied.allowed).toBe(false);
+      expect(denied.decision).toBe('deny');
+      expect(denied.deniedBy).toBe('deny-exec');
 
-      // Later allow rule MUST NOT clear an earlier pendingAsk
-      const syncStillAsk = eng.dispatch('pre-tool', 'read');
-      expect(syncStillAsk.allowed).toBe(false);
-      expect(syncStillAsk.decision).toBe('ask');
-      expect(syncStillAsk.deniedBy).toBe('ask-all');
+      // Later allow rule MUST NOT clear an earlier ask
+      const stillAsks = await eng.dispatchAsync('pre-tool', 'read');
+      expect(stillAsks.allowed).toBe(false);
+      expect(stillAsks.decision).toBe('ask');
+      expect(stillAsks.deniedBy).toBe('ask-all');
 
-      // Async dispatchAsync(): command ask + updatedInput followed by HTTP deny -> deny wins; without deny -> ask preserves chained updatedInput
+      // Command ask + updatedInput followed by HTTP deny -> deny wins; without deny -> ask preserves chained updatedInput
       const engAsync = new HookChainEngine();
       engAsync.register({
         name: 'cmd-rewrite-and-ask',

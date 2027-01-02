@@ -82,8 +82,9 @@ const KIND_WORDS: Readonly<Partial<Record<string, string>>> = {
   admin: 'settings',
 };
 
-/** What kind of thing is asked about. */
-export const approvalKind = (record: Pick<ApprovalRecord, 'riskClass'>): string => KIND_WORDS[record.riskClass] ?? record.riskClass;
+/** What kind of thing is asked about. A hook that asks before a reply asks about the message. */
+export const approvalKind = (record: Pick<ApprovalRecord, 'riskClass' | 'toolName'>): string =>
+  (record.toolName === 'message' ? 'before a reply' : KIND_WORDS[record.riskClass] ?? record.riskClass);
 
 /** What was applied, as `approval.resolve` reports it; an older daemon reports no scope. */
 export function approvedText(scope: ApprovalScope | undefined, isOfOther = false, isOnline = false): string {

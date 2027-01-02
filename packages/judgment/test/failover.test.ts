@@ -33,20 +33,19 @@ describe('finite configured decision model failover', () => {
     expect(result.lineage?.attempts.map((a) => [a.endpointIndex, a.outcome, a.requestId])).toEqual([[0, 'unavailable', 'req-1'], [1, 'answered', 'req-2']]);
     expect(log.query()).toHaveLength(1);
     expect(log.query()[0]?.lineage).toEqual(result.lineage);
-    expect(port.health?.().map((h) => [h.attempts, h.consecutiveFailures, h.lastOutcome])).toEqual([[1, 1, 'unavailable'], [1, 0, 'answered']]);
     expect(JSON.stringify(log.query())).not.toContain(primary.apiKey);
     expect(JSON.stringify(log.query())).not.toContain(primary.baseURL);
   });
 
   test('a primary-only outage gets one further attempt, then halts and records no effects', async () => {
-    let calls = 0, progress = 0, effects = 0;
+    let calls = 0, effects = 0;
     const port = createSystemOnePort(config(async () => { calls++; throw new Error('network'); }, { fallbacks: [] }));
     using log = new SqliteDecisionLog(':memory:');
-    const work = withDecisionLog(port, log).ask({ ...request, onRetry: () => { progress++; } }).then(result => { effects++; return result; });
+    const work = withDecisionLog(port, log).ask(request).then(result => { effects++; return result; });
     const error = await failure(work);
     expect(error.kind).toBe('unavailable');
     expect(error.reason).toBe('unreachable');
-    expect(calls).toBe(2); expect(progress).toBe(1); expect(effects).toBe(0);
+    expect(calls).toBe(2); expect(effects).toBe(0);
     expect(log.query()).toHaveLength(1);
     expect(log.query()[0]?.status).toBe('failed');
     expect(error.lineage?.attempts).toHaveLength(2);
@@ -54,7 +53,6 @@ describe('finite configured decision model failover', () => {
 
   test.each(['held', 'revise', 'defer', 'reject', 'unsure'] as const)('semantic %s is returned without asking a fallback', async (selected) => {
     let calls = 0;
-    let retries = 0;
     const criteria = { act: null, held: null, revise: null, defer: null, reject: null, unsure: null };
     const answers = { disposition: { type: 'choice', choice: selected, confidence: 0.5,
       probabilities: Object.fromEntries(Object.keys(criteria).map((key) => [key, key === selected ? 1 : 0])),
@@ -65,14 +63,12 @@ describe('finite configured decision model failover', () => {
       return Response.json({ model: DEFAULT_MODEL, answers, usage: { input_tokens: 1, output_tokens: 1 } });
     }));
     using log = new SqliteDecisionLog(':memory:');
-    const result = await withDecisionLog(port, log).ask({ state: request.state, questions: { disposition: choice('Synthetic disposition', criteria) }, onRetry: () => { retries++; } });
+    const result = await withDecisionLog(port, log).ask({ state: request.state, questions: { disposition: choice('Synthetic disposition', criteria) } });
     expect(result.answers.disposition.choice).toBe(selected);
     expect(result.answers.disposition.confidence).toBe(0.5);
     expect(calls).toBe(1);
-    expect(retries).toBe(0);
     expect(result.lineage?.attempts.map((attempt) => [attempt.endpointIndex, attempt.outcome])).toEqual([[0, 'answered']]);
     expect(log.query()).toHaveLength(1);
     expect(log.query()[0]?.status).toBe('answered');
-    expect(port.health?.().map((endpoint) => endpoint.attempts)).toEqual([1, 0]);
   });
 });

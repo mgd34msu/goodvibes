@@ -100,7 +100,7 @@ import {
   type TailscaleDevice,
   type WatchedChecks,
 } from './module-list-text.ts';
-import { keyedProvider, storeForProvider } from './provider-key.ts';
+import { keyedProvider, storedKeyName, storeForProvider } from './provider-key.ts';
 import { renewedEntry } from './service-entry-update.ts';
 import type { ServiceRequest } from './service-control.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -897,8 +897,9 @@ export async function handleExtendedSubcommand(input: {
     }
     if (action === 'delete') {
       if (!subArgs[1]) {
-        return emitUsageError('Usage: goodvibes auth delete <KEY> [--yes]', output, out, errOut);
+        return emitUsageError('Usage: goodvibes auth delete <provider or KEY> [--yes]', output, out, errOut);
       }
+      const key = await storedKeyName(client, subArgs[1]);
       const confirmed = await confirmDestructiveCliAction({
         yes: Boolean(yes),
         isTty,
@@ -906,17 +907,17 @@ export async function handleExtendedSubcommand(input: {
         stdin,
         out,
         errOut,
-        prompt: `Delete "${sanitizeDisplayText(subArgs[1])}"?`,
+        prompt: `Delete "${sanitizeDisplayText(key)}"?`,
       });
       if (!confirmed) return 2;
-      const note = await deleteStoredKey(client, subArgs[1]);
+      const note = await deleteStoredKey(client, key);
       out(output === 'json'
-        ? `${JSON.stringify({ ok: true, deleted: subArgs[1], ...(note ? { note } : {}) })}\n`
-        : `"${sanitizeDisplayText(subArgs[1])}" is deleted.${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`);
+        ? `${JSON.stringify({ ok: true, deleted: key, ...(note ? { note } : {}) })}\n`
+        : `"${sanitizeDisplayText(key)}" is deleted.${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`);
       return 0;
     }
     if (action !== 'status') {
-      return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <provider>|set <KEY>|delete <KEY>|login github-copilot|poll github-copilot <id>]`, output, out, errOut);
+      return emitUsageError(`Unknown auth subcommand "${action}". Usage: goodvibes auth [status|set <provider>|set <KEY>|delete <provider>|delete <KEY>|login github-copilot|poll github-copilot <id>]`, output, out, errOut);
     }
     const [secs, provs, drvs] = await Promise.all([
       client.call<ListedKeys>('secrets.list', {}),

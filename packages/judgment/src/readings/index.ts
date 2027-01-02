@@ -15,7 +15,6 @@ export {
   readScore,
   readYesNo,
   type ChoiceReading,
-  type Reading,
   type ScoreReading,
   type YesNoReading,
   leansYes,

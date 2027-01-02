@@ -1,4 +1,3 @@
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, unrefTimer } from '@goodvibes/sandbox';
 import type {
   ChoiceQuestion,
   ChoiceResponse,
@@ -13,10 +12,9 @@ import type {
   SystemOneRequest,
   SystemOneResult,
 } from './wire-types.ts';
-import { validateJudgmentConfig, type JudgmentConfig } from './config.ts';
+import type { JudgmentConfig } from './config.ts';
 import { PreparedBody, requestWithoutDeadline } from './client.ts';
 import { JudgmentError } from './errors.ts';
-import { interruptible } from './retry.ts';
 
 /**
  * First-class local & OpenAI-compatible System One adapter (`adapter: 'openai-logprobs'`).
@@ -708,90 +706,4 @@ export async function askOpenAiLogprobs<Q extends Questions>(
       truncated: anyTruncated,
     },
   };
-}
-
-export interface LocalLogprobsProbeResult {
-  readonly ok: boolean;
-  readonly baseURL: string;
-  readonly model: string;
-  readonly resolvedModel?: string | undefined;
-  readonly supportsLogprobs: boolean;
-  readonly probability?: number | undefined;
-  readonly reason?: string | undefined;
-}
-
-/**
- * Probe a local or OpenAI-compatible endpoint to confirm it is reachable AND returns real
- * token `logprobs` suitable for calibrated System One classification.
- */
-export async function probeLocalLogprobsTarget(
-  config: JudgmentConfig,
-  signal?: AbortSignal,
-): Promise<LocalLogprobsProbeResult> {
-  try {
-    assertSafeServiceBaseUrl(config.endpoint.baseURL, 'the address of the decision model');
-    validateJudgmentConfig(config);
-  } catch (err) {
-    return {
-      ok: false,
-      baseURL: config.endpoint.baseURL,
-      model: config.model,
-      supportsLogprobs: false,
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('Probe timed out')), Math.min(config.timeoutMs || 5_000, 10_000));
-  unrefTimer(timeout);
-  const onAbort = (): void => controller.abort(signal?.reason);
-  if (signal) {
-    if (signal.aborted) controller.abort(signal.reason);
-    else signal.addEventListener('abort', onAbort, { once: true });
-  }
-  try {
-    const useRealSocket = !config.fetch || config.fetch === globalThis.fetch;
-    if (useRealSocket || config.dnsLookupFn !== undefined) {
-      await interruptible(
-        assertSafeServiceBaseUrlResolved(config.endpoint.baseURL, 'the address of the decision model', {
-          ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
-        }),
-        controller.signal,
-      );
-    }
-    const res = await askOpenAiLogprobs(
-      config,
-      {
-        model: config.model,
-        state: { probe: 'Is 2 + 2 equal to 4?' },
-        questions: {
-          sanity: {
-            type: 'noul',
-            instructions: 'Is the mathematical statement in `probe` true?',
-          },
-        },
-      },
-      controller.signal,
-    );
-    const ans = res.answers.sanity;
-    const prob = ans && ans.type === 'noul' ? ans.noul : undefined;
-    return {
-      ok: typeof prob === 'number' && prob > 0.5,
-      baseURL: config.endpoint.baseURL,
-      model: config.model,
-      resolvedModel: res.model,
-      supportsLogprobs: true,
-      probability: prob,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      baseURL: config.endpoint.baseURL,
-      model: config.model,
-      supportsLogprobs: false,
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }

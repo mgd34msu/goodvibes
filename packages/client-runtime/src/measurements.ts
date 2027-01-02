@@ -1,5 +1,7 @@
-/** What GoodVibes measures, sent to a program of the person's own or saved as a file, as both apps offer it. */
+/** What GoodVibes measures, sent to a program of the person's own or saved as a file, and use that it did not see, as both apps offer it. */
+import type { SessionRecord } from '@goodvibes/contracts';
 import { DATE_LANGUAGE } from '@goodvibes/contracts/date-language';
+import type { DriverId } from '@goodvibes/contracts/programs';
 import type { ProgramRpcCall } from './program-models.ts';
 
 export const MEASURING_MODULE = 'mod-observe';
@@ -111,3 +113,42 @@ export function sentLine({ queuedItems, exportedTotal, failedTotal, droppedTotal
 
 export const lastTryLine = (error: string): string => `The last try failed: ${error}`;
 export const measurementsFileName = (hours: number): string => `goodvibes-use-${hours}h.json`;
+
+export const USE_BY_HAND_WORDS = {
+  title: 'Add use that GoodVibes did not see',
+  sent: 'Tokens sent',
+  received: 'Tokens received',
+  add: 'Add it',
+} as const;
+
+/** Use of a model that GoodVibes did not see, as it is typed. */
+export interface TypedUse {
+  /** Those of the chat while they are missing. */
+  readonly program?: DriverId | undefined;
+  readonly model?: string | undefined;
+  readonly sent: string;
+  readonly received: string;
+}
+
+export const NO_USE: TypedUse = { sent: '', received: '' };
+
+type ChatOfUse = Pick<SessionRecord, 'id' | 'title' | 'driverId' | 'model'>;
+
+export const isTokenCount = (typed: string): boolean => /^\d+$/.test(typed.trim());
+
+/** What is typed, with what the chat says where nothing is. */
+export function typedUseOf(typed: TypedUse, chat: ChatOfUse | undefined): { readonly program: DriverId; readonly model: string; readonly isComplete: boolean } {
+  const model = (typed.model ?? chat?.model ?? '').trim();
+  return {
+    program: typed.program ?? chat?.driverId ?? 'native',
+    model,
+    isComplete: chat !== undefined && model !== '' && isTokenCount(typed.sent) && isTokenCount(typed.received),
+  };
+}
+
+/** Adds it to the history, and says so. */
+export async function addUse(call: ProgramRpcCall, typed: TypedUse, chat: ChatOfUse): Promise<string> {
+  const { program, model } = typedUseOf(typed, chat);
+  await call('observe.recordUsage', { sessionId: chat.id, driverId: program, model, inputTokens: Number(typed.sent), outputTokens: Number(typed.received) });
+  return `Added to the use of "${chat.title}".`;
+}

@@ -8,6 +8,8 @@ import {
   hookContext,
   HookStoppedError,
   hookText,
+  isBeforehand,
+  matchesHookPattern,
   MAX_HOOK_ANSWER_BYTES,
   MAX_HOOK_VARIABLE_BYTES,
   pastHookRunText,
@@ -65,6 +67,7 @@ const STOPPED = 'The hook was stopped before it had answered.';
 const REMOVED = 'The hook was removed while it ran.';
 const NOT_ASKED = 'The decision model could not be asked.';
 const NOT_SURE = 'The decision model was not sure, so the hook counts.';
+const SKIPS_REST = 'The hooks after it were skipped.';
 
 const timeoutMsOf = (seconds: number): number => Math.min(MAX_TIMER_MS, Math.ceil(seconds * 1_000));
 
@@ -205,58 +208,6 @@ export interface HookTraceRecord {
 }
 
 const MAX_HOOK_TRACES = 500;
-
-/**
- * Linear-time two-pointer wildcard glob matcher (`*` matches 0+ chars) — guaranteed O(N*M) worst case,
- * completely immune to regex catastrophic backtracking ReDoS.
- */
-function matchGlob(pattern: string, target: string): boolean {
-  if (pattern === '*') return true;
-  if (!pattern.includes('*')) return pattern === target;
-  let pi = 0;
-  let ti = 0;
-  let starIdx = -1;
-  let matchIdx = 0;
-  while (ti < target.length) {
-    if (pi < pattern.length && pattern[pi] === target[ti]) {
-      pi += 1;
-      ti += 1;
-    } else if (pi < pattern.length && pattern[pi] === '*') {
-      starIdx = pi;
-      matchIdx = ti;
-      pi += 1;
-    } else if (starIdx !== -1) {
-      pi = starIdx + 1;
-      matchIdx += 1;
-      ti = matchIdx;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pattern.length && pattern[pi] === '*') pi += 1;
-  return pi === pattern.length;
-}
-
-/**
- * Match a hook pattern against tool name, optional `effect:<class>` matcher, or `Phase:Category:Specific` event path.
- */
-export function matchesHookPattern(
-  pattern: string,
-  target: string,
-  meta?: { readonly effectClass?: string | undefined; readonly eventPath?: string | undefined },
-): boolean {
-  const p = pattern.trim();
-  if (p.toLowerCase().startsWith('effect:')) {
-    const want = p.slice('effect:'.length).trim().toLowerCase();
-    return Boolean(meta?.effectClass && matchGlob(want, meta.effectClass.toLowerCase()));
-  }
-  if (p.includes(':') && meta?.eventPath) {
-    if (matchGlob(p.toLowerCase(), meta.eventPath.toLowerCase())) {
-      return true;
-    }
-  }
-  return matchGlob(p, target);
-}
 
 type RichHookPayloadValue = {
   readonly decision?: HookAction | undefined;
@@ -793,44 +744,7 @@ export class HookChainEngine {
     };
   }
 
-  dispatch(
-    stage: HookStage,
-    toolName: string,
-    meta?: { readonly effectClass?: string | undefined; readonly eventPath?: string | undefined },
-  ): HookDispatchResult {
-    const warnings: string[] = [];
-    let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
-    for (const rule of this.listInternal()) {
-      if (rule.stage !== stage) continue;
-      if (!matchesHookPattern(rule.toolPattern, toolName, meta)) continue;
-      if (rule.runner === 'command' || rule.runner === 'http' || rule.runner === 'prompt') continue;
-      const t0 = Date.now();
-      if (rule.action === 'allow') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: Date.now() - t0 });
-        if (pendingAsk) continue;
-        return { allowed: true, decision: 'allow', warnings, matchedAllowBy: rule.name };
-      }
-      if (rule.action === 'deny') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: Date.now() - t0, detail: rule.message });
-        return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: rule.message };
-      }
-      if (rule.action === 'ask') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: Date.now() - t0, detail: rule.message });
-        pendingAsk ??= { ruleName: rule.name, reason: rule.message };
-        continue;
-      }
-      if (rule.action === 'warn') {
-        warnings.push(`${rule.name}: ${rule.message}`);
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs: Date.now() - t0, detail: rule.message });
-      }
-    }
-    if (pendingAsk) {
-      return { allowed: false, decision: 'ask', warnings, deniedBy: pendingAsk.ruleName, reason: pendingAsk.reason };
-    }
-    return { allowed: true, decision: 'allow', warnings };
-  }
-
-  /** Async hook runner supporting pattern, contained `command` (rich JSON output), SSRF-checked `http`, effect/event-path matchers, traces, and post-hook background execution. */
+  /** Runs the hooks of a stage one after the other, each with a trace. What one changes in the input, the next one gets. */
   async dispatchAsync(
     stage: HookStage,
     toolName: string,
@@ -860,29 +774,52 @@ export class HookChainEngine {
       if (!leftOut) updatedInput = { ...updatedInput, ...made };
       else if (context?.sessionId !== undefined) this.onWarning?.(context.sessionId, leftOut);
     };
-    let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
+    const told = () => ({ ...(updatedInput ? { updatedInput } : {}), ...(additionalContext.length ? { additionalContext } : {}) });
+    /** Of hooks that ask you. The first one is shown. */
+    const questions: { readonly ruleName: string; readonly reason: string }[] = [];
     const warn = (rule: HookRule, reason: string, durationMs: number): void => {
       const text = `${rule.name}: ${reason}`;
       warnings.push(text);
       this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs, detail: reason });
       if (context?.sessionId !== undefined) this.onWarning?.(context.sessionId, { id: `hook_${rule.id}`, text });
     };
+    const ask = (rule: HookRule, reason: string, durationMs: number, detail = reason): void => {
+      this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs, detail });
+      if (isBeforehand(stage)) questions.push({ ruleName: rule.name, reason });
+    };
+    const refuse = (rule: HookRule, reason: string, durationMs: number, detail = reason): HookDispatchResult => {
+      this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs, detail });
+      return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+    };
+    /** The command or the address of a hook has said no and nothing more, so the hook does what was chosen for that. */
+    const saidNo = (rule: HookRule, reason: string, durationMs: number): HookDispatchResult | undefined => {
+      if (rule.action === 'deny') return refuse(rule, reason, durationMs);
+      if (rule.action === 'ask') ask(rule, reason, durationMs);
+      else if (rule.action === 'warn') warn(rule, reason, durationMs);
+      else this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'noted', durationMs, detail: reason });
+      return undefined;
+    };
+    /** What the command or the address has answered counts. Only a no that doesn't say what it means is up to the hook. */
+    const answered = (rule: HookRule, answer: RichHookPayloadValue, durationMs: number): HookDispatchResult | undefined => {
+      const { decision, allow, reason = rule.message } = answer;
+      if (answer.additionalContext) additionalContext.push(hookContext(answer.additionalContext));
+      if (answer.updatedInput) change(rule, answer.updatedInput);
+      if (allow === false && decision === undefined) return saidNo(rule, reason, durationMs);
+      if (allow === false || decision === 'deny') return refuse(rule, reason, durationMs);
+      if (decision === 'ask') ask(rule, reason, durationMs);
+      else if (decision === 'warn') warn(rule, reason, durationMs);
+      else this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs });
+      return undefined;
+    };
 
-    for (const rule of this.listInternal()) {
-      // Re-verify live rule membership across async `await` boundaries so rules removed or
-      // cleared during an earlier hook never execute commands, HTTP calls, prompts, or decisions.
-      if (!this.rules.has(rule.id)) continue;
-      if (rule.stage !== stage) continue;
-      if (!matchesHookPattern(rule.toolPattern, toolName, context)) continue;
-
+    /** Gives back what ends it with this hook, and nothing when the next one is to run. */
+    const runRule = async (rule: HookRule): Promise<HookDispatchResult | undefined> => {
       if (this.disposeController.signal.aborted) {
         if (rule.asyncBackground && !stage.startsWith('pre-')) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: SWITCHED_OFF });
-          continue;
+          return undefined;
         }
-        const reason = SWITCHED_OFF;
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-        return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        return refuse(rule, SWITCHED_OFF, 0);
       }
 
       const effectiveInput: Readonly<Record<string, unknown>> | undefined = updatedInput
@@ -893,8 +830,7 @@ export class HookChainEngine {
         const command = rule.command?.trim();
         if (!command) {
           const reason = 'The hook has no command to run.';
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, 0);
         }
         const t0 = Date.now();
         let cwd: string;
@@ -902,16 +838,12 @@ export class HookChainEngine {
           cwd = assertSafeWorkspaceDir(context?.cwd || process.cwd());
         } catch (err) {
           const reason = err instanceof Error ? err.message : 'Invalid hook workspace directory';
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: Date.now() - t0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `The hook's command can't run in this folder: ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, `The hook's command can't run in this folder: ${reason}`, Date.now() - t0, reason);
         }
         const blockedReason = await this.isNeverRun?.(command, cwd, context?.signal);
         // It can take a while, and what happened meanwhile counts.
-        if (!this.rules.has(rule.id)) continue;
-        if (blockedReason && !context?.signal?.aborted) {
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: blockedReason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `The hook's command was not run. ${blockedReason}`, ...(additionalContext.length ? { additionalContext } : {}) };
-        }
+        if (!this.rules.has(rule.id)) return undefined;
+        if (blockedReason && !context?.signal?.aborted) return refuse(rule, `The hook's command was not run. ${blockedReason}`, 0, blockedReason);
         const stdinPayloadJson = JSON.stringify({
           stage,
           toolName,
@@ -947,21 +879,20 @@ export class HookChainEngine {
         if (rule.asyncBackground && !stage.startsWith('pre-')) {
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: STOPPED_BEFORE });
-            continue;
+            return undefined;
           }
           const { signal: bgSignal, cleanup: bgCleanup } = this.beginRun(rule, call);
           void runCmd(bgSignal)
             .catch(() => { /* fire-and-forget post hook */ })
             .finally(() => bgCleanup());
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
-          continue;
+          return undefined;
         }
         if (this.disposeController.signal.aborted || context?.signal?.aborted) {
           const reason = this.disposeController.signal.aborted
             ? SWITCHED_OFF
             : STOPPED;
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, 0);
         }
         const { signal: cmdSignal, cleanup: cmdCleanup } = this.beginRun(rule, call);
         let res;
@@ -971,11 +902,10 @@ export class HookChainEngine {
           const dur = Date.now() - t0;
           if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-            continue;
+            return undefined;
           }
           const reason = firstChars(err instanceof Error ? err.message : String(err), 300);
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `The hook's command could not run: ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, `The hook's command could not run: ${reason}`, dur, reason);
         } finally {
           cmdCleanup();
         }
@@ -986,56 +916,27 @@ export class HookChainEngine {
             : cmdSignal.reason instanceof HookStoppedError
               ? cmdSignal.reason.message
               : STOPPED;
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, dur);
         }
         if (!this.rules.has(rule.id)) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-          continue;
+          return undefined;
         }
         if (res.timedOut) {
           const reason = tookTooLong(rule.timeout);
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, dur);
         }
         if (res.exitCode !== 0) {
-          const reason = hookContext(res.stderr.trim() || res.stdout.trim() || rule.message);
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return saidNo(rule, hookContext(res.stderr.trim() || res.stdout.trim() || rule.message), dur);
         }
         const looksLikeJsonOutput = res.stdout.replace(/^\uFEFF/, '').trimStart().startsWith('{');
         if (res.stdoutTruncated === true && (stage.startsWith('pre-') || looksLikeJsonOutput)) {
           const reason = `${HOOK_ANSWER_TOO_LONG}.`;
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, dur);
         }
         const richParsed = parseRichHookJson(res.stdout);
-        if (richParsed.kind === 'malformed') {
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: richParsed.reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: richParsed.reason, ...(additionalContext.length ? { additionalContext } : {}) };
-        }
-        if (richParsed.kind === 'ok') {
-          const rich = richParsed.value;
-          if (rich.additionalContext) additionalContext.push(hookContext(rich.additionalContext));
-          if (rich.updatedInput) change(rule, rich.updatedInput);
-          if (rich.decision === 'deny' || rich.allow === false) {
-            const reason = rich.reason ?? rule.message;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
-          }
-          if (rich.decision === 'ask') {
-            const reason = rich.reason ?? rule.message;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
-            pendingAsk ??= { ruleName: rule.name, reason };
-            continue;
-          }
-          if (rich.decision === 'warn') {
-            warn(rule, rich.reason ?? rule.message, dur);
-            continue;
-          }
-        }
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: dur });
-        continue;
+        if (richParsed.kind === 'malformed') return refuse(rule, richParsed.reason, dur);
+        return answered(rule, richParsed.kind === 'ok' ? richParsed.value : {}, dur);
       }
 
       if (rule.runner === 'http') {
@@ -1046,20 +947,18 @@ export class HookChainEngine {
           const reason = this.secretStore
             ? "The hook's address is no longer stored. Add the hook again."
             : 'The hook has no address to ask.';
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, 0);
         }
         const isBackgroundHttp = Boolean(rule.asyncBackground && !stage.startsWith('pre-'));
         if (this.disposeController.signal.aborted || context?.signal?.aborted) {
           if (isBackgroundHttp) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: STOPPED_BEFORE });
-            continue;
+            return undefined;
           }
           const reason = this.disposeController.signal.aborted
             ? SWITCHED_OFF
             : STOPPED;
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, 0);
         }
         const fetchImpl = context?.fetchImpl ?? fetch;
         const t0 = Date.now();
@@ -1075,8 +974,7 @@ export class HookChainEngine {
         } catch (err) {
           const dur = Date.now() - t0;
           const reason = whyNoUse(err, url, "The hook's address can't be used");
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, dur);
         }
         const resolveDestination = async (signal: AbortSignal): Promise<ResolvedDestination> => {
           if (signal.aborted) {
@@ -1143,7 +1041,7 @@ export class HookChainEngine {
             .catch(() => {})
             .finally(() => bgCleanup());
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
-          continue;
+          return undefined;
         }
         const { signal: httpSignal, cleanup: httpCleanup } = this.beginRun(rule, call, tookTooLong(rule.timeout));
         try {
@@ -1154,24 +1052,22 @@ export class HookChainEngine {
             const dur = Date.now() - t0;
             if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-              continue;
+              return undefined;
             }
             const reason = whyNoUse(err, url, "The hook's address can't be used", httpSignal);
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
             const dur = Date.now() - t0;
             const reason = this.disposeController.signal.aborted
               ? SWITCHED_OFF
               : STOPPED;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           if (!this.rules.has(rule.id)) {
             const dur = Date.now() - t0;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-            continue;
+            return undefined;
           }
           let resp: Response;
           try {
@@ -1180,11 +1076,10 @@ export class HookChainEngine {
             const dur = Date.now() - t0;
             if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-              continue;
+              return undefined;
             }
             const reason = whyNoUse(err, url, "The hook's address gave no answer", httpSignal);
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           const dur = Date.now() - t0;
           if (this.disposeController.signal.aborted || context?.signal?.aborted) {
@@ -1192,19 +1087,17 @@ export class HookChainEngine {
             const reason = this.disposeController.signal.aborted
               ? SWITCHED_OFF
               : STOPPED;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           if (!this.rules.has(rule.id)) {
             await resp.body?.cancel().catch(() => {});
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-            continue;
+            return undefined;
           }
           if (!resp.ok) {
             await resp.body?.cancel().catch(() => {});
             const reason = `The hook's address answered with an error (HTTP ${resp.status}).`;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           const mediaType = extractMediaType(resp.headers.get('content-type'));
           const isJsonResp = isJsonHookMediaType(mediaType);
@@ -1216,56 +1109,23 @@ export class HookChainEngine {
               const bodyDur = Date.now() - t0;
               if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
                 this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: bodyDur, detail: REMOVED });
-                continue;
+                return undefined;
               }
               const reason = err instanceof SyntaxError ? unreadable('its JSON is not valid.') : whyNoUse(err, url, "The hook gave an answer that can't be read", httpSignal);
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: bodyDur, detail: reason });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+              return refuse(rule, reason, bodyDur);
             }
             const validated = validateRichHookPayload(parsed);
             if (this.disposeController.signal.aborted || context?.signal?.aborted) {
-              const reason = this.disposeController.signal.aborted
-                ? SWITCHED_OFF
-                : STOPPED;
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+              return refuse(rule, this.disposeController.signal.aborted ? SWITCHED_OFF : STOPPED, dur);
             }
             if (!this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-              continue;
+              return undefined;
             }
-            if (validated.kind === 'malformed') {
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: validated.reason });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
-            }
-            const data = validated.value;
-            if (data.additionalContext) additionalContext.push(hookContext(data.additionalContext));
-            if (data.updatedInput) change(rule, data.updatedInput);
-            if (data.allow === false || data.decision === 'deny') {
-              const reason = data.reason ?? rule.message;
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
-            }
-            if (data.decision === 'ask') {
-              const reason = data.reason ?? rule.message;
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
-              pendingAsk ??= { ruleName: rule.name, reason };
-              continue;
-            }
-            if (data.decision === 'warn') {
-              warn(rule, data.reason ?? rule.message, dur);
-              continue;
-            }
-          } else {
-            await resp.body?.cancel().catch(() => {});
-            if (stage.startsWith('pre-')) {
-              const reason = unreadable(`it is not JSON but "${mediaType}".`);
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
-            }
+            return validated.kind === 'malformed' ? refuse(rule, validated.reason, dur) : answered(rule, validated.value, dur);
           }
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: dur });
-          continue;
+          await resp.body?.cancel().catch(() => {});
+          return isBeforehand(stage) ? refuse(rule, unreadable(`it is not JSON but "${mediaType}".`), dur) : answered(rule, {}, dur);
         } finally {
           httpCleanup();
         }
@@ -1276,21 +1136,14 @@ export class HookChainEngine {
           const reason = this.disposeController.signal.aborted
             ? SWITCHED_OFF
             : STOPPED;
-          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          return refuse(rule, reason, 0);
         }
         const port = this.judgmentPort?.();
         if (!port) {
           // Without a System One port, fail-closed for deny/ask rules and NEVER silently auto-allow
-          if (rule.action === 'deny') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: NOT_ASKED });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: rule.message, ...(additionalContext.length ? { additionalContext } : {}) };
-          }
-          if (rule.action === 'ask') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: 0, detail: NOT_ASKED });
-            pendingAsk ??= { ruleName: rule.name, reason: rule.message };
-          }
-          continue;
+          if (rule.action === 'deny') return refuse(rule, rule.message, 0, NOT_ASKED);
+          if (rule.action === 'ask') ask(rule, rule.message, 0, NOT_ASKED);
+          return undefined;
         }
         const t0 = Date.now();
         const { signal, cleanup } = this.beginRun(rule, call, tookTooLong(rule.timeout));
@@ -1315,31 +1168,26 @@ export class HookChainEngine {
             const reason = this.disposeController.signal.aborted
               ? SWITCHED_OFF
               : STOPPED;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           if (!this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-            continue;
+            return undefined;
           }
           const reading = run.readings.applies;
           if (reading.outcome !== 'act') {
             // Abstain / uncertainty: fail-closed for deny/ask rules, skip allow/warn rules
-            if (rule.action === 'deny') {
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: NOT_SURE });
-              return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: rule.message, ...(additionalContext.length ? { additionalContext } : {}) };
-            }
+            if (rule.action === 'deny') return refuse(rule, rule.message, dur, NOT_SURE);
             if (rule.action === 'ask') {
-              this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: NOT_SURE });
-              pendingAsk ??= { ruleName: rule.name, reason: rule.message };
-              continue;
+              ask(rule, rule.message, dur, NOT_SURE);
+              return undefined;
             }
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur });
-            continue;
+            return undefined;
           }
           if (reading.verdict !== 'yes') {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur });
-            continue;
+            return undefined;
           }
         } catch {
           const dur = Date.now() - t0;
@@ -1347,75 +1195,43 @@ export class HookChainEngine {
             const reason = this.disposeController.signal.aborted
               ? SWITCHED_OFF
               : STOPPED;
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+            return refuse(rule, reason, dur);
           }
           if (!this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: REMOVED });
-            continue;
+            return undefined;
           }
-          if (rule.action === 'deny') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: NOT_ASKED });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: rule.message, ...(additionalContext.length ? { additionalContext } : {}) };
-          }
-          if (rule.action === 'ask') {
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: NOT_ASKED });
-            pendingAsk ??= { ruleName: rule.name, reason: rule.message };
-          }
-          continue;
+          if (rule.action === 'deny') return refuse(rule, rule.message, dur, NOT_ASKED);
+          if (rule.action === 'ask') ask(rule, rule.message, dur, NOT_ASKED);
+          return undefined;
         } finally {
           cleanup();
         }
       }
 
-      if (rule.action === 'allow') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: 0 });
-        if (pendingAsk) continue;
-        return {
-          allowed: true,
-          decision: 'allow',
-          warnings,
-          matchedAllowBy: rule.name,
-          ...(updatedInput ? { updatedInput } : {}),
-          ...(additionalContext.length ? { additionalContext } : {}),
-        };
+      if (rule.action === 'deny') return refuse(rule, rule.message, 0);
+      if (rule.action === 'ask') ask(rule, rule.message, 0);
+      else if (rule.action === 'warn') warn(rule, rule.message, 0);
+      else {
+        // What an earlier one asks isn't answered by skipping, and the later ones may refuse it.
+        const skipsRest = questions.length === 0;
+        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'allow', durationMs: 0, detail: skipsRest ? SKIPS_REST : undefined });
+        if (skipsRest) return { allowed: true, decision: 'allow', warnings, matchedAllowBy: rule.name, ...told() };
       }
-      if (rule.action === 'deny') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: rule.message });
-        return {
-          allowed: false,
-          decision: 'deny',
-          warnings,
-          deniedBy: rule.name,
-          reason: rule.message,
-          ...(additionalContext.length ? { additionalContext } : {}),
-        };
-      }
-      if (rule.action === 'ask') {
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: 0, detail: rule.message });
-        pendingAsk ??= { ruleName: rule.name, reason: rule.message };
-        continue;
-      }
-      if (rule.action === 'warn') warn(rule, rule.message, 0);
-    }
-    if (pendingAsk) {
-      return {
-        allowed: false,
-        decision: 'ask',
-        warnings,
-        deniedBy: pendingAsk.ruleName,
-        reason: pendingAsk.reason,
-        ...(updatedInput ? { updatedInput } : {}),
-        ...(additionalContext.length ? { additionalContext } : {}),
-      };
-    }
-    return {
-      allowed: true,
-      decision: 'allow',
-      warnings,
-      ...(updatedInput ? { updatedInput } : {}),
-      ...(additionalContext.length ? { additionalContext } : {}),
+      return undefined;
     };
+
+    for (const rule of this.listInternal()) {
+      // One that was removed while an earlier one ran isn't run any more.
+      if (!this.rules.has(rule.id) || rule.stage !== stage || !matchesHookPattern(rule.toolPattern, toolName, context)) continue;
+      const end = await runRule(rule);
+      // Afterwards there is nothing left to refuse, and the other hooks run all the same unless everything is stopped.
+      if (end && (end.allowed || isBeforehand(stage) || this.disposeController.signal.aborted || context?.signal?.aborted)) return end;
+    }
+    const [question] = questions;
+    return question
+      ? { allowed: false, decision: 'ask', warnings, deniedBy: question.ruleName, reason: question.reason, ...told() }
+      : { allowed: true, decision: 'allow', warnings, ...told() };
   }
 }
 
@@ -1445,7 +1261,7 @@ export function createHooksModule(
       version: '4.7.1',
       kind: 'tool-pack',
       description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
-      capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
+      capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.traces'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -1456,7 +1272,8 @@ export function createHooksModule(
       ctx.registerRpc({
         method: 'hooks.register',
         riskClass: 'admin',
-        description: 'Register a lifecycle hook rule (asyncBackground forbidden on pre-* stages)',
+        description: 'Register a lifecycle hook rule (asyncBackground forbidden on pre-* stages). With a command or an address the action is what the hook does '
+          + 'when that says no without a decision of its own; otherwise it is what it always does, where allow skips the hooks after it',
         inputSchema: z.object({
           name: z.string().min(1),
           stage: HOOK_STAGE_SCHEMA,
@@ -1508,25 +1325,6 @@ export function createHooksModule(
         description: 'Remove a lifecycle hook rule',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ removed: eng.remove(p.id) }),
-      });
-      ctx.registerRpc({
-        method: 'hooks.dispatch',
-        riskClass: 'admin',
-        description: 'Dispatch a hook stage across all pattern, command, HTTP, and prompt rules',
-        inputSchema: z.object({
-          stage: HOOK_STAGE_SCHEMA,
-          toolName: z.string().min(1),
-          cwd: z.string().optional(),
-          sessionId: z.string().optional(),
-          summary: z.string().optional(),
-          input: z.record(z.unknown()).optional(),
-          effectClass: z.string().optional(),
-          eventPath: z.string().optional(),
-        }),
-        handler: async (p) => eng.dispatchAsync(p.stage, p.toolName, {
-          cwd: p.cwd, sessionId: p.sessionId, summary: p.summary,
-          input: p.input, effectClass: p.effectClass, eventPath: p.eventPath,
-        }),
       });
       ctx.registerRpc({
         method: 'hooks.traces',

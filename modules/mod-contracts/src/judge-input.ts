@@ -11,10 +11,15 @@ export interface JudgedDeliverable {
   readonly finalAnswer: string;
 }
 
-/** An attempt with all it said at the end, not only the start of it. */
+/** An attempt with all it said at the end, not only the start of it, and what it changed. */
 export function deliverableOf(attempt: ContractAttemptRecord): JudgedDeliverable {
-  const finalAnswer = attemptText(attempt);
-  const evidence = `${attempt.label} (${attempt.driverId}${attempt.model === undefined ? '' : ` / ${attempt.model}`}): ${finalAnswer}`;
+  // What the last verdict was says nothing about the work.
+  const finalAnswer = attemptText(attempt.criteriaCheck === 'unmet' ? { ...attempt, failureReason: undefined } : attempt);
+  const changes = [attempt.diffStat, attempt.unifiedDiff].filter((text) => text?.trim()).join('\n\n');
+  const evidence = [
+    `${attempt.label} (${attempt.driverId}${attempt.model === undefined ? '' : ` / ${attempt.model}`}): ${finalAnswer}`,
+    ...(changes ? [`What it changed in the files of the project:\n${changes}`] : []),
+  ].join('\n\n');
   return { summary: attempt.summary, evidence, observedToolResults: [evidence], finalAnswer };
 }
 

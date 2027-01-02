@@ -59,7 +59,7 @@ import { withDateOfItsOwn } from './date-of-series.ts';
 import { ChangedHere } from './local-changes.ts';
 import { FileEvents } from './file-events.ts';
 import {
-  GOOGLE_FILE_FIELDS, GoogleFileReader, MADE_BY_GOOGLE_RE, readGoogleItem, readGoogleNotes, readGoogleTime, type GoogleItem,
+  GOOGLE_FILE_FIELDS, GoogleFileReader, MADE_BY_GOOGLE_RE, readGoogleItem, readGoogleNotes, readGoogleTime, type DoneHereOnly, type GoogleItem,
 } from './google-events.ts';
 import { graphDateMs, type MicrosoftGraphEvent } from './graph-events.ts';
 import {
@@ -1680,6 +1680,8 @@ export class CalendarStore {
     readonly seriesUid?: string | undefined;
     readonly subscriptionId?: string | undefined;
     readonly untrustedExternal?: boolean | undefined;
+    /** Whether it is as its calendar or a file has it now, without the answers that were only noted here. */
+    readonly isJustRead?: boolean | undefined;
   }): CalendarEventRecord {
     let start = parseStrictIso(input.startIso, 'startIso');
     let end = parseStrictIso(input.endIso, 'endIso');
@@ -1711,7 +1713,9 @@ export class CalendarStore {
     const recurrenceId = input.recurrenceId !== undefined
       ? parseStrictIso(input.recurrenceId, 'recurrenceId').canonical
       : undefined;
-    const invited = CalendarStore.isAnsweredHereOnly({ ...input, id }) ? this.withAnswersHere({ ...input, id, calendarId }) : input.attendees;
+    const invited = input.isJustRead && CalendarStore.isAnsweredHereOnly({ ...input, id })
+      ? this.withAnswersHere({ ...input, id, calendarId }, true)
+      : input.attendees;
     const attendees = invited && invited.length > 0
       ? invited.map((att) => ({
           ...att,
@@ -1968,16 +1972,15 @@ export class CalendarStore {
   rsvp(eventId: string, attendeeEmail: string, status: RsvpStatus, scope?: 'date' | 'series'): CalendarEventRecord {
     const email = assertSafeAttendeeEmail(attendeeEmail);
     const { event, dates, seriesUid } = this.invitationOf(eventId, scope);
+    const answerTo = (id: string): { readonly was: string | null } | null => this.db.query<{ was: string | null }, [string, string]>(
+      'SELECT was FROM mod_calendar_answers WHERE event_id = ? AND email = ?',
+    ).get(id, email.toLowerCase());
     const remember = (answered: CalendarEventRecord, id = answered.id): void => {
       if (!CalendarStore.isAnsweredHereOnly(answered)) return;
-      const shown = answerIn(answered.attendees, email);
-      const ofSeries = this.db.query<{ was: string | null }, [string, string, string | null]>(
-        'SELECT was FROM mod_calendar_answers WHERE event_id = ? AND email = ? AND status = ?',
-      ).get(CalendarStore.wholeId(answered, answered.seriesUid), email.toLowerCase(), shown);
-      this.db.query(
-        `INSERT INTO mod_calendar_answers (event_id, calendar_id, email, status, was) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(event_id, email) DO UPDATE SET status = excluded.status`,
-      ).run(id, answered.calendarId, email.toLowerCase(), status, ofSeries ? ofSeries.was : shown);
+      // Of a date that its calendar doesn't have as an event of its own, it says what it says of the series
+      const before = answerTo(answered.id) ?? (this.get(answered.id) ? null : answerTo(CalendarStore.seriesIdOf(answered)));
+      this.db.query('INSERT OR REPLACE INTO mod_calendar_answers (event_id, calendar_id, email, status, was) VALUES (?, ?, ?, ?, ?)')
+        .run(id, answered.calendarId, email.toLowerCase(), status, before ? before.was : answerIn(answered.attendees, email));
     };
     const store = (answered: CalendarEventRecord): CalendarEventRecord => {
       remember(answered);
@@ -1995,14 +1998,29 @@ export class CalendarStore {
 
   /**
    * Those invited, with the answers that were only noted here: the calendar the event comes from doesn't have them. Once it says
-   * something else of an address than it did then, that counts.
+   * something else of an address than it did then, that counts. With `isJustRead` it is also kept what the calendar says now, so
+   * that the next answer can be told from it.
    */
-  private withAnswersHere(ev: Pick<CalendarEventRecord, 'id' | 'calendarId' | 'seriesUid' | 'attendees'>): readonly CalendarAttendee[] | undefined {
-    return this.db.query<{ email: string; status: RsvpStatus; was: string | null }, [string, string]>(
-      `SELECT email, status, was FROM mod_calendar_answers
+  private withAnswersHere(
+    ev: Pick<CalendarEventRecord, 'id' | 'calendarId' | 'seriesUid' | 'attendees'>, isJustRead = false,
+  ): readonly CalendarAttendee[] | undefined {
+    const answers = this.db.query<{ email: string; status: RsvpStatus; was: string | null; isOfSeries: number }, [string, string]>(
+      `SELECT email, status, was, event_id <> ?1 AS isOfSeries FROM mod_calendar_answers
         WHERE event_id = ?1 OR (event_id = ?2 AND email NOT IN (SELECT email FROM mod_calendar_answers WHERE event_id = ?1))`,
-    ).all(ev.id, ev.seriesUid ? CalendarStore.wholeId(ev, ev.seriesUid) : ev.id)
-      .reduce((attendees, { email, status, was }) => (answerIn(attendees, email) === was ? withAnswer(attendees, email, status) : attendees), ev.attendees);
+    ).all(ev.id, ev.seriesUid ? CalendarStore.wholeId(ev, ev.seriesUid) : ev.id);
+    let { attendees } = ev;
+    for (const { email, status, was, isOfSeries } of answers) {
+      const isSaidAsThen = answerIn(ev.attendees, email) === was;
+      if (isSaidAsThen) attendees = withAnswer(attendees, email, status);
+      if (!isJustRead) continue;
+      if (isSaidAsThen && isOfSeries) {
+        this.db.query('INSERT INTO mod_calendar_answers (event_id, calendar_id, email, status, was) VALUES (?, ?, ?, ?, ?)')
+          .run(ev.id, ev.calendarId, email, status, was);
+      } else if (!isSaidAsThen && !isOfSeries) {
+        this.db.query('DELETE FROM mod_calendar_answers WHERE event_id = ? AND email = ?').run(ev.id, email);
+      }
+    }
+    return attendees;
   }
 
   /**
@@ -2265,7 +2283,7 @@ export class CalendarStore {
       if (!ev) return true;
       if (ev.id) storedIds.add(ev.id);
       try {
-        storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
+        storedIds.add(this.upsert({ ...ev, untrustedExternal, isJustRead: true, ...(subscriptionId ? { subscriptionId } : {}) }).id);
         for (const formerId of ev.formerIds ?? []) formerIds.add(formerId);
         imported += 1;
       } catch {
@@ -2759,6 +2777,7 @@ export class CalendarStore {
             remoteHref: resolvedHref,
             ...(acc ? { accountId: acc.id } : {}),
             untrustedExternal: true,
+            isJustRead: true,
           }).id);
           synced += 1;
         } catch {
@@ -3134,6 +3153,7 @@ export class CalendarStore {
             calendarId: safeCalendarId,
             ...(accountId ? { accountId } : {}),
             ...(item.recurringEventId && isSafeCalendarPathSegment(item.recurringEventId) ? { seriesUid: item.recurringEventId } : {}),
+            isJustRead: true,
           });
           synced += 1;
         } catch {
@@ -3161,7 +3181,7 @@ export class CalendarStore {
   private async wholeGoogleCalendar({ source, calendarId }: SyncedCalendar, signal: AbortSignal | undefined): Promise<Iterable<FileEvent>> {
     const accountId = accountOf(source);
     const query = `maxResults=500&fields=${encodeURIComponent(`items(${GOOGLE_FILE_FIELDS}),nextPageToken`)}`;
-    const reader = new GoogleFileReader({ calendarId, accountId }, accountId ? new Set() : this.deletedAtGoogle(calendarId));
+    const reader = new GoogleFileReader({ calendarId, accountId }, accountId ? undefined : this.unknownToGoogle(calendarId));
     const listed = new Set<string>();
     const trail = new PageTrail();
     let pageToken: string | undefined;
@@ -3183,11 +3203,20 @@ export class CalendarStore {
     return reader.all();
   }
 
-  /** The ids at Google of the events, series and dates of a series that were deleted only here. */
-  private deletedAtGoogle(calendarId: string): ReadonlySet<string> {
+  /** What was deleted or answered in a Google calendar that is only read, with the token in the settings. */
+  private unknownToGoogle(calendarId: string): DoneHereOnly {
     const prefix = gcalEventId(calendarId, '');
-    return new Set(this.db.query<{ event_id: string }, [number, string]>('SELECT event_id FROM mod_calendar_deleted WHERE substr(event_id, 1, ?) = ?')
-      .all(prefix.length, prefix).map(({ event_id: id }) => id.slice(prefix.length)));
+    const deleted = this.db.query<{ event_id: string }, [number, string]>('SELECT event_id FROM mod_calendar_deleted WHERE substr(event_id, 1, ?) = ?')
+      .all(prefix.length, prefix).map(({ event_id: id }) => id.slice(prefix.length));
+    const answeredDates = this.db.query<{ id: string; seriesId: string }, [number, string]>(
+      `SELECT DISTINCT e.id, e.series_uid AS seriesId FROM mod_calendar_answers a JOIN mod_calendar_events e ON e.id = a.event_id
+        WHERE substr(e.id, 1, ?) = ? AND e.series_uid IS NOT NULL`,
+    ).all(prefix.length, prefix).map(({ id, seriesId }) => [id.slice(prefix.length), seriesId] as const);
+    return {
+      deleted: new Set(deleted),
+      answeredDates: new Map(answeredDates),
+      withAnswers: (attendees, id, seriesUid) => this.withAnswersHere({ id: gcalEventId(calendarId, id), calendarId, seriesUid, attendees }),
+    };
   }
 
   /** The stored event an id out of `range()` stands for, and for a date of a series the start the series gives that date. */

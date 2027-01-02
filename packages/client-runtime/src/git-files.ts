@@ -33,6 +33,8 @@ export function statesByName(status: readonly GitFileState[]): ReadonlyMap<strin
 
 /** What Git has to be told for a file besides its name. */
 export interface PathsOfFile {
+  /** It came after the last commit, so there is nothing it could go back to: taking it back deletes it. */
+  readonly isNewSinceCommit: boolean;
   /** What it was called in the last commit, when that is another name. */
   readonly renamedFrom?: string | undefined;
   /** For `git add` and `git reset`: a renamed file is two paths. */
@@ -52,12 +54,19 @@ export function pathsOfFile(
   const state = states.get(path);
   const renamedFrom = oldPath ?? (state?.indexStatus === 'R' ? state.oldPath : undefined);
   const paths = renamedFrom ? [path, renamedFrom] : [path];
+  const toUnstage = paths.filter((one) => { const s = states.get(one); return s ? isInIndex(s) : isStagedView; });
   return {
+    // `git.status` names a folder in which everything is new, and not the files in it. A folder among the files is a repository of its own.
+    isNewSinceCommit: !renamedFrom && !path.endsWith('/')
+      && (state ? !isConflicted(state) && (/[?AC]/.test(state.indexStatus ?? '') || state.worktreeStatus === 'A') : toUnstage.length === 0),
     ...(renamedFrom ? { renamedFrom } : {}),
     toStage: paths.filter((one) => { const s = states.get(one); return s ? isInFolder(s) : !isStagedView; }),
-    toUnstage: paths.filter((one) => { const s = states.get(one); return s ? isInIndex(s) : isStagedView; }),
+    toUnstage,
   };
 }
+
+/** Said of a new file before it is deleted. */
+export const NEW_FILE_IS_LOST = "It came after the last commit, so Git can't bring it back.";
 
 /** The views of the changes: all of them since the last commit, a part of them, or those of the files that one chat has changed. */
 export type ChangesView = 'head' | 'unstaged' | 'staged' | 'chat';

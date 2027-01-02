@@ -1967,6 +1967,35 @@ async function revertInTurn(safeCwd: string, absRoot: string, safePath: string, 
   }
 }
 
+/** Deletes a file that came after the last commit, from the folder and from what is staged. */
+export async function deleteNewFile(cwd: string, filePath: string, containment?: VcsContainmentOptions): Promise<void> {
+  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  const absRoot = resolve(safeCwd);
+  const c = pickContainment(containment);
+  const path = assertSafeGitPathspec(absRoot, filePath, 'filePath', false);
+  await inTurn(safeCwd, async () => {
+    const [name] = await findNameBytes(safeCwd, [path], c) as [Buffer];
+    const where = isDamagedName(path) ? [] : [path];
+    const isAmong = async (listing: readonly [string, ...string[]]): Promise<boolean> =>
+      (await listNameBytes(safeCwd, listing, c)).some((known) => known.equals(name));
+    // An agent can have committed it since the person was asked.
+    if (await hasFirstCommit(safeCwd, c) && await isAmong(['ls-tree', '-r', '--name-only', '--', 'HEAD', ...where])) {
+      throw new Error(`"${path}" is in the last commit by now, so it was not deleted.`);
+    }
+    const own = name.toString('latin1');
+    const file = placeOf(absRoot, own);
+    if (isThere(file) && lstatSync(file).isDirectory()) throw new Error(`"${path}" is a folder, so it was not deleted.`);
+    if (await isAmong(['ls-files', '--cached', '--', ...where])) await unstageNames(safeCwd, [name], c);
+    const files = new HeldFiles(absRoot);
+    try {
+      files.remove(own);
+      files.removeEmptyAround(own, new Set());
+    } finally {
+      files.close();
+    }
+  }, c.signal);
+}
+
 /** `clearLeftovers` knows it. */
 const putAsideName = (): string => `gv-revert-${randomUUID()}`;
 
@@ -2410,9 +2439,14 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.revertFile',
         riskClass: 'write',
-        description: 'Put a tracked file back as it is in the last commit. After a rename also give oldPath: the file comes back under that name and filePath goes',
-        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1), oldPath: z.string().min(1).optional() }),
-        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath, { ...containment, oldPath: input.oldPath }); return { ok: true }; },
+        description: 'Put a tracked file back as it is in the last commit. After a rename also give oldPath: the file comes back under that name and filePath goes. '
+          + 'With isNew, for a file that came after the last commit, it is deleted from the folder and from what is staged',
+        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1), oldPath: z.string().min(1).optional(), isNew: z.boolean().optional() }),
+        handler: async ({ cwd, filePath, oldPath, isNew }) => {
+          if (isNew) await deleteNewFile(cwd, filePath, containment);
+          else await revertFileChanges(cwd, filePath, { ...containment, oldPath });
+          return { ok: true };
+        },
       });
       ctx.registerRpc({
         method: 'git.revertHunk',

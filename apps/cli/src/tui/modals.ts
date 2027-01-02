@@ -20,6 +20,7 @@ export {
   isOnCompare,
   isUnstaging,
   measureChangesDiffMaxScroll,
+  takenBackOf,
   buildChangesModal,
   filterBookmarks,
   buildBookmarksModal,

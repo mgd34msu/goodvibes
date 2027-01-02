@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw, Trash2 } from 'lucide-react';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
@@ -21,6 +21,8 @@ export interface DiffFileCardProps {
   readonly isUnstaged?: boolean | undefined;
   /** Git was not told of the file yet. */
   readonly isNew?: boolean | undefined;
+  /** It is in no commit yet, so `onRevertFile` deletes it. */
+  readonly isNewSinceCommit?: boolean | undefined;
   /** Not all of its lines are here yet; `onLoadLines` gets them. */
   readonly isCut?: boolean | undefined;
   readonly onLoadLines?: ((filePath: string) => void) | undefined;
@@ -57,6 +59,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     isStaged,
     isUnstaged,
     isNew,
+    isNewSinceCommit,
     isCut,
     onLoadLines,
     hasSendToChat,
@@ -189,10 +192,10 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             <button
               type="button"
               className="gv-icon-btn"
-              title="Take back the changes to this file"
+              title={isNewSinceCommit ? 'Delete this file' : 'Take back the changes to this file'}
               onClick={() => onRevertFile(file.path)}
             >
-              <RotateCcw size={11} />
+              {isNewSinceCommit ? <Trash2 size={11} /> : <RotateCcw size={11} />}
             </button>
           )}
         </div>
@@ -244,7 +247,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                           <MessageSquarePlus size={11} />
                         </button>
                       )}
-                      {diffMode !== 'staged' && !isNew && onRevertHunk && (
+                      {/* Without this part there would be no file. */}
+                      {diffMode !== 'staged' && !hunk.patch.startsWith('--- /dev/null') && onRevertHunk && (
                         <button
                           type="button"
                           className="gv-icon-btn"

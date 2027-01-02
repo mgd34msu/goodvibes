@@ -22,6 +22,7 @@ import {
   fleetNodeStatus,
   folderOfChat,
   isNotInstalled,
+  NEW_FILE_IS_LOST,
   nothingInView,
   stateWords,
   type ClientRuntimeState,
@@ -241,7 +242,10 @@ export function InspectorPanels(props: {
   const [diffMode, setDiffMode] = usePlaceState<'head' | 'unstaged' | 'staged'>('git.changes', 'head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [collapsedFiles, setCollapsedFiles] = usePlaceState<Record<string, boolean>>('git.closedFiles', {});
-  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
+  /** `isNew`: it came after the last commit, so it is deleted. */
+  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{
+    readonly filePath: string; readonly oldPath?: string; readonly isNew?: boolean; readonly cwd: string;
+  } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
   /** How many of the changed files have a comment being written. */
   const [commentsOpen, setCommentsOpen] = useState(0);
@@ -635,10 +639,12 @@ export function InspectorPanels(props: {
   const handleRequestRevertDiffFile = useCallback((filePath: string) => {
     const cwd = activeCwdRef.current;
     const file = changedFilesRef.current.find((f) => f.path === filePath);
-    if (file?.isNew) {
-      onNotifyRef.current(`${filePath} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`, 'info');
+    if (file?.isNew && !file.isNewSinceCommit) {
+      onNotifyRef.current(`${filePath} is a Git repository of its own. Delete the folder yourself if you don't want it.`, 'info');
     } else if (cwd) {
-      setConfirmRevertFilePath({ filePath, cwd, ...(file?.renamedFrom ? { oldPath: file.renamedFrom } : {}) });
+      setConfirmRevertFilePath({
+        filePath, cwd, ...(file?.isNewSinceCommit ? { isNew: true } : {}), ...(file?.renamedFrom ? { oldPath: file.renamedFrom } : {}),
+      });
     }
   }, []);
 
@@ -1229,6 +1235,7 @@ export function InspectorPanels(props: {
                       isStaged={file.isStaged}
                       isUnstaged={file.isUnstaged}
                       isNew={file.isNew}
+                      isNewSinceCommit={file.isNewSinceCommit}
                       isCut={file.isCut}
                       onLoadLines={handleLoadDiffFile}
                       onCommenting={setCommentsOpen}
@@ -1711,11 +1718,13 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmRevertFilePath !== null}
-        title="Take Back the Changes of This File?"
-        message={confirmRevertFilePath?.oldPath
-          ? `“${confirmRevertFilePath.oldPath}” comes back as it is in the last commit, and “${confirmRevertFilePath.filePath}” is removed. What was changed since is lost.`
-          : `“${confirmRevertFilePath?.filePath ?? ''}” becomes what it is in the last commit. What was changed since is lost.`}
-        confirmLabel="Take Back"
+        title={confirmRevertFilePath?.isNew ? 'Delete This File?' : 'Take Back the Changes of This File?'}
+        message={confirmRevertFilePath?.isNew
+          ? `“${confirmRevertFilePath.filePath}” is deleted. ${NEW_FILE_IS_LOST}`
+          : confirmRevertFilePath?.oldPath
+            ? `“${confirmRevertFilePath.oldPath}” comes back as it is in the last commit, and “${confirmRevertFilePath.filePath}” is removed. What was changed since is lost.`
+            : `“${confirmRevertFilePath?.filePath ?? ''}” becomes what it is in the last commit. What was changed since is lost.`}
+        confirmLabel={confirmRevertFilePath?.isNew ? 'Delete' : 'Take Back'}
         danger
         onCancel={() => setConfirmRevertFilePath(null)}
         onConfirm={async () => {
@@ -1725,11 +1734,11 @@ export function InspectorPanels(props: {
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            await reqClient.call('git.revertFile', { cwd: pending.cwd, filePath: pending.filePath, ...(pending.oldPath ? { oldPath: pending.oldPath } : {}) });
+            await reqClient.call('git.revertFile', pending);
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`${pending.oldPath ?? pending.filePath} is as it was in the last commit`, 'info');
+            onNotify(pending.isNew ? `${pending.filePath} is deleted` : `${pending.oldPath ?? pending.filePath} is as it was in the last commit`, 'info');
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);

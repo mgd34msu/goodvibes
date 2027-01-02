@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, describeWayBack, followCommit, limitedLine, lostWithTemplate, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, describeWayBack, followCommit, limitedLine, lostWithTemplate, NEW_FILE_IS_LOST, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { mayCall, splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../pending-commits.ts';
@@ -16,6 +16,7 @@ import {
   measureChangesDiffMaxScroll,
   maxOpenItemScroll,
   measureContextInspectorScroll,
+  takenBackOf,
   withReviewComment,
   type ChangedFileEntry,
   type ChangesViewScope,
@@ -530,31 +531,35 @@ export function handleChangesModalKey(
       return;
     }
     const cur = wm.files[wm.selectedIndex];
-    if (cur?.isUnknownToGit) {
-      wm.statusNotice = failedNotice(`${cur.path} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`);
+    if (cur?.path.endsWith('/')) {
+      wm.statusNotice = failedNotice(`${cur.path} is a Git repository of its own. Delete the folder yourself if you don't want it.`);
       actions.renderNow();
       return;
     }
     if (cur) {
-      const revertingHunk = Boolean(cur.firstHunkPatch && wm.scope !== 'staged');
-      const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
+      const takenBack = takenBackOf(wm.scope, cur);
+      const opKey = `changes:revert:${wm.scope}:${cur.path}:${takenBack}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(tui, wm, opKey)) {
-        wm.statusNotice = `Press "r" again within 5s to undo ${revertingHunk ? 'the first change in' : 'all changes to'} ${cur.path}${cur.renamedFrom && !revertingHunk ? `, back to its old name ${cur.renamedFrom}` : ''} (Esc to cancel)`;
+        wm.statusNotice = `Press "r" again within 5s to ${takenBack === 'new file' ? `delete ${cur.path}. ${NEW_FILE_IS_LOST}`
+          : takenBack === 'part' ? `undo the first change in ${cur.path}`
+            : `undo all changes to ${cur.path}${cur.renamedFrom ? `, back to its old name ${cur.renamedFrom}` : ''}`} (Esc to cancel)`;
         actions.renderNow();
         return;
       }
       const hostGen = tui.hostGen;
       setModalInFlight(wm, opKey, true);
-      wm.statusNotice = `Undoing ${revertingHunk ? 'the first change in' : 'the changes to'} ${cur.path}…`;
+      wm.statusNotice = takenBack === 'new file' ? `Deleting ${cur.path}…` : `Undoing ${takenBack === 'part' ? 'the first change in' : 'the changes to'} ${cur.path}…`;
       actions.renderNow();
-      const revertPromise = revertingHunk
+      const revertPromise = takenBack === 'part'
         ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
-        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path, ...(cur.renamedFrom ? { oldPath: cur.renamedFrom } : {}) });
+        : tui.client.call('git.revertFile', {
+            cwd: sessionFolder(tui), filePath: cur.path, ...(takenBack === 'new file' ? { isNew: true } : {}), ...(cur.renamedFrom ? { oldPath: cur.renamedFrom } : {}),
+          });
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const msg = `${revertingHunk ? 'The first change in' : 'What was changed in'} ${cur.path} is undone`;
+          const msg = takenBack === 'new file' ? `${cur.path} is deleted` : `${takenBack === 'part' ? 'The first change in' : 'What was changed in'} ${cur.path} is undone`;
           if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           if (tui.closed || tui.hostGen !== hostGen) return;
           actions.refreshGit();
@@ -562,7 +567,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          tellFailure(tui, actions, wm, 'Not undone', err);
+          tellFailure(tui, actions, wm, takenBack === 'new file' ? 'Not deleted' : 'Not undone', err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);

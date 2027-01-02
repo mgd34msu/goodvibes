@@ -8,6 +8,7 @@ import {
   createHiddenCheckpoint,
   createVcsGitModule,
   createWorktree,
+  deleteNewFile,
   diffWorktree,
   getGitChanges,
   getGitDiff as readGitDiff,
@@ -623,6 +624,37 @@ describe('vcs-git', () => {
       await run('reset');
       await revertHunkChanges(dir, await partOf('unstaged', 0));
       expect(readFileSync(file, 'utf8')).toBe(alone);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a new file is deleted when it is taken back, and never one that is in the last commit by now', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-new-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const file = join(dir, 'folder', 'new.txt');
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      writeFileSync(join(dir, 'other.txt'), 'other\n');
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      mkdirSync(join(dir, 'folder'));
+      writeFileSync(file, 'staged\n');
+      await run('add', '-A');
+      writeFileSync(file, 'changed since\n');
+      await deleteNewFile(dir, 'folder/new.txt');
+      expect(existsSync(join(dir, 'folder'))).toBe(false);
+      expect((await run('status', '--porcelain')).stdout).toBe('');
+
+      mkdirSync(join(dir, 'folder'));
+      writeFileSync(file, 'committed\n');
+      await run('add', '-A');
+      await run('commit', '-m', 'more');
+      writeFileSync(file, 'changed since\n');
+      await expect(deleteNewFile(dir, 'folder/new.txt')).rejects.toThrow(/in the last commit by now/);
+      expect(readFileSync(file, 'utf8')).toBe('changed since\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

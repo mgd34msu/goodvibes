@@ -264,7 +264,8 @@ export function readChangedFiles(
       ? computeSemanticDiff(file.before.join('\n'), file.after.join('\n'))
       : undefined;
     const what = describeFile(file);
-    const canUndoPart = file.names.length === 2 && file.firstHunk.length > 0 && !file.isConflict;
+    // Without its one part a new file would not be there at all.
+    const canUndoPart = file.names.length === 2 && file.names[0] !== '--- /dev/null' && file.firstHunk.length > 0 && !file.isConflict;
     return {
       path: file.path,
       ...(file.oldPath ? { oldPath: file.oldPath } : {}),
@@ -280,7 +281,6 @@ export function readChangedFiles(
         : { noLines: cannotBeRead.has(file.path) ? 'Git cannot read this file.' : describeNoLines(file, inDiff.has(file.path), scope) }),
       ...(canUndoPart ? { firstHunkPatch: patchOf(file) } : {}),
       ...(isCut ? { isCut: true } : {}),
-      ...(!file.oldPath && (states.get(file.path)?.indexStatus === '?' || (file.isNew && toUnstage.length === 0)) ? { isUnknownToGit: true } : {}),
     };
   });
 }

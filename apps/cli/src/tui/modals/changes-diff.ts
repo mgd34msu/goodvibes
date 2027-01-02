@@ -78,8 +78,12 @@ export interface ChangedFileEntry extends Partial<PathsOfFile> {
   /** `hunks` do not hold all of it yet. */
   readonly isCut?: boolean | undefined;
   readonly firstHunkPatch?: string | undefined;
-  /** A new file: nothing could bring it back. */
-  readonly isUnknownToGit?: boolean | undefined;
+}
+
+/** What `r` takes back: the first part, all changes, or a new file as a whole. */
+export function takenBackOf(scope: ChangesViewScope, file: ChangedFileEntry): 'part' | 'file' | 'new file' {
+  if (file.firstHunkPatch && scope !== 'staged') return 'part';
+  return file.isNewSinceCommit ? 'new file' : 'file';
 }
 
 const REVIEW = 'Please address these diff review comments:';
@@ -150,7 +154,7 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
   ...(onCompare ? [['⏎', 'compare']] satisfies KitHint[] : []),
   ['tab', 'view'],
-  ...(commit?.isOnlyShown || onCompare ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
+  ...(commit?.isOnlyShown || onCompare ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', focused && takenBackOf(scope, focused) === 'new file' ? 'delete' : 'revert']] satisfies KitHint[]),
   ...(onCompare ? [] : [['c', 'comment']] satisfies KitHint[]),
   ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
   ...(onCompare ? [] : [['m', 'reviewed']] satisfies KitHint[]),

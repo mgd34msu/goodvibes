@@ -18,7 +18,7 @@ export interface GitChanges {
 export interface ChangedFile extends ParsedDiffFile, PathsOfFile {
   readonly isStaged: boolean;
   readonly isUnstaged: boolean;
-  /** Git was not told of the file yet, so nothing could bring it back. */
+  /** Git was not told of the file yet. */
   readonly isNew: boolean;
   /** Not all of its lines are here yet. */
   readonly isCut: boolean;

@@ -317,11 +317,13 @@ export const OPAQUE_CWD_IMPLICIT_CMDS = new Set([
   'stat', 'chmod', 'chown', 'chgrp', 'ln', 'touch', 'tee', 'patch', 'unzip', 'zip',
   'dd', 'install', 'unlink', 'shred', 'truncate', 'mkdir', 'rmdir', 'pwd', 'realpath', 'readlink',
 ]);
-export const OPAQUE_CWD_NON_PATH_BUILTINS = new Set([
+/** What these are given is never the path of a file. */
+export const TAKES_NO_PATHS: ReadonlySet<string> = new Set([
   'echo', 'printf', 'true', 'false', ':', 'exit', 'return', 'break', 'continue',
   'shift', 'sleep', 'cd', 'pushd', 'popd', 'dirs',
   'export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'set', 'shopt',
   'alias', 'unalias', 'read', 'mapfile', 'readarray', 'let', 'trap', 'wait',
+  'ps', 'id', 'groups', 'uname', 'uptime', 'free', 'seq',
 ]);
 export const TERMINAL_DRIVERS = new Set(['tmux', 'screen', 'byobu', 'zellij', 'dtach', 'abduco', 'reptyr', 'ttyd', 'conspy']);
 export const SCHEDULER_COMMANDS = new Set(['at', 'batch', 'crontab', 'launchctl', 'schtasks', 'expect', 'systemd-run']);

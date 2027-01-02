@@ -74,6 +74,8 @@ export class OwnReply {
   private given: readonly AskedAnswer[] | undefined;
   /** The message the agent finds under what the program asks. */
   private askedFor: string;
+  /** The messages in the queue that it goes on with, each once the reply to the one before has ended. */
+  private next: readonly string[];
   private readonly unsubscribe: () => void;
 
   private constructor(
@@ -86,8 +88,10 @@ export class OwnReply {
     earlier: readonly EventEnvelope[],
     before?: MessageRecord | undefined,
     private readonly wishes?: ReplyWishes | undefined,
+    next: readonly string[] = [],
   ) {
     this.askedFor = messageId;
+    this.next = next;
     if (before) {
       if (before.turnId !== undefined) this.usedByTurn.set(before.turnId, before.usage);
       const text = before.turnId === undefined ? before.content : deps.sink.textOfReply(sessionId, before.turnId);
@@ -147,10 +151,23 @@ export class OwnReply {
       readonly turnId?: string | undefined;
       /** The reply that was cut off, and that this turn goes on with. */
       readonly before?: MessageRecord | undefined;
+      /** The messages in the queue that it goes on with after that. */
+      readonly next?: readonly string[] | undefined;
     },
     listeners: OwnReplyListeners = {},
   ): OwnReply {
-    return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, listeners, [], sent.before);
+    return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, listeners, [], sent.before, undefined, sent.next);
+  }
+
+  /** One more message of the program, which waits in the queue. The reply to it belongs to this one and stands below what was said before. */
+  goOnWith(messageId: string): void {
+    this.next = [...this.next, messageId];
+    this.listeners.onChange?.(this);
+  }
+
+  /** The messages in the queue that it has still to go on with. */
+  get nextMessages(): readonly string[] {
+    return this.next;
   }
 
   /** What has been written so far, and at the end the whole reply. */
@@ -199,10 +216,18 @@ export class OwnReply {
     return this.status !== 'queued' && this.status !== 'running';
   }
 
-  /** Takes the message out of the queue, or stops the reply to it. */
+  /** Whether `content` is the pieces that `onDelta` was given, one after the other. */
+  get isAsWritten(): boolean {
+    return this.ending === undefined;
+  }
+
+  /** Takes the message out of the queue, or stops the reply to it. What it would go on with is taken out first. */
   stop(): void {
     if (this.isOver) return;
+    const { next } = this;
+    this.next = [];
     try {
+      for (const messageId of next) this.deps.engine.deleteQueuedMessage(this.sessionId, messageId);
       if (this.pausedTurnId !== undefined) this.deps.engine.dropPausedTurn(this.sessionId);
       else if (this.turnId === undefined) this.deps.engine.deleteQueuedMessage(this.sessionId, this.messageId);
       else if (this.deps.programActivities.isReplying(this.sessionId, this.turnId)) this.deps.programActivities.stop(this.sessionId);
@@ -215,6 +240,23 @@ export class OwnReply {
   detach(): void {
     this.unsubscribe();
     this.deps.askedReplies.delete(this.askedFor);
+  }
+
+  /** What it has said up to here is over. False when nothing more was sent for it. */
+  private goesOnWithNext(said: string): boolean {
+    const [messageId, ...next] = this.next;
+    if (messageId === undefined) return false;
+    this.next = next;
+    if (said) {
+      this.beforePause += `${said}\n\n`;
+      this.write('\n\n');
+    }
+    this.messageId = messageId;
+    this.turnId = undefined;
+    this.pausedTurnId = undefined;
+    this.status = 'queued';
+    this.listeners.onChange?.(this);
+    return true;
   }
 
   private settle(status: 'completed' | 'failed' | 'canceled', content: string | undefined, error?: string): void {
@@ -288,7 +330,12 @@ export class OwnReply {
         this.listeners.onChange?.(this);
         return;
       case 'queue.deleted':
-        if (event.itemId === this.messageId) this.settle('canceled', undefined, 'The message was taken out of the queue.');
+        if (event.itemId === this.messageId) {
+          if (!this.goesOnWithNext('')) this.settle('canceled', undefined, 'The message was taken out of the queue.');
+        } else if (this.next.includes(event.itemId)) {
+          this.next = this.next.filter((id) => id !== event.itemId);
+          this.listeners.onChange?.(this);
+        }
         return;
       case 'turn.delta':
         if (event.turnId !== this.turnId) return;
@@ -322,13 +369,16 @@ export class OwnReply {
         this.beginMessage();
         this.writesIn = undefined;
         return;
-      case 'turn.completed':
+      case 'turn.completed': {
         if (event.turnId !== this.turnId) return;
         this.writeRest(event.assistantMessageId, event.content);
-        this.settle('completed', this.beforePause + this.wholeOf(event.turnId, event.content));
+        const said = this.wholeOf(event.turnId, event.content);
+        if (!this.goesOnWithNext(said)) this.settle('completed', this.beforePause + said);
         return;
+      }
       case 'turn.failed':
-        if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
+        if (event.turnId !== this.turnId) return;
+        if (!this.goesOnWithNext(this.deps.sink.textOfReply(this.sessionId, event.turnId))) this.settle('failed', undefined, event.error);
         return;
       case 'turn.cancelled': {
         if (event.turnId !== (this.turnId ?? this.pausedTurnId)) return;
@@ -344,11 +394,12 @@ export class OwnReply {
         // Stopped for an instruction, it goes on with that in the next turn.
         const instruction = instructionAfter(this.deps.sink, event);
         if (!instruction) {
-          const said = this.pausedTurnId === undefined ? this.beforePause + this.wholeOf(event.turnId, event.partialContent) : this.beforePause;
-          this.settle('canceled', said, 'The reply was stopped.');
+          const said = this.pausedTurnId === undefined ? this.wholeOf(event.turnId, event.partialContent) : '';
+          if (!this.goesOnWithNext(said)) this.settle('canceled', this.beforePause + said, 'The reply was stopped.');
           return;
         }
         this.messageId = instruction.id;
+        this.next = this.next.filter((id) => id !== instruction.id);
         this.askAgainFor(instruction.id);
         this.turnId = undefined;
         this.status = 'queued';

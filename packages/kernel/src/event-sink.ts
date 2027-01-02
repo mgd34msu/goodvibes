@@ -3720,6 +3720,8 @@ export interface ExternalProtocolRunNext {
     readonly signalName?: string | undefined;
     readonly wakeAt?: number | undefined;
   } | undefined;
+  /** It goes on with these messages, which wait in the queue. */
+  readonly messageIds?: readonly string[] | undefined;
 }
 
 export interface ExternalProtocolRunRecord {

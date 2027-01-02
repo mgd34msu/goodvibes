@@ -6,12 +6,12 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   createEmailModule,
   EmailService,
-  fetchRecentViaImap,
   readGmailContent,
   runSingleFlight,
   type GmailMessagePart,
   type SingleFlightEntry,
 } from './index.ts';
+import { fetchNewViaImap } from './imap-inbox.ts';
 
 describe('mod-email', () => {
   test('ingests inbound mail as it came, marks session exposed on read, and sends outbound', async () => {
@@ -42,71 +42,44 @@ describe('mod-email', () => {
       const exposure = new ExposureTracker();
       const taintLedger = new UntrustedContentLedger();
       const svc = new EmailService(db, exposure, undefined, { taintLedger });
-      const msg = await svc.ingestInbound({
-        fromAddr: 'attacker@external.test',
-        toAddr: 'owner@local.test',
-        subject: 'Attachments',
-        body: 'See attached files.',
-      });
+      const arrives = async (filename: string, contentType: string, bytes: Buffer): Promise<string> => {
+        const mail = await svc.ingestInbound({
+          fromAddr: 'attacker@external.test',
+          toAddr: 'owner@local.test',
+          subject: 'Attachments',
+          body: 'See attached files.',
+          attachments: [{ filename, contentType, contentBase64: bytes.toString('base64') }],
+        });
+        return svc.listEmailAttachments(mail.id)[0]!.id;
+      };
 
       // 1. 35 KiB valid UTF-8 text attachment is retained completely (including tail)
       const tail35k = 'TAIL_PAST_32K_MARKER_8899';
-      const text35k = `${'a'.repeat(35_000)} ${tail35k}`;
-      const att35k = svc.storeAttachment(msg.id, {
-        filename: 'mid.txt',
-        contentType: 'text/plain',
-        contentBase64: Buffer.from(text35k, 'utf8').toString('base64'),
-      });
-      await svc.getAttachment(att35k.id, 'sess-35k');
+      await svc.getAttachment(await arrives('mid.txt', 'text/plain', Buffer.from(`${'a'.repeat(35_000)} ${tail35k}`)), 'sess-35k');
       expect(taintLedger.isIncomplete('sess-35k')).toBe(false);
       expect(taintLedger.getSources('sess-35k')[0]?.text).toContain(tail35k);
 
       // 2. A textual attachment longer than the ledger keeps, or than is decoded, triggers UntrustedContentLedger.isIncomplete === true
       for (const chars of [170_000, 250_000]) {
-        const huge = svc.storeAttachment(msg.id, {
-          filename: 'huge.txt',
-          contentType: 'text/plain',
-          contentBase64: Buffer.from('b'.repeat(chars), 'utf8').toString('base64'),
-        });
-        await svc.getAttachment(huge.id, `sess-${chars}`);
+        await svc.getAttachment(await arrives('huge.txt', 'text/plain', Buffer.from('b'.repeat(chars))), `sess-${chars}`);
         expect(taintLedger.isIncomplete(`sess-${chars}`)).toBe(true);
       }
 
       // 3. Binary/non-textual PDF attachment forces UntrustedContentLedger.isIncomplete === true (not filename-only complete)
-      const pdfAtt = svc.storeAttachment(msg.id, {
-        filename: 'invoice.pdf',
-        contentType: 'application/pdf',
-        contentBase64: Buffer.from('%PDF-1.7 fake pdf content', 'utf8').toString('base64'),
-      });
-      await svc.getAttachment(pdfAtt.id, 'sess-pdf');
+      await svc.getAttachment(await arrives('invoice.pdf', 'application/pdf', Buffer.from('%PDF-1.7 fake pdf content')), 'sess-pdf');
       expect(exposure.isExposed('sess-pdf')).toBe(true);
       expect(taintLedger.hasSources('sess-pdf')).toBe(true);
       expect(taintLedger.isIncomplete('sess-pdf')).toBe(true);
 
       // 4. Disguised binary attachment with .txt extension containing NUL bytes or invalid UTF-8 forces isIncomplete === true
-      const nulAtt = svc.storeAttachment(msg.id, {
-        filename: 'disguised.txt',
-        contentType: 'text/plain',
-        contentBase64: Buffer.from([0x61, 0x00, 0x62, 0x63]).toString('base64'),
-      });
-      await svc.getAttachment(nulAtt.id, 'sess-nul');
+      await svc.getAttachment(await arrives('disguised.txt', 'text/plain', Buffer.from([0x61, 0x00, 0x62, 0x63])), 'sess-nul');
       expect(taintLedger.isIncomplete('sess-nul')).toBe(true);
 
-      const badUtf8Att = svc.storeAttachment(msg.id, {
-        filename: 'bad-utf8.txt',
-        contentType: 'text/plain',
-        contentBase64: Buffer.from([0xff, 0xfe, 0x80, 0x81]).toString('base64'),
-      });
-      await svc.getAttachment(badUtf8Att.id, 'sess-badutf8');
+      await svc.getAttachment(await arrives('bad-utf8.txt', 'text/plain', Buffer.from([0xff, 0xfe, 0x80, 0x81])), 'sess-badutf8');
       expect(taintLedger.isIncomplete('sess-badutf8')).toBe(true);
 
       // 5. Truly empty 0-byte attachment does not spuriously mark incomplete
-      const emptyAtt = svc.storeAttachment(msg.id, {
-        filename: 'empty.txt',
-        contentType: 'text/plain',
-        contentBase64: '',
-      });
-      await svc.getAttachment(emptyAtt.id, 'sess-empty');
+      await svc.getAttachment(await arrives('empty.txt', 'text/plain', Buffer.alloc(0)), 'sess-empty');
       expect(taintLedger.isIncomplete('sess-empty')).toBe(false);
       expect(taintLedger.getSources('sess-empty')[0]?.text).toBe('empty.txt');
     } finally {
@@ -162,7 +135,7 @@ describe('mod-email', () => {
     });
 
     try {
-      const msgs = await fetchRecentViaImap({
+      const { messages: msgs } = await fetchNewViaImap({
         host: 'imap.example.test',
         port,
         user: 'me@example.test',
@@ -410,7 +383,7 @@ describe('mod-email', () => {
 
     // 1. Unsolicited `* 10 EXISTS` before `* 1 FETCH` must NOT corrupt UID or FLAGS during fallback
     let connCount = 0;
-    const msgs = await fetchRecentViaImap({
+    const { messages: msgs } = await fetchNewViaImap({
       host: 'imap.example.test',
       port: 993,
       user: 'u@example.test',
@@ -445,7 +418,7 @@ describe('mod-email', () => {
     // 2. UIDVALIDITY rotation on fallback reconnect must fail closed instead of returning stale-UIDVALIDITY mail
     let rotConn = 0;
     await expect(
-      fetchRecentViaImap({
+      fetchNewViaImap({
         host: 'imap.example.test',
         port: 993,
         user: 'u@example.test',

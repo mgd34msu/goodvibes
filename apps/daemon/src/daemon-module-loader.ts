@@ -6,9 +6,9 @@ import {
   BANK_ASKS_TITLE,
   CI_WATCH_NODE_PREFIX,
   defineModule,
-  listedProjects,
   notAllowed,
   PermissionModeSchema,
+  projectsToWorkIn,
   RECORDINGS_CHANGED,
   SCHEDULE_NODE_PREFIX,
   type GoodVibesModule,
@@ -793,7 +793,7 @@ export function populateOptInCatalog(deps: {
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
       const caller = requestPrincipalStorage.getStore();
-      const projects = listedProjects(sink.listProjects()).filter((p) => isPrincipalAllowedProject(caller, p.id));
+      const projects = projectsToWorkIn(sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id)));
       return projects.length === 1 ? projects[0]!.path : undefined;
     },
     getProjectRoots: () => {
@@ -1175,7 +1175,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       return mailNotices.arrived(notice);
     },
-    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onEmailAccounts: (accounts, inSettings) => mailNotices.accountsChanged(accounts, inSettings),
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },

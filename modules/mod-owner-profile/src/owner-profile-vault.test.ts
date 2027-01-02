@@ -48,20 +48,20 @@ describe('mod-owner-profile', () => {
     const undone = store.undoNote();
     expect(undone.undoneId).toBe(addrNote.id);
     expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([openNote.id]);
+    // A note that was deleted is what comes back, and no other one goes
+    store.undoNote();
+    store.undoNote(openNote.id);
+    expect(store.undoNote().note?.text).toBe(openNote.text);
+    expect(store.pageOfNotes().notes.map((n) => n.id)).toEqual([addrNote.id, openNote.id]);
     db.close();
   });
 
   test('6//P3: refuses open-disclosure override on addresses, wires batteries, and masks closed notes on export', async () => {
     const db = new Database(':memory:');
-    let personBatteryCalls = 0;
-    let addressBatteryCalls = 0;
+    let calls = 0;
     const fakePort = {
-      ask: async (req: { questions: Record<string, unknown> }) => {
-        if ('is_profile_fact' in req.questions) {
-          personBatteryCalls += 1;
-          return { answers: { is_profile_fact: { type: 'noul', noul: 0.96 } }, recordAction: () => {} };
-        }
-        addressBatteryCalls += 1;
+      ask: async () => {
+        calls += 1;
         return { answers: { is_postal_address: { type: 'noul', noul: 0.97 } }, recordAction: () => {} };
       },
     };
@@ -74,10 +74,9 @@ describe('mod-owner-profile', () => {
     const forcedAddr2 = store.addNote({ section: 'addresses', text: 'PO Box 999, Austin TX', disclosure: 'open' });
     expect(forcedAddr2.disclosure).toBe('closed');
 
-    // P1-9 #7: classifyNoteCandidate & addNoteClassified invoke both System One batteries and force closed when battery detects an address
+    // The decision model is asked once for a note, and what it takes for an address is not told
     const classified = await store.addNoteClassified({ section: 'general', text: 'Apartment 4B near Central Station', disclosure: 'open' });
-    expect(personBatteryCalls).toBe(1);
-    expect(addressBatteryCalls).toBe(1);
+    expect(calls).toBe(1);
     expect(classified.disclosure).toBe('closed');
     expect(classified.classification?.isPostalAddress).toBe(true);
 
@@ -157,11 +156,8 @@ describe('mod-owner-profile', () => {
     const db = new Database(':memory:');
     const seenPrompts: string[] = [];
     const spyPort = {
-      async ask(req: { readonly state?: unknown; readonly questions: Record<string, unknown> }) {
+      async ask(req: { readonly state?: unknown }) {
         seenPrompts.push(JSON.stringify(req.state ?? req));
-        if ('is_profile_fact' in req.questions) {
-          return { answers: { is_profile_fact: { type: 'noul', noul: 0.95 } }, recordAction: () => {} };
-        }
         return { answers: { is_postal_address: { type: 'noul', noul: 0.05 } }, recordAction: () => {} };
       },
     };
@@ -184,7 +180,7 @@ describe('mod-owner-profile', () => {
       const text = `Prefers Rust; the router password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const note = await store.addNoteClassified({ section: 'work', text, sessionId: 'sess-clean-r4' });
       expect(note.text).toBe(text);
-      expect(seenPrompts.length).toBe(2);
+      expect(seenPrompts.length).toBe(1);
     } finally {
       db.close();
     }
@@ -303,45 +299,35 @@ describe('mod-owner-profile', () => {
     }
   });
 
-  test('(Finding 11): postalAddressBattery cannot downgrade regex-matched postal address in classifyNoteCandidate', async () => {
+  test('an address in a note is never told, and the decision model settles what is one', async () => {
     const db = new Database(':memory:');
     try {
-      let batteryVerdict: 'yes' | 'no' = 'no';
+      let isAddress = 0.5;
       const mockPort = {
-        async ask(req: { readonly questions: Record<string, unknown> }) {
-          if ('is_postal_address' in req.questions) {
-            return {
-              answers: {
-                is_postal_address: { type: 'noul', noul: batteryVerdict === 'yes' ? 0.99 : 0.01 },
-              },
-              recordAction: () => {},
-            };
-          }
-          return {
-            answers: {
-              is_profile_fact: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        },
+        ask: async () => ({ answers: { is_postal_address: { type: 'noul', noul: isAddress } }, recordAction: () => {} }),
       };
       const store = new OwnerProfileStore(db, { judgmentPort: () => mockPort as never });
+      const alwaysTold = async (text: string, section: 'general' | 'addresses' = 'general'): Promise<string> =>
+        (await store.addNoteClassified({ section, text, disclosure: 'open' })).disclosure;
 
-      // Regex-matched postal address MUST remain isPostalAddress=true and disclosure='closed' even if battery votes 'no'
-      batteryVerdict = 'no';
-      const cls = await store.classifyNoteCandidate('Ship packages to 742 Evergreen Terrace, Springfield');
-      expect(cls.isPostalAddress).toBe(true);
-      const saved = await store.addNoteClassified({
-        section: 'general',
-        text: 'Ship packages to 742 Evergreen Terrace, Springfield',
-        disclosure: 'open',
-      });
-      expect(saved.disclosure).toBe('closed');
+      // Not sure, so neither is told
+      expect(await alwaysTold('Ship packages to 742 Evergreen Terrace, Springfield')).toBe('closed');
+      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      isAddress = 0.99;
+      expect(await alwaysTold('Flat 4B, The Old Mill, Cotswolds')).toBe('closed');
+      isAddress = 0.01;
+      expect(await alwaysTold('I saw 2 Sesame Street shows')).toBe('open');
+      expect(await alwaysTold('The blue house by the lake', 'addresses')).toBe('closed');
 
-      // Battery voting 'yes' can still upgrade a non-regex address candidate to isPostalAddress=true
-      batteryVerdict = 'yes';
-      const upgraded = await store.classifyNoteCandidate('Flat 4B, The Old Mill, Cotswolds');
-      expect(upgraded.isPostalAddress).toBe(true);
+      // Without a decision model
+      const alone = new OwnerProfileStore(db);
+      const aloneTold = (text: string): string => alone.addNote({ section: 'general', text, disclosure: 'open' }).disclosure;
+      for (const text of [
+        'Ship packages to 742 Evergreen Terrace, Springfield', 'i live at 5 maple drive in austin', '12 rue de Rivoli, Paris', 'Via Roma 12, Milano', 'Flat 2, SW1A 2AA',
+      ]) expect([text, aloneTold(text)]).toEqual([text, 'closed']);
+      for (const text of [
+        'I have 3 kids and drive an old car', 'I run 5 km on the way to work', 'Use 2 spaces in the right place', 'I commute via Amtrak 5 days a week',
+      ]) expect([text, aloneTold(text)]).toEqual([text, 'open']);
     } finally {
       db.close();
     }

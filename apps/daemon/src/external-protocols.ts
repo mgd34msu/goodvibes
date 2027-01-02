@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { CHAT_IS_CLOSED, firstChars, goingOn, listedProjects, MAY_ONLY, noSuchChat, unrefTimer, type AttachmentRecord, type DriverId, type Happened, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { CHAT_IS_CLOSED, firstChars, goingOn, MAY_ONLY, noSuchChat, projectsToWorkIn, unrefTimer, type AttachmentRecord, type DriverId, type Happened, type MessageRecord, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import { SteerNotSentError } from '@goodvibes/driver-core';
 import type { AskedAnswer, ReplyWishes } from '@goodvibes/driver-native';
 import type { ExternalProtocolRunNext, ExternalProtocolRunRecord } from '@goodvibes/kernel';
@@ -641,9 +641,9 @@ export class ExternalProtocolsHandler {
       const allowed = new Set(principal.workspaceIds);
       return projectId
         ? projects.find((p) => p.id === projectId && allowed.has(p.id))
-        : listedProjects(projects).find((p) => allowed.has(p.id));
+        : projectsToWorkIn(projects.filter((p) => allowed.has(p.id)))[0];
     }
-    return projectId ? this.daemon.sink.getProject(projectId) : listedProjects(projects)[0];
+    return projectId ? this.daemon.sink.getProject(projectId) : projectsToWorkIn(projects)[0];
   }
 
   /**

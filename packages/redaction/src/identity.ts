@@ -63,7 +63,12 @@ interface Value {
   readonly folded: string;
   readonly joinsInFront: Joins;
   readonly joinsBehind: Joins;
+  /** A name that can be an ordinary word as well, such as Will or Rose. It isn't meant where all of it is in small letters. */
+  readonly isWordAsWell: boolean;
 }
+
+const ONE_WORD = /^[\p{L}\p{M}'’]+$/u;
+const isInSmallLetters = (text: string): boolean => text === text.toLowerCase();
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -71,8 +76,8 @@ function escapeRegExp(value: string): string {
 
 const fold = (text: string): string => text.toLowerCase().toUpperCase();
 
-function hiding(text: string, replacement: string, joinsInFront: Joins, joinsBehind: Joins): Value {
-  return { text, replacement, pattern: new RegExp(escapeRegExp(text), 'giu'), folded: fold(text), joinsInFront, joinsBehind };
+function hiding(text: string, replacement: string, joinsInFront: Joins, joinsBehind: Joins, isWordAsWell = false): Value {
+  return { text, replacement, pattern: new RegExp(escapeRegExp(text), 'giu'), folded: fold(text), joinsInFront, joinsBehind, isWordAsWell };
 }
 
 /** The ways a home folder is written, on Windows also with its backslashes doubled or turned. */
@@ -108,7 +113,7 @@ export class Identity {
         .sort((a, b) => b.length - a.length)
         .map((value) => {
           const joins = value.length <= 4 ? 'words' : 'never';
-          return hiding(value, '[REDACTED_PROFILE]', joins, joins);
+          return hiding(value, '[REDACTED_PROFILE]', joins, joins, ONE_WORD.test(value) && !isInSmallLetters(value));
         }),
       ...(homeDirectory ? homeFolders(homeDirectory) : []),
       ...(user ? [hiding(user, '[REDACTED]', 'names', 'names')] : []),
@@ -122,15 +127,16 @@ export class Identity {
   find(text: string, from = 0, breaks: Breaks = NO_BREAKS): readonly RedactionSpan[] {
     const found: RedactionSpan[] = [];
     let left = text;
-    for (const { pattern, replacement, joinsInFront, joinsBehind } of this.values) {
+    for (const { pattern, replacement, joinsInFront, joinsBehind, isWordAsWell } of this.values) {
       let looked = '';
       let upTo = 0;
       pattern.lastIndex = from;
       for (let match = pattern.exec(left); match; match = pattern.exec(left)) {
         const end = match.index + match[0].length;
-        const isInWord = isWordInFront(left, whereItCameFrom(left, match.index, joinsInFront, breaks))
+        const isOther = (isWordAsWell && isInSmallLetters(match[0]))
+          || isWordInFront(left, whereItCameFrom(left, match.index, joinsInFront, breaks))
           || isWordBehind(left, whereItGoesOn(left, end, joinsBehind, breaks));
-        if (isInWord) {
+        if (isOther) {
           pattern.lastIndex = match.index + (left.codePointAt(match.index)! > 0xffff ? 2 : 1);
           continue;
         }

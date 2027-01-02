@@ -68,7 +68,7 @@ export interface AnsweredMail {
 
 export function mailSenders({ accounts, configuredSender }: MailAccounts): MailSender[] {
   return [
-    ...(configuredSender ? [{ id: '', name: configuredSender.address ?? 'The mailbox set up in the settings' }] : []),
+    ...(configuredSender && configuredSender.canSend !== false ? [{ id: '', name: configuredSender.address ?? 'The mailbox set up in the settings' }] : []),
     ...accounts.filter((a) => a.provider !== 'imap-smtp' || a.smtpHost).map((a) => ({ id: a.id, name: `${a.label} (${a.emailAddress})` })),
   ];
 }

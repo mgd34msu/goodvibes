@@ -7,7 +7,7 @@ import {
   EventDomainSchema,
   eventWithFilesUpTo,
   getEventDomain,
-  listedProjects,
+  projectsToWorkIn,
   SPOKEN_CALLS,
   STREAM_FILES_CHARS,
   unrefTimer,
@@ -206,7 +206,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     session: McpHttpWorkspaceSessionState,
   ): McpWorkspaceResolution => {
     const projects = sink.listProjects();
-    const listed = listedProjects(projects);
+    const listed = projectsToWorkIn(projects);
     const registeredList = listed.length > 0
       ? listed.map((p) => p.id).join(', ')
       : '(none)';

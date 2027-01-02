@@ -2,7 +2,7 @@
 import { useState, type RefObject } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
-  addGift, changeGift, changePlan, comingOccasions, deleteGift, deletePlan, giftDraft, giftPrice, giftProblem, loadGifts, loadOccasions, NEW_OCCASION,
+  addGift, broughtUpText, changeGift, changePlan, comingOccasions, deleteGift, deletePlan, giftDraft, giftPrice, giftProblem, loadGifts, loadOccasions, NEW_OCCASION,
   NEW_PLAN, newGift, OCCASION_KINDS, OCCASION_REMINDERS, occasionDay, occasionDraft, occasionProblem, planDays, planDraft, planProblem,
   REMINDERS_BY_ITSELF, saveOccasion, savePlan,
   type GiftDraft, type GoodVibesClient, type Occasion, type OccasionDraft, type OccasionGift, type OccasionKind, type OccasionPlan,
@@ -344,7 +344,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
                 <div>
                   <strong>{date.title}</strong>
                   <div className="gv-muted" style={SMALL}>{occasionDay(date)} · {OCCASION_KINDS[date.kind]}</div>
-                  <div className="gv-muted" style={SMALL}>GoodVibes brings it up: {OCCASION_REMINDERS[date.actionKind].toLowerCase()}</div>
+                  <div className="gv-muted" style={SMALL}>{broughtUpText(date)}</div>
                   <Notes of={date.id} text={date.notes} />
                 </div>
                 <div className="gv-row-wrap">

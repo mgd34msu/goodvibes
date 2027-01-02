@@ -1,10 +1,9 @@
 /**
- * RFC 3501 / RFC 6154 / RFC 2177 IMAP protocol helpers:
- * - Special-use mailbox discovery (`\Drafts`, `\Archive`, `\Trash`, `\Sent`)
+ * RFC 3501 / RFC 6154 IMAP protocol helpers:
+ * - Special-use mailbox discovery (`\Drafts`, `\Trash`, `\Sent`)
  * - `SELECT` metadata (`UIDVALIDITY`, `UIDNEXT`, `EXISTS`)
  * - `UID FETCH` flags + envelope + BODYSTRUCTURE parsing
- * - Safe Trash-first deletion guard (never permanently expunges without `\Trash`)
- * - `APPEND` draft command formatting & `IDLE` notification detection
+ * - `APPEND` draft command formatting
  */
 import { isUtf8 } from 'node:buffer';
 import { readCharacters } from '@goodvibes/contracts';
@@ -12,10 +11,8 @@ import type { ImapResponseChunk } from './pinned-transport.ts';
 
 export interface SpecialUseMailboxes {
   readonly drafts?: string | undefined;
-  readonly archive?: string | undefined;
   readonly trash?: string | undefined;
   readonly sent?: string | undefined;
-  readonly junk?: string | undefined;
 }
 
 export interface ImapSelectMetadata {
@@ -71,16 +68,12 @@ export function parseSpecialUseMailboxes(listLines: readonly string[]): SpecialU
   const listed = parseListedMailboxes(listLines);
   const first = (attr: string): string | undefined => listed.find(({ attrs }) => attrs.includes(attr))?.mailbox;
   const drafts = first('\\drafts');
-  const archive = first('\\archive');
   const trash = first('\\trash');
   const sent = first('\\sent');
-  const junk = first('\\junk');
   return {
     ...(drafts ? { drafts } : {}),
-    ...(archive ? { archive } : {}),
     ...(trash ? { trash } : {}),
     ...(sent ? { sent } : {}),
-    ...(junk ? { junk } : {}),
   };
 }
 

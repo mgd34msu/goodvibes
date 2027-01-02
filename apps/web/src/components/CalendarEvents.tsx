@@ -2,9 +2,9 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen,
-  invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
-  type CalendarEvent, type Calendars, type CalendarStretch, type EventAnswer, type EventDraft, type GoodVibesClient,
+  ANSWERED_DATES, answeringAddress, answeringHelp, answerInvitation, answerOf, CALENDAR_FILE, calendarLine, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats,
+  eventWhen, hasDatesToAnswer, invitedAddresses, invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
+  type CalendarEvent, type Calendars, type CalendarStretch, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { monthFormat } from '@goodvibes/contracts/month-names';
 import type { AskedFor } from '../lib/navigation-target.ts';
@@ -90,6 +90,9 @@ export function CalendarEvents({
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
   /** The address to answer invitations with, when it is not to be found by itself. */
   const [typedAddress, setTypedAddress] = useState('');
+  /** The event at which the whole series is answered, and not only its date. */
+  const [answeredWhole, setAnsweredWhole] = useState<string>();
+  const scopeOf = ({ id }: CalendarEvent): 'date' | 'series' => (id === answeredWhole ? 'series' : 'date');
   const addressField = useRef<HTMLInputElement>(null);
   const invitedId = useId();
   const [toDelete, setToDelete] = useState<CalendarEvent>();
@@ -186,16 +189,15 @@ export function CalendarEvents({
   const rows = events.slice(0, Math.max(drawn, 1 + events.findIndex(({ id }) => id === wanted?.id)));
   const stretch = view === 'month' ? MONTH.format(first) : `${MONTH.format(first)} to ${MONTH.format(after.getTime() - 1)}`;
 
-  const invitation = events.find(isInvitation);
-  /** For every invitation there is one, or for none. */
-  const ownAddress = invitation && answeringAddress(invitation, accounts, ownerEmail);
-  const answer = (ev: CalendarEvent, address: string | undefined, status: EventAnswer, label: string): void => {
+  const invitations = events.filter(isInvitation);
+  const ownAddresses = invitations.map((ev) => answeringAddress(ev, accounts, ownerEmail));
+  const answer = (ev: CalendarEvent, address: string | undefined, choice: (typeof EVENT_ANSWERS)[number]): void => {
     if (address === undefined) {
       addressField.current?.focus();
       onNotify(OWN_ADDRESS.first, 'info');
       return;
     }
-    void run((c) => answerInvitation(changes.current(c), ev, address, status), () => onNotify(`Answered "${label}" to ${ev.title}`, 'success'));
+    void run((c) => answerInvitation(changes.current(c), ev, address, choice, scopeOf(ev)), (said) => onNotify(said, 'success'));
   };
   const remove = (ev: CalendarEvent, scope?: 'date' | 'series'): void => {
     setToDelete(undefined);
@@ -240,9 +242,9 @@ export function CalendarEvents({
       )}
       {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
-      {invitation && (
+      {invitations.length > 0 && (
         <>
-          <Field label="Answer invitations as" help={ownAddress !== undefined ? `Left empty: ${ownAddress}` : ownerReading && OWN_ADDRESS.wanted}>
+          <Field label="Answer invitations as" help={ownerReading || !ownAddresses.includes(undefined) ? answeringHelp(ownAddresses) : undefined}>
             <input
               ref={addressField}
               className="gv-input"
@@ -253,7 +255,7 @@ export function CalendarEvents({
             />
           </Field>
           <datalist id={invitedId}>
-            {ownAddress === undefined && [...new Set(events.flatMap(({ attendees = [] }) => attendees.map(({ email }) => email)))].map((email) => <option key={email} value={email} />)}
+            {[...new Set(invitations.filter((_, at) => ownAddresses[at] === undefined).flatMap(invitedAddresses))].map((email) => <option key={email} value={email} />)}
           </datalist>
           {ownerReading && !ownerReading.isOff && <LoadStatusLine reading={ownerReading} what="Your details" onLoad={onLoadOwner} />}
         </>
@@ -283,22 +285,36 @@ export function CalendarEvents({
                 {changing?.id !== ev.id && repeatProblem(ev) && (
                   <div style={WARNING}>{ev.keptIn ? repeatProblem(ev) : 'Its other dates are unknown.'}</div>
                 )}
-                {ev.keptIn && <div className="gv-muted" style={{ fontSize: 11 }}>Kept in {ev.keptIn}, where it can be changed.</div>}
+                {calendarLine(ev) && <div className="gv-muted" style={{ fontSize: 11 }}>{calendarLine(ev)}</div>}
                 {invitedLines(ev).map((line, at) => <div key={at} className="gv-muted" style={{ fontSize: 11 }}>{line}</div>)}
               </div>
               <div className="gv-row-wrap" style={{ gap: 4, alignItems: 'center' }}>
-                {isInvitation(ev) && EVENT_ANSWERS.map(([status, label]) => (
-                  <button
-                    key={status}
-                    type="button"
-                    className={`gv-btn ${answered === status ? 'gv-btn-accent' : ''}`}
-                    aria-label={`${label}: ${ev.title}`}
-                    aria-pressed={answered === status}
-                    onClick={() => answer(ev, address, status, label)}
+                {isInvitation(ev) && hasDatesToAnswer(ev) && (
+                  <select
+                    className="gv-select"
+                    style={{ flexBasis: '100%' }}
+                    aria-label={`What is answered of ${ev.title}`}
+                    value={scopeOf(ev)}
+                    onChange={(e) => setAnsweredWhole(e.target.value === 'series' ? ev.id : undefined)}
                   >
-                    {label}
-                  </button>
-                ))}
+                    {ANSWERED_DATES.map(([scope, text]) => <option key={scope} value={scope}>{text}</option>)}
+                  </select>
+                )}
+                {isInvitation(ev) && EVENT_ANSWERS.map((choice) => {
+                  const [status, label] = choice;
+                  return (
+                    <button
+                      key={status}
+                      type="button"
+                      className={`gv-btn ${answered === status ? 'gv-btn-accent' : ''}`}
+                      aria-label={`${label}: ${ev.title}`}
+                      aria-pressed={answered === status}
+                      onClick={() => answer(ev, address, choice)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
                 {!ev.keptIn && (
                   <button
                     type="button"

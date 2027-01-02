@@ -660,7 +660,7 @@ export class GitHubForgeService {
       throw new Error('Commit message cannot be empty');
     }
     try {
-      const leftOut = stageAll ? await stageFiles(safeCwd, ['.'], this.containment) : undefined;
+      const leftOut = stageAll ? await stageFiles(safeCwd, ['.'], this.containment, { isForCommit: true }) : undefined;
       const { sha } = await commitStaged(safeCwd, message, this.containment);
       return { sha, ...(leftOut !== undefined ? { leftOut } : {}) };
     } catch (err) {

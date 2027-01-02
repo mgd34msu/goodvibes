@@ -2745,7 +2745,7 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     let toCommit = await readFiles();
     let leftOut: string | undefined;
     if (toCommit.some((f) => f.worktreeStatus !== ' ')) {
-      ({ leftOut } = await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'] }));
+      ({ leftOut } = await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'], isForCommit: true }));
       // Before that Git names a folder in which everything is new, and not the files in it.
       toCommit = (await readFiles()).filter(isInIndex);
     }

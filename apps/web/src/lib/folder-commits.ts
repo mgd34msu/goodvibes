@@ -117,7 +117,7 @@ export class FolderCommits {
     this.set({ isCommitting: true, run: null, outcome: null, wasFollowed: false, refusedMessage: '' });
     let outcome: CommitOutcome;
     try {
-      const staged = stageAll ? await this.client.call<StageResult>('git.stage', { cwd: this.cwd, paths: ['.'] }) : undefined;
+      const staged = stageAll ? await this.client.call<StageResult>('git.stage', { cwd: this.cwd, paths: ['.'], isForCommit: true }) : undefined;
       const result = await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep);
       outcome = { id: '', result: staged?.leftOut ? { ...result, leftOut: staged.leftOut } : result };
     } catch (err) {

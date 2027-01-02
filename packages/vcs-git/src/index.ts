@@ -46,7 +46,7 @@ import {
 import { inTurn } from './index-lock-queue.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { keepCheckpoint, type FoldersOfChat } from './multi-repo-checkpoints.ts';
-import { failedCommit, failedGit } from './commit-failure-reason.ts';
+import { assertNoConflictMarks, failedCommit, failedGit } from './commit-failure-reason.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
 import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
@@ -1659,13 +1659,21 @@ export async function listUntrackedRepositories(cwd: string, c: VcsContainmentOp
 }
 
 /** Says what Git could not take in of what was asked for, if there is any. It is an error when that is all of it. */
-export async function stageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<string | undefined> {
+export async function stageFiles(
+  cwd: string,
+  paths: readonly string[],
+  containment?: VcsContainmentOptions,
+  { isForCommit = false }: { /** All of the folder is staged to be committed at once. */ readonly isForCommit?: boolean | undefined } = {},
+): Promise<string | undefined> {
   if (paths.length === 0) throw new Error('stageFiles requires at least one path');
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
   const c = pickContainment(containment);
-  return inTurn(safeCwd, () => stagePaths(safeCwd, absRoot, safePaths, c), c.signal);
+  return inTurn(safeCwd, async () => {
+    if (isForCommit) await assertNoConflictMarks(safeCwd, c);
+    return stagePaths(safeCwd, absRoot, safePaths, c);
+  }, c.signal);
 }
 
 async function stagePaths(safeCwd: string, absRoot: string, safePaths: readonly string[], c: VcsContainmentOptions): Promise<string | undefined> {
@@ -2412,10 +2420,10 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.stage',
         riskClass: 'write',
-        description: 'Stage workspace files for commit',
-        inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
+        description: 'Stage workspace files for commit. With isForCommit, nothing is staged while a file in conflict still has conflict marks in it',
+        inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1), isForCommit: z.boolean().optional() }),
         handler: async (input) => {
-          const leftOut = await stageFiles(input.cwd, input.paths, containment);
+          const leftOut = await stageFiles(input.cwd, input.paths, containment, input);
           return { ok: true, ...(leftOut !== undefined ? { leftOut } : {}) };
         },
       });

@@ -1,7 +1,8 @@
 /* Why Git has not committed or staged, for a person. Only what the repository itself shows is said here: everything else keeps Git's own words. */
 import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { listAllGit, nameText } from './file-names.ts';
+import { listAllGit, look, nameText, placeOf } from './file-names.ts';
 import type { GitExecResult } from './git-runner.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, folderInRepository, getGitStatus, type VcsContainmentOptions } from './index.ts';
@@ -24,9 +25,31 @@ export function whoHasLocked(cwd: string): string | undefined {
 export const failedGit = (cwd: string, what: string, res: GitExecResult): Error =>
   new Error((res.exitCode === 128 ? whoHasLocked(cwd) : undefined) ?? `${what} failed: ${res.stderr || res.stdout}`);
 
+const listInConflict = async (cwd: string, where: '.' | ':/', c: VcsContainmentOptions): Promise<string[]> => {
+  const entries = await listAllGit(cwd, ['ls-files', '--unmerged', '-z', '--', where], c);
+  return [...new Set(entries.map((entry) => entry.slice(entry.indexOf('\t') + 1)))];
+};
+
+/**
+ * Staging a file tells Git that its conflict is solved, so before all of a folder is staged and committed in one go this
+ * throws when a file in conflict still has Git's marks in it. One without them may have been solved in an editor.
+ */
+export async function assertNoConflictMarks(cwd: string, c: VcsContainmentOptions): Promise<void> {
+  const marked: string[] = [];
+  for (const name of await listInConflict(cwd, '.', c)) {
+    const place = placeOf(cwd, name);
+    // What can't be read can't be staged either, and Git says why.
+    const text = look(place)?.isFile() ? await readFile(place, 'latin1').catch(() => '') : '';
+    if (/^(?:<{7,}|>{7,}) /m.test(text)) marked.push(nameText(name));
+  }
+  if (marked.length === 0) return;
+  throw new Error(marked.length === 1
+    ? `There are still conflict marks in ${listNames(marked)}. Solve the conflict, then commit again. If the marks belong in the file, stage it by itself first.`
+    : `There are still conflict marks in these files: ${listNames(marked)}. Solve the conflicts, then commit again. If the marks belong in a file, stage it by itself first.`);
+}
+
 async function whichFilesAreInConflict(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
-  const entries = await listAllGit(cwd, ['ls-files', '--unmerged', '-z', '--', ':/'], c);
-  const names = [...new Set(entries.map((entry) => nameText(entry.slice(entry.indexOf('\t') + 1))))];
+  const names = (await listInConflict(cwd, ':/', c)).map(nameText);
   if (names.length === 0) return undefined;
   return names.length === 1
     ? `${listNames(names)} is still in conflict. Solve the conflict and stage the file, then commit again.`

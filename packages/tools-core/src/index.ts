@@ -1933,6 +1933,7 @@ export class ToolRegistry {
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
           ...(typeof path === 'string' ? { detail: path, targetPaths: [path], lookAhead: lookAtPath(path, { ...actCtx, workspaceRoot }) } : {}),
+          ...(reg.waitsForOthers?.(input) ? { amongOthers: 'alone' } : {}),
         };
       },
       execute: async (input, ctx) => {

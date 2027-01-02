@@ -877,6 +877,8 @@ export interface ModuleToolRegistration {
    * of the class `read` counts as one.
    */
   readonly isRepeatable?: boolean | undefined;
+  /** Whether what this call gives depends on the calls made before it, whatever they do. It waits for them then. */
+  readonly waitsForOthers?: ((input: unknown) => boolean) | undefined;
   readonly inputSchema: z.ZodTypeAny;
   /** `findFile` takes a path as `openFile` does. */
   readonly activityLabel?: ((input: unknown, findFile: (path: string) => FoundFile | undefined) => string) | undefined;

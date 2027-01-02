@@ -864,7 +864,6 @@ export function populateOptInCatalog(deps: {
     },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
-      daemonCtx.clusterBridges?.onMemoryReady(h);
       if (h) ensurePersistentTurnInjectionHistory();
     },
     onKnowledgeReady: (st) => {
@@ -904,6 +903,10 @@ export function populateOptInCatalog(deps: {
     defaultRelayUrl: () => {
       const configured = readConfiguredRelayUrl();
       return configured || undefined;
+    },
+    nameOverRelay: () => {
+      const name = sink.getSetting<unknown>('remote.relayLabel', null);
+      return typeof name === 'string' ? name : undefined;
     },
     isRelayedCaller: () => requestRelayedStorage.getStore() === true,
     getRelayReachabilitySnapshot: () => live.relayReachabilityController?.snapshot() ?? null,
@@ -1036,11 +1039,9 @@ export function populateOptInCatalog(deps: {
     getCallerPrincipal: () => {
       const p = requestPrincipalStorage.getStore();
       if (!p) return undefined;
-      const authSource = p.authSource === 'continuation' ? ('continuation' as const) : ('token' as const);
       if (p.kind === 'owner') {
         return {
           kind: 'owner',
-          authSource,
           ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
         };
       }
@@ -1049,7 +1050,6 @@ export function populateOptInCatalog(deps: {
           kind: 'device',
           deviceId: p.deviceId,
           scopes: p.scopes,
-          authSource,
           ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
         };
       }
@@ -1059,7 +1059,6 @@ export function populateOptInCatalog(deps: {
         kind: 'device',
         deviceId: toPrincipalKey(p),
         scopes: p.kind === 'user' && p.role === 'admin' && p.workspaceIds === undefined ? ['admin'] : ['session:read'],
-        authSource,
         ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
       };
     },

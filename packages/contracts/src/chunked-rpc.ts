@@ -69,6 +69,7 @@ export type RefusalCode =
   | 'NEEDS_CLIENT_ID'
   | 'NEEDS_HTTPS'
   | 'NO_ADDRESS'
+  | 'NO_FOLDER'
   | 'NO_NAME_AT_CLOUDFLARE'
   | 'NO_PROJECT'
   | 'NO_TAILSCALE'

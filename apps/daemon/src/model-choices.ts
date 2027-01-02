@@ -12,6 +12,7 @@ import {
   findProgramModel,
   HISTORY_AS_TEXT,
   historyBudget,
+  isLeftToProgram,
   LARGE_CONTEXT,
   LEFT_TO_PROGRAM,
   namedOption,
@@ -113,9 +114,9 @@ export class ModelChoices {
     let values = valuesOf(session, known);
     for (const { id, value } of changes) {
       const option = findOption(known, id);
-      const next = value ?? (id === THINKING_OPTION ? LEFT_TO_PROGRAM : null);
-      const isLeft = next === null || (id === THINKING_OPTION && next === LEFT_TO_PROGRAM);
-      if (!isLeft && known && !(option && takesValue(option, next))) {
+      const isLeft = value === null || (known !== undefined && id === THINKING_OPTION && isLeftToProgram(value, option));
+      const next = !isLeft ? value : id === THINKING_OPTION ? LEFT_TO_PROGRAM : null;
+      if (next !== null && !isLeft && known && !(option && takesValue(option, next))) {
         throw new Error(`${this.nameOf(program, session.model)} does not have ${valueInWords(option, { id, value: next })}.`);
       }
       values = withValue(values, id, next);

@@ -627,7 +627,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
       command: 'clipboard',
     });
     expect(parsedSwMsg).toEqual({
-      eventType: 'phone.command',
       workId: 'cmd_sw_9',
       rawCapability: 'clipboard',
       targetDeviceId: 'dev_9',

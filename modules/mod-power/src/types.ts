@@ -50,7 +50,6 @@ export interface PowerInhibitRequest {
   readonly who: string;
   readonly why: string;
   readonly mode?: PowerInhibitMode | undefined;
-  readonly preventDisplaySleep?: boolean | undefined;
 }
 
 /** One held OS inhibitor with honest per-class grant/deny reporting. */

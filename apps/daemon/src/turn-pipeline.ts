@@ -130,7 +130,7 @@ import type { AnsweredTurn } from './call-answers.ts';
 import { MAY_BE_READ } from './mid-reply-messages.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
-import { folderInWorktree } from './moved-project-folders.ts';
+import { folderInWorktree, sayWhenFolderIsGone } from './moved-project-folders.ts';
 import { removeUnheldFiles } from './tool-output-files.ts';
 import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -1587,6 +1587,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (!cwd) {
           throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
         }
+        if (!into) sayWhenFolderIsGone(daemon, ctx.session, cwd);
         recordedModel = sessionOrDefaultModel(sink, ctx.session);
         const virtualRouteCtx = {
           sessionId: ctx.session.id,

@@ -109,6 +109,8 @@ const WRITTEN_AS: Readonly<Record<string, readonly [what: string, form: string]>
   month: ['a month', '2026-01'],
   week: ['a week', '2026-W05'],
   number: ['a number', '12.50'],
+  range: ['a number', '40'],
+  color: ['a color', '#ff8800'],
 };
 
 /** The press on the button that sends an order. */
@@ -271,6 +273,7 @@ export async function snapshotControlsInternalImpl(
     const emptyFrames = readFrames && !isPdf ? [...(parsed.waitingFrames ?? []), ...otherFrames.missing] : [];
     const missing = {
       isPdf,
+      pdfs: readFrames && !isPdf ? (host.documentRequests.get(pageId)?.pdfs ?? []).map((url) => host.scrubForPage(url, pageId, page.sessionId)) : [],
       textChars: leftOut.reduce((sum, each) => sum + each.textChars, 0),
       controls: leftOut.reduce((sum, each) => sum + each.controls, 0),
       frames: host.documentRequests.get(pageId)?.stillToCome(emptyFrames) ?? emptyFrames,
@@ -298,7 +301,7 @@ export async function snapshotControlsInternalImpl(
         guard: host.guard,
         secretContained: isContained,
         extraSensitiveSelectors: host.secretFilledSelectorsByPage.get(pageId),
-        ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 || missing.isArriving || isPdf ? { missing } : {}),
+        ...(missing.textChars > 0 || missing.controls > 0 || missing.frames.length > 0 || missing.pdfs.length > 0 || missing.isArriving || isPdf ? { missing } : {}),
       });
       yield;
       // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so
@@ -910,8 +913,14 @@ export async function clickInternalImpl(
           .join('|'),
       };
     }
+    // The numbers in a name that counts on, as in a countdown, are others by the time the mouse is there.
+    const countsOn = pinnedOrigin === undefined && options?.press === undefined
+      && host.controlSnapshots.get(pageId)?.controls.some((each) => each.selector === selector && host.controlRefs.get(pageId)?.names.get(each.ref)?.hasChanged);
+    const [label = '', formSubmitLabel = '', targetSignature = ''] = [expectedState?.label, expectedState?.formSubmitLabel, expectedState?.targetSignature]
+      .map((each) => (countsOn ? each?.replace(/\d+/g, '#') : each));
     const changedSince = expectedState
       ? `
+          const _n = (text) => ${countsOn ? 'String(text).replace(/\\d+/g, \'#\')' : 'text'};
           const _s = describeNode(el);
           const _ts = resolveActivationTargets(el).map(describeNode);
           const _sub = _s.submits || _ts.some((t) => t.submits);
@@ -921,9 +930,9 @@ export async function clickInternalImpl(
           if (${JSON.stringify(expectedState.tag ?? null)} !== null && _s.tag !== ${JSON.stringify(expectedState.tag ?? '')}) return 'toctou_tag_changed';
           if (_sub !== ${JSON.stringify(Boolean(expectedState.submits))}) return 'toctou_submits_changed';
           if (${JSON.stringify(expectedState.inForm !== undefined)} && _inf !== ${JSON.stringify(Boolean(expectedState.inForm))}) return 'toctou_inform_changed';
-          if (String(_s.label || '').trim() !== ${JSON.stringify(expectedState.label ?? '')}) return 'toctou_label_changed';
-          if (_fsl !== ${JSON.stringify(expectedState.formSubmitLabel ?? '')}) return 'toctou_form_submit_changed';
-          if (_tsig !== ${JSON.stringify(expectedState.targetSignature ?? '')}) return 'toctou_targets_changed';`
+          if (_n(String(_s.label || '').trim()) !== ${JSON.stringify(label)}) return 'toctou_label_changed';
+          if (_n(_fsl) !== ${JSON.stringify(formSubmitLabel)}) return 'toctou_form_submit_changed';
+          if (_n(_tsig) !== ${JSON.stringify(targetSignature)}) return 'toctou_targets_changed';`
       : '';
     const toctouClickGuard = `${DESCRIBE_DOM_ACTIVATION_HELPER}${changedSince}`;
     const button = options?.press?.frame;
@@ -968,7 +977,7 @@ export async function clickInternalImpl(
       }
     }
     if (typeof rawVal === 'string' && rawVal.startsWith('toctou_')) {
-      throw new Error(`Nothing was pressed: "${publicSelector}" changed right before the click, as some controls do when the mouse is over them. Take a new snapshot (browser_snapshot), then click it if it is still the one you want.`);
+      throw new Error(`Nothing was pressed: "${publicSelector}" changed right before the click. Take a new snapshot (browser_snapshot), then click it if it is still the one you want.`);
     }
     if (pinnedOrigin !== undefined) {
       if (rawVal === 'origin_protocol' || rawVal === 'origin_userinfo') {
@@ -1003,8 +1012,6 @@ interface LastKey {
   readonly shiftKey?: boolean;
   /** The number of the character it writes. */
   readonly character?: number;
-  /** It is all of the text. */
-  readonly isAlone?: boolean;
 }
 
 /**
@@ -1012,11 +1019,10 @@ interface LastKey {
  * a page can send a message with Enter.
  */
 function lastKeyOf(text: string): LastKey {
-  const characters = Array.from(text);
-  const last = characters.at(-1);
+  const last = Array.from(text).at(-1);
   if (last !== undefined && !/^[ -~]$/.test(last)) return { key: NO_KEY.key, keyCode: NO_KEY.windowsVirtualKeyCode };
   const { key, code = '', windowsVirtualKeyCode: keyCode = 0, modifiers } = keyPressEvent(last ?? 'Backspace');
-  return { key, code, keyCode, shiftKey: modifiers !== 0, ...(last === undefined ? {} : { character: last.charCodeAt(0) }), isAlone: characters.length === 1 };
+  return { key, code, keyCode, shiftKey: modifiers !== 0, ...(last === undefined ? {} : { character: last.charCodeAt(0) }) };
 }
 
 /**
@@ -1034,11 +1040,11 @@ export async function typeImpl(
     const { page, cdp } = host.requireCdp(pageId);
     const expr = `(() => {
       ${FIND_ELEMENT_DEEP_HELPER}
-      const el = findEl(${JSON.stringify(selector)});
+      let el = findEl(${JSON.stringify(selector)});
       if (!el) return 'missing';
       const EDITABLE_INPUT_TYPES = new Set([
         '', 'text', 'search', 'url', 'tel', 'email', 'password',
-        'number', 'date', 'month', 'week', 'time', 'datetime-local',
+        'number', 'date', 'month', 'week', 'time', 'datetime-local', 'range', 'color',
       ]);
       const tag = (el.tagName || '').toLowerCase();
       const attrType = ((el.getAttribute && el.getAttribute('type')) || '').trim().toLowerCase();
@@ -1060,34 +1066,41 @@ export async function typeImpl(
       // Some pages lock a field only until it has the focus, to keep saved passwords out.
       if (el.readOnly) return 'locked';
       const before = el.value;
+      // These are never empty: what they can't read sets them to some value.
+      const isUnread = (idlType === 'range' && !(text.trim() && Number.isFinite(Number(text)))) || (idlType === 'color' && !/^#[0-9a-f]{6}$/i.test(text));
       el.value = text;
       // A field for a date, a time or a number empties itself when it is written in another way.
-      if (text.trim() && el.value === '') {
+      if (isUnread || (text.trim() && el.value === '')) {
         el.value = before;
         return 'other_form ' + el.type;
       }
       const key = ${isPasted ? 'undefined' : JSON.stringify(lastKeyOf(text))};
-      const hasKeys = key && (text || before) && !/^(?:date|month|week|time|datetime-local)$/.test(idlType);
+      const hasKeys = key && (text || before) && !/^(?:date|month|week|time|datetime-local|range|color)$/.test(idlType);
       const strike = (type, keyCode = key.keyCode) =>
         el.dispatchEvent(new KeyboardEvent(type, { ...key, keyCode, charCode: type === 'keypress' ? keyCode : 0, bubbles: true, cancelable: true, composed: true }));
-      let isTaken = false;
-      if (hasKeys) {
-        // The page hears the last key while the field holds what comes before it, as from a person.
-        el.value = ${JSON.stringify(Array.from(text).slice(0, -1).join(''))} || before;
-        const goesOn = strike('keydown') && (!key.character || strike('keypress', key.character));
-        // A page can write a single character itself, such as one digit of a code.
-        isTaken = !goesOn && key.isAlone && el.value === text;
-      }
-      if (!isTaken) {
-        el.value = text;
-        try { el.setSelectionRange(text.length, text.length); } catch { /* A field for a number or an address has no cursor to set. */ }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      if (hasKeys) strike('keyup');
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return 'ok';
+      const finish = (isTaken) => {
+        if (!isTaken) {
+          el.value = text;
+          try { el.setSelectionRange(text.length, text.length); } catch { /* A field for a number or an address has no cursor to set. */ }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (hasKeys) strike('keyup');
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'ok';
+      };
+      if (!hasKeys) return finish(false);
+      // The page hears the last key while the field holds what comes before it, and has heard of that, as from a person.
+      const start = ${JSON.stringify(Array.from(text).slice(0, -1).join(''))};
+      el.value = start || before;
+      if (start) el.dispatchEvent(new Event('input', { bubbles: true }));
+      // A page can draw the field anew for that.
+      if (el.isConnected === false) el = findEl(${JSON.stringify(selector)}) || el;
+      const held = el.value;
+      if (strike('keydown') && (!key.character || strike('keypress', key.character))) return finish(false);
+      // It can do something with the key itself: write a digit of a code, or make an entry of a list of what was typed.
+      return new Promise((resolve) => { setTimeout(resolve); }).then(() => finish(el.value !== held || el.value === text));
     })()`;
-    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
+    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true, isAwaited: true });
     const found = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
     const status = found === 'rich' ? await typeRichText(host, cdp, selector, text, frame) : found;
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
@@ -1096,7 +1109,7 @@ export async function typeImpl(
     if (status === 'off') throw new Error(sayOff(`"${safeSelector}"`));
     if (status === 'locked') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" can only be read. The page may fill it itself, such as from a calendar that a click opens, or want something else first.`);
     const written = status.startsWith('other_form ') ? WRITTEN_AS[status.slice('other_form '.length)] : undefined;
-    if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]} only as ${written[1]}. What was in it is still there.`);
+    if (written) throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes ${written[0]}, and only when it is written like ${written[1]}. What was in it is still there.`);
     if (status === 'rejected') throw new Error(`Nothing was ${isPasted ? 'pasted' : 'typed'}: "${safeSelector}" takes no text now.`);
     if (status === 'unshown') throw new Error(`"${safeSelector}" got the text and shows nothing new. Look at the page with browser_snapshot before you type it again.`);
     if (status !== 'ok') throw new Error(`Input not found for selector "${safeSelector}"`);

@@ -61,15 +61,16 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
-  /** Tailscale and Cloudflare are among the pages about the machines. */
+  /** Tailscale, Cloudflare and the linked computers are among the pages about the machines. */
   readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab | WayIn> | undefined;
   readonly phoneExecutor?: PhoneNodeExecutor | undefined;
   readonly connections?: AppConnections | undefined;
   readonly onNotify: Notify;
 }) {
   const { tab: asked, seq } = resolveTabDeepLink<PlacesTab | WayIn>(initialTab);
-  const wayIn = asked === 'tailscale' || asked === 'cloudflare' ? asked : undefined;
-  const wanted = asked === 'tailscale' || asked === 'cloudflare' ? 'infra' : asked;
+  const isWayIn = asked === 'tailscale' || asked === 'cloudflare' || asked === 'links';
+  const wayIn = isWayIn ? asked : undefined;
+  const wanted = isWayIn ? 'infra' : asked;
   const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const { pageRef } = useAskedTab('places', (next) => setTab(TABS.find(([id]) => id === next)?.[0] ?? 'mcp'));
   const isPage = pagesFor<PlacesTab>(state, TAB_CALLS, PLACES_MODULES);

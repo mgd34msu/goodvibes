@@ -143,6 +143,8 @@ export interface RememberedRule {
   readonly host?: string | undefined;
   /** The answer was there before the card, so the user hasn't looked at what this allows. */
   readonly inAdvance?: boolean | undefined;
+  /** Of `--allowed-tools` and `--disallowed-tools`: never stored, so that none is left when the run can't take it back. */
+  readonly isForRun?: boolean | undefined;
   readonly action: 'allow' | 'deny';
   readonly createdAt?: number | undefined;
 }

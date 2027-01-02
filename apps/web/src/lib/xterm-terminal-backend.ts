@@ -12,7 +12,6 @@ import type {
 } from './terminal-backend.ts';
 
 class XtermTerminalBackend implements TerminalBackend {
-  readonly kind = 'xterm' as const;
   private readonly term: Terminal;
   private readonly fitAddon: FitAddon;
   private disposed = false;
@@ -26,6 +25,8 @@ class XtermTerminalBackend implements TerminalBackend {
       scrollback: 5000,
       convertEol: options.convertEol,
       theme: options.theme,
+      // White text on a light page, and black text on a dark one, could not be read.
+      minimumContrastRatio: 4.5,
       linkHandler: {
         allowNonHttpProtocols: false,
         activate: (event, address) => {
@@ -53,7 +54,6 @@ class XtermTerminalBackend implements TerminalBackend {
 
   open(host: HTMLElement): void {
     host.setAttribute('data-terminal-surface', 'true');
-    host.setAttribute('data-terminal-backend', 'xterm');
     this.term.open(host);
   }
 

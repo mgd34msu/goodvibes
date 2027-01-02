@@ -20,6 +20,7 @@ import { CLI_VERSION } from './version.ts';
 export { CLI_VERSION };
 
 export const IMPORT_USAGE = 'goodvibes sessions import [<program> [<id>...]] [--all] [--json]';
+export const SUPPORT_BUNDLE_USAGE = 'goodvibes support-bundle [export <file>|inspect <file>]';
 
 /** Lightweight local resolver matching `@goodvibes/daemon` without importing the daemon graph. */
 export function resolveGoodVibesV4HomeFast(): string {

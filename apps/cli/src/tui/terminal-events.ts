@@ -1731,7 +1731,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       const fallback = listedChats(tui.client.getState())
-        .find((s) => s.id !== deletedId && (!tui.deps.sshActive || s.driverId === 'native'));
+        .find((s) => s.id !== deletedId && !s.archived && (!tui.deps.sshActive || s.driverId === 'native'));
       if (fallback) {
         actions.setSessionId(fallback.id);
         actions.setTransientStatus('The chat you were in was deleted. This is another one');

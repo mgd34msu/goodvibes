@@ -1,4 +1,4 @@
-/** The board and the proposed skills. Under Work each has its own tab; the Library shows only the skills. */
+/** The board and the proposed skills. Under Work each has its own tab while skills are on; the Library shows only the skills. */
 import { useState } from 'react';
 import { Kanban, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
@@ -40,7 +40,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
 
   return (
     <div className="gv-dest-stack" data-testid="ecosystem-ops-panel">
-      {!isOnlySkills && (
+      {!isOnlySkills && !areSkillsOff && (
         <div className="gv-row-wrap" style={{ gap: 6 }}>
           {TABS.map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>

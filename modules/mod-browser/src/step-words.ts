@@ -59,7 +59,7 @@ function doing({ action, saved, text, value, key, deltaY, accept }: StepOnPage, 
     // In a list that takes several, one that is chosen already is taken back.
     case 'select': return `Choose ${control?.takesSeveral ? 'or take back ' : ''}${named(value ?? text ?? '')} in ${it}`;
     case 'press': return `Press ${key ?? 'Enter'} ${control && hasContent(control) ? 'in' : 'on'} ${it}`;
-    case 'scroll': return it && deltaY === undefined ? `Scroll to ${it}` : `Scroll ${(deltaY ?? 0) < 0 ? 'up' : 'down'}${it ? ` at ${it}` : ''}`;
+    case 'scroll': return it && !deltaY ?`Scroll to ${it}` : `Scroll ${(deltaY ?? 0) < 0 ? 'up' : 'down'}${it ? ` at ${it}` : ''}`;
     case 'answer': {
       if (box?.type === 'alert') return `Close the message ${named(box.message)}`;
       if (box?.type === 'beforeunload') return accept ? 'Leave the page' : 'Stay on the page';

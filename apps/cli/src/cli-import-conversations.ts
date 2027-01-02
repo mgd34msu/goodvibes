@@ -108,9 +108,10 @@ export async function runImportConversations(
   const lists = await Promise.all(chosen.map((asked) => readRows(client, asked, parsed.showAll ? undefined : cwd, () => false, complain)));
   const rows = lists.flatMap((list) => list.rows).sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
   const problems = lists.flatMap(({ problem }) => problem ?? []);
+  const exitCode = problems.length === lists.length ? 1 : 0;
   if (isJson) {
     out(`${JSON.stringify({ conversations: rows, problems }, null, 2)}\n`);
-    return 0;
+    return exitCode;
   }
   for (const row of rows) {
     const at = row.lastUsedAt === undefined ? '' : new Date(row.lastUsedAt).toLocaleString(DATE_LANGUAGE);
@@ -119,5 +120,5 @@ export async function runImportConversations(
   }
   if (rows.length === 0 && problems.length < lists.length) say(parsed.showAll ? 'No conversations.' : `No conversations in ${cwd}. With --all you see those of all folders.`);
   for (const problem of problems) complain(problem);
-  return 0;
+  return exitCode;
 }

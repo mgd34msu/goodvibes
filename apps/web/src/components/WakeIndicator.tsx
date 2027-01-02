@@ -48,7 +48,7 @@ export function WakeBanner(props: {
   return (
     <div className="gv-wake-banner" role="status" aria-live="polite">
       <span className="gv-row">
-        <span className={`gv-wake-dot ${state === 'armed' || state === 'capturing' ? 'pulsing' : ''}`} />
+        <span className={`gv-dot ${state === 'armed' || state === 'capturing' ? 'running' : ''}`} style={{ flex: 'none' }} />
         <strong>{bannerText(state, phrase, detail)}</strong>
       </span>
       <button type="button" className="gv-btn" style={{ whiteSpace: 'nowrap' }} onClick={onDisable}>

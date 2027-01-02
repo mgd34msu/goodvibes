@@ -2,10 +2,13 @@
  * Where the folders led that the user has added: projects, folders attached to a chat, and the folder a chat works in
  * when it isn't that of its project. Kept over restarts, as a command can change a link while the service is stopped.
  */
-import { mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import type { SessionRecord } from '@goodvibes/contracts';
 import { onceAfterImport, type EventSink } from '@goodvibes/kernel';
 import { assertWithinWorkspace, isPathAtOrInside, resolvePathThroughSymlinks, useProjectPlaces } from '@goodvibes/sandbox';
+import type { DaemonContext } from './daemon-context.ts';
 
 export const PROJECT_PLACES_SETTING = 'projects.places';
 
@@ -14,6 +17,29 @@ export function folderInWorktree(worktree: string, projectFolder: string): strin
   // The commit can have a link there that leads out of the worktree.
   mkdirSync(assertWithinWorkspace(worktree, projectFolder), { recursive: true });
   return join(worktree, projectFolder);
+}
+
+/**
+ * Says once in a chat that the folder it works in is gone, and where another one is chosen: what the agent does there fails,
+ * which stands only in the steps of a reply. The folder of the assistant is GoodVibes' own, so that one is made again.
+ */
+export function sayWhenFolderIsGone({ engine, sink }: Pick<DaemonContext, 'engine' | 'sink'>, session: SessionRecord, folder: string): void {
+  if (existsSync(folder)) return;
+  if (session.assistant) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    return;
+  }
+  const project = sink.getProject(session.projectId)?.path;
+  const isProjectGone = project !== undefined && !existsSync(project);
+  const gone = isProjectGone ? project : folder;
+  engine.addNote({
+    sessionId: engine.userSessionOf(session.id),
+    id: `no_folder_${createHash('sha256').update(gone).digest('hex').slice(0, 24)}`,
+    tone: 'error',
+    text: isProjectGone
+      ? `The folder of this project isn't there: ${gone}. If you moved or renamed it, add the new one with + at Projects in the web app, or open the terminal app in it, and then move this chat to that project. If it is on a drive, connect the drive.`
+      : `The folder this chat works in isn't there: ${gone}. Put it back, or go on in a new chat.`,
+  });
 }
 
 /** Where a folder leads now. One that can't be followed leads nowhere else. */

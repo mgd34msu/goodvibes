@@ -25,7 +25,6 @@ import {
   extractDarwinSleepWatchOwner,
   linuxInhibitChildArgs,
   linuxSleepMonitorArgs,
-  linuxSleepWatchOwnerMatchRule,
   parsePmsetPowerSource,
   parsePsElapsedSeconds,
   pidIsOwnedAndAlive,
@@ -490,7 +489,6 @@ describe('mod-power: contained OS backends & env sanitization', () => {
       classes: ['idle', 'sleep', 'handle-lid-switch'],
       who: 'GoodVibes',
       why: 'Remote session',
-      preventDisplaySleep: true,
     });
     expect(handle).not.toBeNull();
     expect(handle!.backend).toBe('caffeinate');
@@ -498,7 +496,7 @@ describe('mod-power: contained OS backends & env sanitization', () => {
     expect(handle!.deniedClasses).toEqual(['handle-lid-switch']);
 
     const started = JSON.parse(await startedPromise) as { argv: string[]; env: Record<string, string> };
-    expect(started.argv).toEqual(['-i', '-s', '-d', '-w', String(process.pid)]);
+    expect(started.argv).toEqual(['-i', '-s', '-w', String(process.pid)]);
     expect(started.env['ANTHROPIC_API_KEY']).toBeUndefined();
     expect(started.env['DAEMON_ADMIN_TOKEN']).toBeUndefined();
 
@@ -584,7 +582,7 @@ describe('mod-power: contained OS backends & env sanitization', () => {
     expect(parsePmsetPowerSource('unexpected output')).toBe('unknown');
 
     expect(caffeinateArgs(['idle', 'sleep'], 1234)).toEqual(['-i', '-s', '-w', '1234']);
-    expect(caffeinateArgs(['idle', 'handle-lid-switch'], 1234, { preventDisplaySleep: true })).toEqual(['-i', '-d', '-w', '1234']);
+    expect(caffeinateArgs(['idle', 'handle-lid-switch'], 1234)).toEqual(['-i', '-w', '1234']);
 
     expect(darwinSleepEdgeFromLogLine('Filtering the log data using "process == kernel"')).toBeNull();
     expect(darwinSleepEdgeFromLogLine(JSON.stringify({ eventMessage: 'PMRD: System Sleep' }))).toBe(true);
@@ -1140,11 +1138,6 @@ describe('mod-power: Cycle 8 hardening (#44, #45, #58, #59)', () => {
     const busctlArgs = linuxSleepMonitorArgs('busctl', 4242);
     expect(busctlArgs.some((arg) => arg.includes('org.goodvibes.SleepWatch'))).toBe(false);
     expect(busctlArgs.some((arg) => arg.includes("sender='org.freedesktop.login1'"))).toBe(true);
-
-    // Legacy exported helper itself is pinned to login1 sender + path
-    const legacyRule = linuxSleepWatchOwnerMatchRule(4242);
-    expect(legacyRule).toContain("sender='org.freedesktop.login1'");
-    expect(legacyRule).toContain("path='/org/freedesktop/login1'");
 
     const edges: boolean[] = [];
     const parse = createLinuxPrepareForSleepParser((sleeping) => edges.push(sleeping));

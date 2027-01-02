@@ -80,7 +80,7 @@ export function isPluginAllowedByAllowlist(
 }
 
 /**
- * Emit a `plugin.changed` live notification to all non-peer, non-continuation WS/SSE sessions.
+ * Emit a `plugin.changed` live notification to all WS/SSE connections but those of linked computers and those for one chat.
  */
 export function emitPluginChangedEvent(
   daemon: DaemonContext,

@@ -475,6 +475,11 @@ export class AcpAccounts {
     return { ok: true };
   }
 
+  /** Whether something that was entered in a sign-in is kept for the agent. */
+  hasValues(account: ProgramAccount): boolean {
+    return Object.keys(this.storedValues(account)).length > 0;
+  }
+
   /** The agent was removed from GoodVibes: what was entered for it goes too. */
   remove(account: ProgramAccount): void {
     this.options.secrets.delete(this.secretKey(account));

@@ -3549,9 +3549,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (this.closed) return;
     this.db.query(`
       INSERT INTO external_protocol_runs (
-        id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at
+        id, kind, session_id, principal_key, model, turn_id, status, output, error, next_json, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         kind = excluded.kind,
         session_id = excluded.session_id,
@@ -3561,6 +3561,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         status = excluded.status,
         output = excluded.output,
         error = excluded.error,
+        next_json = excluded.next_json,
         updated_at = excluded.updated_at
     `).run(
       record.id,
@@ -3572,6 +3573,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       record.status,
       record.output ?? null,
       record.error ?? null,
+      record.next ? JSON.stringify(record.next) : null,
       record.createdAt,
       record.updatedAt,
     );
@@ -3580,7 +3582,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   getExternalProtocolRun(id: string): ExternalProtocolRunRecord | null {
     if (this.closed) return null;
     const row = this.db.query<RawExternalProtocolRunRow, [string]>(
-      'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE id = ?',
+      'SELECT * FROM external_protocol_runs WHERE id = ?',
     ).get(id);
     return row ? rowToExternalProtocolRun(row) : null;
   }
@@ -3595,12 +3597,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const statuses = opts?.statuses?.filter((s) => s.length > 0) ?? [];
     if (statuses.length === 0) {
       return this.db.query<RawExternalProtocolRunRow, [number]>(
-        'SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs ORDER BY updated_at DESC, id DESC LIMIT ?',
+        'SELECT * FROM external_protocol_runs ORDER BY updated_at DESC, id DESC LIMIT ?',
       ).all(limit).map(rowToExternalProtocolRun);
     }
     const placeholders = statuses.map(() => '?').join(', ');
     return this.db.query<RawExternalProtocolRunRow, (string | number)[]>(
-      `SELECT id, kind, session_id, principal_key, model, turn_id, status, output, error, created_at, updated_at FROM external_protocol_runs WHERE status IN (${placeholders}) ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      `SELECT * FROM external_protocol_runs WHERE status IN (${placeholders}) ORDER BY updated_at DESC, id DESC LIMIT ?`,
     ).all(...statuses, limit).map(rowToExternalProtocolRun);
   }
 
@@ -3710,6 +3712,18 @@ export type ExternalProtocolRunStatus =
   | 'failed'
   | 'canceled';
 
+/** What a run does once its chat is free. */
+export interface ExternalProtocolRunNext {
+  /** It waits for a signal or a time, and sends its message after that. */
+  readonly wait?: {
+    readonly prompt: string;
+    readonly signalName?: string | undefined;
+    readonly wakeAt?: number | undefined;
+  } | undefined;
+  /** It goes on with these messages, which wait in the queue. */
+  readonly messageIds?: readonly string[] | undefined;
+}
+
 export interface ExternalProtocolRunRecord {
   readonly id: string;
   readonly kind: ExternalProtocolRunKind;
@@ -3720,6 +3734,7 @@ export interface ExternalProtocolRunRecord {
   readonly status: ExternalProtocolRunStatus;
   readonly output?: string | undefined;
   readonly error?: string | undefined;
+  readonly next?: ExternalProtocolRunNext | undefined;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -3734,6 +3749,7 @@ interface RawExternalProtocolRunRow {
   status: string;
   output: string | null;
   error: string | null;
+  next_json: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -3759,6 +3775,7 @@ function rowToExternalProtocolRun(row: RawExternalProtocolRunRow): ExternalProto
     status,
     ...(row.output !== null ? { output: row.output } : {}),
     ...(row.error !== null ? { error: row.error } : {}),
+    ...(row.next_json !== null ? { next: JSON.parse(row.next_json) as ExternalProtocolRunNext } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

@@ -14,7 +14,6 @@ import {
   StepUpService,
   base64UrlDecode,
   base64UrlEncode,
-  buildPairingHandoffUrl,
   createMemoryRelaySocketPair,
   createRemoteAccessModule,
   decodeCosePublicKey,
@@ -23,8 +22,6 @@ import {
   encodeStepUpAssertionHeader,
   encodeTunnelMessage,
   encryptWebPushPayload,
-  evaluateOriginPosture,
-  evaluatePairingReach,
   generateRelayIdentity,
   isRelayTunneledRequest,
   validateHttpBaseUrl,
@@ -325,7 +322,7 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('re-checks minter/target revocation atomically AFTER async relayIdentity.getOrCreate() yield', async () => {
+  test('re-checks target revocation atomically AFTER async relayIdentity.getOrCreate() yield', async () => {
     const db = new Database(':memory:');
     try {
       const harness = createTestModuleHarness({ db });
@@ -333,7 +330,7 @@ describe('mod-remote-access', () => {
 
       // Pair an active device that will be revoked mid-flight during async relayIdentity.getOrCreate()
       const offer = svc.createPairingCode();
-      const paired = svc.redeemPairingCode({ code: offer.code, deviceName: 'Minter Phone', principalId: 'user-1' });
+      const paired = svc.redeemPairingCode({ code: offer.code, deviceName: 'Target Tablet', principalId: 'user-2' });
 
       let releaseIdentity!: () => void;
       const identityGate = new Promise<void>((resolve) => { releaseIdentity = resolve; });
@@ -346,40 +343,13 @@ describe('mod-remote-access', () => {
         return realIdentity;
       };
 
-      // 1. Start createPairingHandoff while minter is active -> revoke minter during async yield -> MUST reject with 0 leaked rows
-      const handoffPromise = svc.createPairingHandoff({
-        baseUrl: 'https://app.goodvibes.example',
-        offers: ['relay'],
-        relayUrl: 'wss://relay.goodvibes.example/ws',
-        mintedBy: paired.device.id,
-      });
-      svc.revokeDevice(paired.device.id, 'compromised');
-      releaseIdentity();
-      await expect(handoffPromise).rejects.toMatchObject({ code: 'FORBIDDEN' });
-
-      const remainingPairCodes = db.query<{ c: number }, [string]>(
-        'SELECT COUNT(*) AS c FROM mod_pairing_codes WHERE minted_by = ?',
-      ).get(paired.device.id)?.c ?? 0;
-      expect(remainingPairCodes).toBe(0);
-      expect(svc.relayCodes.list(true).length).toBe(0);
-
-      // 2. Pair a second device and test relay.pairing.mint revocation TOCTOU across async relayIdentity.getOrCreate()
-      const offer2 = svc.createPairingCode();
-      const paired2 = svc.redeemPairingCode({ code: offer2.code, deviceName: 'Target Tablet', principalId: 'user-2' });
-      let releaseIdentity2!: () => void;
-      const identityGate2 = new Promise<void>((resolve) => { releaseIdentity2 = resolve; });
-      svc.relayIdentity.getOrCreate = async (): Promise<RelayIdentityKeyPair> => {
-        await identityGate2;
-        return realIdentity;
-      };
-
       const mintPromise = harness.callRpc('relay.pairing.mint', {
-        deviceId: paired2.device.id,
+        deviceId: paired.device.id,
         name: 'Tablet Relay',
         relayUrl: 'wss://relay.goodvibes.example/ws',
       });
-      svc.revokeDevice(paired2.device.id, 'stolen');
-      releaseIdentity2();
+      svc.revokeDevice(paired.device.id, 'stolen');
+      releaseIdentity();
       await expect(mintPromise).rejects.toThrow(/That device was removed/);
       expect(svc.relayCodes.list(true).length).toBe(0);
 
@@ -390,21 +360,13 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('RelayCodeStore prunes expired pairing-handoff relay codes via beforeQuery across isCodeActive, verify, list, and mint', async () => {
+  test('RelayCodeStore prunes the relay code of an expired pairing code via beforeQuery across isCodeActive, verify, list, and mint', () => {
     const db = new Database(':memory:');
     try {
       let now = 1_700_000_000_000;
       const svc = new RemoteAccessService(db, () => now);
-      const handoff = await svc.createPairingHandoff({
-        baseUrl: 'https://app.goodvibes.example',
-        offers: ['relay'],
-        relayUrl: 'wss://relay.goodvibes.example/ws',
-        ttlMs: 60_000,
-      });
-      expect(handoff.relayPairing).toBeDefined();
-      const parsedB64 = handoff.relayPairing!.slice('gvrelay1.'.length);
-      const parsed = JSON.parse(new TextDecoder().decode(base64UrlDecode(parsedB64))) as { c: string };
-      const relayCode = parsed.c;
+      const offer = svc.createPairingCode({ ttlMs: 60_000 });
+      const relayCode = svc.relayCodes.mint({ deviceId: offer.id, name: 'Phone' }).code;
 
       // Active before expiry
       expect(svc.relayCodes.isCodeActive(relayCode)).toBe(true);
@@ -455,7 +417,7 @@ describe('mod-remote-access', () => {
     expect(isRelayTunneledRequest({})).toBe(false);
   });
 
-  test('remote.pairingQr, remote.createPairingCode, and pairing.handoff.create enforce getCallerPrincipal() mintedBy attribution', async () => {
+  test('remote.pairingQr and remote.createPairingCode enforce getCallerPrincipal() mintedBy attribution', async () => {
     const db = new Database(':memory:');
     try {
       let currentCaller: RemoteAccessCallerPrincipal | undefined = { kind: 'owner' };
@@ -469,23 +431,15 @@ describe('mod-remote-access', () => {
       const initialOffer = svc.createPairingCode();
       const devA = svc.redeemPairingCode({ code: initialOffer.code, deviceName: 'Device A', principalId: 'user-a' });
 
-      // 1. Non-owner missing deviceId is refused on all three RPCs
+      // 1. Non-owner missing deviceId is refused on both RPCs
       currentCaller = { kind: 'device' };
       await expect(harness.callRpc('remote.pairingQr', {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(harness.callRpc('remote.createPairingCode', {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
-      await expect(harness.callRpc('pairing.handoff.create', { baseUrl: 'https://app.goodvibes.example' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-      // 2. Non-owner with valid deviceId cannot spoof another mintedBy in pairing.handoff.create
+      // 2. Non-owner mints via both RPCs -> minted_by is caller.deviceId
       currentCaller = { kind: 'device', deviceId: devA.device.id };
-      await expect(harness.callRpc('pairing.handoff.create', {
-        baseUrl: 'https://app.goodvibes.example',
-        mintedBy: 'dev_someone_else',
-      })).rejects.toThrow('in its own name');
-
-      // 3. Non-owner mints via all three RPCs -> minted_by is FORCED to caller.deviceId
       const qrRes = await harness.callRpc<{ id: string; code: string }>('remote.pairingQr', { baseUrl: 'https://app.goodvibes.example' });
       const codeRes = await harness.callRpc<{ id: string; code: string }>('remote.createPairingCode', {});
-      const handoffRes = await harness.callRpc<{ code: string }>('pairing.handoff.create', { baseUrl: 'https://app.goodvibes.example' });
 
       const rows = db.query<{ id: string; minted_by: string | null }, [string, string]>(
         'SELECT id, minted_by FROM mod_pairing_codes WHERE id IN (?, ?)',
@@ -493,16 +447,10 @@ describe('mod-remote-access', () => {
       expect(rows.length).toBe(2);
       for (const r of rows) expect(r.minted_by).toBe(devA.device.id);
 
-      const handoffRow = db.query<{ minted_by: string | null }, [string]>(
-        'SELECT minted_by FROM mod_pairing_codes WHERE code_hash = ?',
-      ).get(createHash('sha256').update(handoffRes.code).digest('hex'));
-      expect(handoffRow?.minted_by).toBe(devA.device.id);
-
       // Revoking devA invalidates all codes minted by devA!
       svc.revokeDevice(devA.device.id, 'test');
       expect(() => svc.redeemPairingCode({ code: qrRes.code, deviceName: 'Child', principalId: 'u' })).toThrow();
       expect(() => svc.redeemPairingCode({ code: codeRes.code, deviceName: 'Child', principalId: 'u' })).toThrow();
-      expect(() => svc.redeemPairingCode({ code: handoffRes.code, deviceName: 'Child', principalId: 'u' })).toThrow();
 
       harness.dispose();
     } finally {
@@ -518,13 +466,6 @@ describe('mod-remote-access', () => {
 
     expect(validateHttpBaseUrl('https://app.goodvibes.example///')).toBe('https://app.goodvibes.example');
     expect(validateHttpBaseUrl('https://app.goodvibes.example/sub/path///')).toBe('https://app.goodvibes.example/sub/path');
-
-    const handoffUrl = buildPairingHandoffUrl({
-      baseUrl: 'https://app.goodvibes.example/ui///',
-      code: 'GVP-abc123',
-      offers: ['passkey'],
-    });
-    expect(handoffUrl).toBe('https://app.goodvibes.example/ui/#pair=GVP-abc123&offers=passkey');
   });
 
   test('RelayTunnelClient closes WebSocket on rid mismatch, relay error frames, and failed Noise-NK handshake', async () => {
@@ -727,35 +668,24 @@ describe('mod-remote-access', () => {
     }
   });
 
-  test('QR payload overflow (>520 bytes) rolls back DB rows atomically in createPairingHandoff, remote.pairingQr, and relay.pairing.mint', async () => {
+  test('QR payload overflow (>520 bytes) rolls back DB rows atomically in remote.pairingQr and relay.pairing.mint', async () => {
     const db = new Database(':memory:');
     try {
       const harness = createTestModuleHarness({ db });
       const svc = harness.getService();
       const longBaseUrl = `https://app.goodvibes.example/${'a'.repeat(510)}`;
 
-      // 1. createPairingHandoff with includeQr: true and >520-byte URL
-      await expect(svc.createPairingHandoff({
-        baseUrl: longBaseUrl,
-        offers: ['relay'],
-        relayUrl: 'wss://relay.goodvibes.example/ws',
-        includeQr: true,
-      })).rejects.toThrow(/QR/i);
-      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()?.c).toBe(0);
-      expect(svc.relayCodes.list(true).length).toBe(0);
-
-      // 2. remote.pairingQr with >520-byte URL
+      // 1. remote.pairingQr with >520-byte URL
       await expect(harness.callRpc('remote.pairingQr', { baseUrl: longBaseUrl })).rejects.toThrow(/QR/i);
       expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()?.c).toBe(0);
 
-      // 3. relay.pairing.mint with huge label causing gvrelay1.* payload > 520 bytes
+      // 2. relay.pairing.mint with a relay address causing gvrelay1.* payload > 520 bytes
       const offer = svc.createPairingCode();
       const paired = svc.redeemPairingCode({ code: offer.code, deviceName: 'Phone', principalId: 'owner' });
       await expect(harness.callRpc('relay.pairing.mint', {
         deviceId: paired.device.id,
         name: 'Relay',
-        relayUrl: 'wss://relay.goodvibes.example/ws',
-        label: 'L'.repeat(400),
+        relayUrl: `wss://relay.goodvibes.example/${'r'.repeat(400)}/ws`,
       })).rejects.toThrow(/QR/i);
       expect(svc.relayCodes.list(true).length).toBe(0);
 
@@ -970,61 +900,12 @@ describe('mod-remote-access', () => {
     reg.stop();
   });
 
-  test('evaluateOriginPosture and evaluatePairingReach reject non-HTTP/WS schemes as invalid/unreachable', () => {
-    for (const badOrigin of ['javascript:alert(1)', 'file:///etc/passwd', 'ftp://files.example.com', 'data:text/html,hi']) {
-      const posture = evaluateOriginPosture(badOrigin);
-      expect(posture.posture).toBe('invalid');
-      expect(posture.scheme).toBe('other');
-      expect(posture.reachableFromPhone).toBe(false);
-      expect(posture.secureContext).toBe(false);
-      expect(posture.webPushCapable).toBe(false);
-      expect(posture.passkeyCapable).toBe(false);
-      expect(posture.capabilities.every((c) => !c.available)).toBe(true);
-
-      const reach = evaluatePairingReach(badOrigin);
-      expect(reach.otherDevices).toBe(false);
-    }
-  });
-
   test('base64UrlDecode rejects malformed length % 4 === 1 inputs', () => {
     for (const bad of ['a', 'abcde', 'A'.repeat(9)]) {
       expect(() => base64UrlDecode(bad)).toThrow(/Invalid base64url encoding/i);
     }
     expect(base64UrlDecode('')).toEqual(new Uint8Array(0));
     expect(base64UrlDecode('YQ')).toEqual(new Uint8Array([0x61]));
-  });
-
-  test('PairingAuthorityStore.applySnapshot advances revision when stale-revision snapshot inserts a new tombstone', () => {
-    const db = new Database(':memory:');
-    const peerDb = new Database(':memory:');
-    try {
-      const svc = new RemoteAccessService(db);
-      const peerSvc = new RemoteAccessService(peerDb);
-
-      // Peer pairs and revokes a device unknown to `svc` (revision stays small, e.g. 2)
-      const peerOffer = peerSvc.createPairingCode();
-      const peerDev = peerSvc.redeemPairingCode({ code: peerOffer.code, deviceName: 'Remote Phone', principalId: 'owner' });
-      peerSvc.revokeDevice(peerDev.device.id, 'peer-revoked');
-      const staleWithTombstone = peerSvc.authority.exportSnapshot();
-      expect(staleWithTombstone.revocations.some((r) => r.deviceId === peerDev.device.id)).toBe(true);
-
-      // Bump local revision past peer's revision so `isNewer` is false
-      const higherRev = staleWithTombstone.revision + 5;
-      svc.authority.bumpRevision(higherRev);
-      expect(svc.authority.getRevision()).toBe(higherRev);
-
-      const first = svc.authority.applySnapshot(staleWithTombstone);
-      expect(first.applied).toBe(true);
-      expect(first.revision).toBe(higherRev + 1);
-
-      // Re-applying identical snapshot is idempotent (no further revision bump)
-      const second = svc.authority.applySnapshot(staleWithTombstone);
-      expect(second.applied).toBe(false);
-      expect(second.revision).toBe(higherRev + 1);
-    } finally {
-      peerDb.close();
-      db.close();
-    }
   });
 
   test('stepup.registration.complete uses normalized policy.expectedOrigins when p.expectedOrigin is omitted', async () => {

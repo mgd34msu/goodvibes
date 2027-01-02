@@ -373,7 +373,7 @@ export function extractStructuredPluginPanel(
 function metricToneClass(tone: PluginPanelMetricTone | undefined): string {
   if (tone === 'good') return 'gv-pill gv-pill-ok';
   if (tone === 'warn') return 'gv-pill gv-pill-warn';
-  if (tone === 'bad') return 'gv-pill gv-pill-bad';
+  if (tone === 'bad') return 'gv-pill gv-pill-danger';
   return 'gv-pill';
 }
 

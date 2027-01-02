@@ -3,6 +3,7 @@ import { findBrowserProfiles, readHistory, type BrowserProfile, type HistoryPart
 import type { CdpSessionClient } from './cdp-client.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import { isFrameSeen, markCardFrame } from './frames.ts';
+import { KEY_UP_HELPER } from './rich-text.ts';
 import {
   executeSecretFillBatch,
   type FieldProblem,
@@ -33,7 +34,8 @@ function formsOf(fieldName: string | undefined, value: string): readonly string[
  * `typeInto(el, forms, byDigits)` types as a person does, so that a field which puts in spaces or keeps its content itself
  * takes it, and looks whether it is there. A field that takes nothing that is typed gets it set.
  */
-const TYPE_HELPER = `function typeInto(el, forms, byDigits) {
+const TYPE_HELPER = `${KEY_UP_HELPER}
+  function typeInto(el, forms, byDigits) {
     const digits = (text) => String(text || '').replace(/\\D+/g, '');
     const tell = (type) => el.dispatchEvent(new Event(type, { bubbles: true }));
     if (el.tagName.toLowerCase() === 'select') {
@@ -62,6 +64,7 @@ const TYPE_HELPER = `function typeInto(el, forms, byDigits) {
         el.focus();
         write(form);
         if (!has(form)) continue;
+        tellKeyUp(el, form);
         tell('change');
         el.blur();
         return true;
@@ -382,10 +385,12 @@ export async function fillSecretBatchImpl(
                 return typeInto(el, ${JSON.stringify(forms)}, true);
               }
               return ${typedOnlyThere(fieldName, `(() => {
+                ${KEY_UP_HELPER}
                 el.focus();
                 el.value = ${JSON.stringify(value)};
                 ${short === value ? '' : `if (el.maxLength > 0 && el.maxLength < ${value.length}) el.value = ${JSON.stringify(short)};`}
                 el.dispatchEvent(new Event('input', { bubbles: true }));
+                tellKeyUp(el, el.value);
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 return true;
               })()`)};

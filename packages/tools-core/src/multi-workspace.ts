@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertLeadsWhereAdded,
@@ -67,6 +67,10 @@ export type WorkspacePathInspection =
       readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'read-only';
       readonly error: string;
     };
+
+/** A folder of the workspace, mostly that of the project, is gone. Nothing in it can be read, and nothing is written in its place. */
+export const folderNotThere = (folder: string): string =>
+  `The folder "${folder}" isn't there. It may have been moved, renamed or deleted, or its drive isn't connected.`;
 
 function normalizeComparePath(p: string): string {
   const norm = p.length > 1 ? withSlashes(p).replace(/\/+$/, '') : p;
@@ -325,7 +329,7 @@ export function inspectWorkspacePathNoSymlinks(
 
   const absRoot = resolve(workspaceRoot);
   const canonicalRoot = resolvePathThroughSymlinks(absRoot);
-  const rootExists = existsSync(canonicalRoot);
+  if (!lstatSync(canonicalRoot, { throwIfNoEntry: false })) return { ok: false, reason: 'missing', error: folderNotThere(absRoot) };
 
   const normalizedRaw = withSlashes(rawPath);
   const absRootNorm = withSlashes(absRoot).replace(/\/+$/, '');
@@ -354,33 +358,13 @@ export function inspectWorkspacePathNoSymlinks(
   const rawParts = rawRel.split('/').filter((s) => s.length > 0);
   let cur = canonicalRoot;
   let leafStat: ReturnType<typeof lstatSync> | undefined;
-  let seenMissing = !rootExists;
+  let seenMissing = false;
   let throughNewFolder = false;
   const isDotOnlyPath = rawParts.length === 0 || rawParts.every((p) => p === '.');
   const targetsDirectorySyntax = isDotOnlyPath || rawParts[rawParts.length - 1] === '.' || rawRel.endsWith('/');
 
   if (isDotOnlyPath) {
-    let rootSt: ReturnType<typeof lstatSync>;
-    try {
-      rootSt = lstatSync(absRoot);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        if (opts?.requireExisting) {
-          return {
-            ok: false,
-            reason: 'missing',
-            error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
-          };
-        }
-        return {
-          ok: false,
-          reason: 'directory',
-          error: `"${label}" is the workspace root directory, not a file.`,
-        };
-      }
-      throw err;
-    }
+    const rootSt = lstatSync(absRoot);
     if (rootSt.isSymbolicLink()) {
       return {
         ok: false,

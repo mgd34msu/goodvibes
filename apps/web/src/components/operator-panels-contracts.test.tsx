@@ -12,7 +12,6 @@ import {
 import { RefusedError, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { parseDocxDocument } from '@goodvibes/documents';
 import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLinks.ts';
-import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
 import { OutboxList } from './OutboxList.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
@@ -939,28 +938,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('Ghostty allows Shift+Tab focus exit and guards WASM alloc/free; Inspector preview has no-referrer; PluginPanelRenderer fetches the page with the key on Bearer hosts', async () => {
-    expect(encodeKeyboardEventToVt({ key: 'Tab', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false } as KeyboardEvent)).toBeNull();
-    expect(encodeKeyboardEventToVt({ key: 'Tab', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false } as KeyboardEvent)).toBe('\t');
-
-    const mem = new WebAssembly.Memory({ initial: 1 });
-    let freed = 0;
-    expect(feedGhosttyWasmExports({
-      memory: mem,
-      ghostty_alloc: () => 0,
-      ghostty_free: () => { freed += 1; },
-      ghostty_term_feed: () => {},
-    }, 1, new Uint8Array([1, 2, 3]))).toBe(false);
-    expect(freed).toBe(0);
-
-    expect(() => feedGhosttyWasmExports({
-      memory: mem,
-      ghostty_alloc: () => 16,
-      ghostty_free: () => { freed += 1; },
-      ghostty_term_feed: () => { throw new Error('feed boom'); },
-    }, 1, new Uint8Array([1, 2, 3]))).toThrow('feed boom');
-    expect(freed).toBe(1);
-
+  test('Inspector preview has no-referrer; PluginPanelRenderer fetches the page with the key on Bearer hosts', async () => {
     const { win, rootEl } = installMiniDom();
     const previewRoot = createRoot(toDomContainer(rootEl));
     await act(async () => { previewRoot.render(<FramedPreview url="http://127.0.0.1:5173/" title="Dev server" viewportMode="full" />); });

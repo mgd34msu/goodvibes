@@ -21,6 +21,7 @@ import {
   isInConversation,
   isWaitRow,
   isWrittenByUser,
+  LEAST_CHARS_TO_KEEP,
   MessageMarksSchema,
   NO_LONGER_WAITS,
   noSuchChat,
@@ -578,13 +579,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     description: 'Update session title, place in the list (pinned, archived), project, driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      title: z.string().optional(),
+      title: z.string().trim().min(1, 'A chat needs a title, which can\'t be empty').optional(),
       pinned: z.boolean().optional(),
       archived: z.boolean().optional(),
       /** Moves the chat to another project, whose folder it works in from then on. One at work moves when that is done, as `notice` says. */
       projectId: z.string().min(1).optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** Gives the chat the model that new chats begin with, in place of `model`. */
+      defaultModel: z.literal(true).optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
         id: z.string().min(1),
@@ -635,7 +638,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId
         || (nextDriverId === 'acp' && (p.acpAgentId !== undefined || (named.acpAgentId !== undefined && named.acpAgentId !== before.acpAgentId)));
       const nextAgentId = p.acpAgentId ?? named.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      const nextModel = programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model))
+      const nextModel = p.defaultModel || (programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model)))
         ? engine.rememberedModel(nextDriverId, nextAgentId) ?? null
         : p.model !== undefined && p.acpAgentId === undefined && nextDriverId === 'acp' && nextAgentId && !named.acpAgentId
           ? acpModel(nextAgentId, p.model ?? undefined)
@@ -670,7 +673,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
         !isAnswering
-        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        && (p.worktreePath !== undefined || p.driverId !== undefined || nextModel === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
@@ -1164,7 +1167,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw noSuchChat();
       const outside = await outsideProgram(session);
-      return outside ? { program: outside.program, commands: outside.commands ?? [] } : { commands: [] };
+      return outside ? { program: outside.program, commands: outside.commands ?? [], shortensItself: outside.canCompact } : { commands: [] };
     },
   });
 
@@ -1952,12 +1955,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const targetWindow = p.maxChars !== undefined
-          ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
+        const modelWindow = nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
-          contextWindow: targetWindow,
+          ...(p.maxChars === undefined
+            ? { contextWindow: modelWindow }
+            : { contextWindow: Math.floor(Math.max(LEAST_CHARS_TO_KEEP, p.maxChars) / 4), readWindow: modelWindow }),
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);

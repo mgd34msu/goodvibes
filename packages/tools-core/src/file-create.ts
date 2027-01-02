@@ -13,7 +13,7 @@ export function writeNewFile(
   const target = inspectWorkspacePath(ctx, path, { actionLabel: 'write', requireWritable: true });
   if (!target.ok) return { ok: false, error: target.error };
   if (target.stat) return isTaken;
-  const folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));
+  const folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath), target.matchedRoot);
   try {
     const name = basename(target.realPath);
     if (folder.has(name)) return isTaken;

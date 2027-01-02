@@ -4,6 +4,7 @@ import type { EventSink } from '@goodvibes/kernel';
 import { isPathAtOrInside, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { withKeyedLock } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { leftOff } from './resume-message-text.ts';
 
 /** The chats that work in this folder. To be asked while it is there. */
 export function chatsIn(sink: EventSink, folder: string): string[] {
@@ -11,6 +12,15 @@ export function chatsIn(sink: EventSink, folder: string): string[] {
   return sink.listSessions().flatMap(({ id, worktreePath }) => (
     worktreePath !== undefined && isPathAtOrInside(resolvePathThroughSymlinks(worktreePath), place) ? [id] : []
   ));
+}
+
+/** Throws when one of these chats is at work, such as an agent or a copy of the chat the worktree was made for. */
+export function assertNobodyAtWork({ sink, engine }: Pick<DaemonContext, 'sink' | 'engine'>, sessionIds: readonly string[], worktree: string): void {
+  const atWork = sessionIds.flatMap((id) => {
+    const session = sink.getSession(id);
+    return session && leftOff(engine, session).stillToCome ? [`"${session.title}"`] : [];
+  });
+  if (atWork.length > 0) throw new Error(`${atWork.join(', ')} ${atWork.length === 1 ? 'is' : 'are'} still at work in its worktree, so that stays: ${worktree}`);
 }
 
 /** Without this a chat would have a folder that isn't there any more. It says so, and so does the agent's next message. */

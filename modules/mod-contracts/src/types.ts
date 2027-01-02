@@ -137,7 +137,7 @@ export interface ContractWorktreeProvisioner {
     readonly attemptId: string;
     readonly expectedHeadSha?: string | undefined;
   }) => Promise<ContractWorktreeMergeResult>;
-  /** Removes the worktree with its branch. Without `force` it throws and removes nothing when files in it are in no commit. */
+  /** Removes the worktree with its branch. Without `force` it throws and removes nothing when files in it are in no commit or a session is at work in it. */
   readonly removeWorktree: (input: {
     readonly projectPath: string;
     readonly worktreePath: string;

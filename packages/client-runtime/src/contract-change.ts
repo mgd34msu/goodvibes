@@ -135,8 +135,8 @@ export function aboutTaking(
     `${branchName === undefined ? `What ${name} did is the result` : `The changes of ${name} go into your project`}, and the contract is finished.`,
     atWork.length > 0 ? `${atWork.map((one) => `"${one.label}"`).join(', ')} ${atWork.length === 1 ? 'is' : 'are'} still at work and will be stopped.` : '',
     branchName === undefined ? '' : withBranch > 1
-      ? `Then the worktrees of ${withBranch === 2 ? 'both' : `all ${withBranch}`} attempts are deleted with their branches, except one with files that are in no commit. Files that Git ignores don't count. The chats go on in the project.`
-      : 'Then its worktree is deleted with its branch, unless files in it are in no commit. Files that Git ignores don\'t count. Its chat goes on in the project.',
+      ? `Then the worktrees of ${withBranch === 2 ? 'both' : `all ${withBranch}`} attempts are deleted with their branches, except one with files that are in no commit or with another chat at work in it. Files that Git ignores don't count. The chats go on in the project.`
+      : 'Then its worktree is deleted with its branch, unless files in it are in no commit or another chat is at work in it. Files that Git ignores don\'t count. Its chat goes on in the project.',
   ].filter(Boolean).join(' ');
 }
 

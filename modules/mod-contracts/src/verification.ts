@@ -426,7 +426,7 @@ function completeWith(host: ContractVerificationHost, contractId: string, attemp
   }).immediate();
 }
 
-/** Removes the worktrees of a contract that is over, with their branches, except what would take files along that are in no commit. */
+/** Removes the worktrees of a contract that is over, with their branches, except what would take files along that are in no commit, or the folder from a chat at work. */
 async function removeWorktreesOf(
   host: ContractVerificationHost,
   contractId: string,

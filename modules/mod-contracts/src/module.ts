@@ -356,7 +356,7 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
         riskClass: 'write',
-        description: 'Take an attempt: merge its worktree if it has one, complete the contract, stop its other attempts, and remove the worktrees of all of them with their branches. A worktree with files that are in no commit stays',
+        description: 'Take an attempt: merge its worktree if it has one, complete the contract, stop its other attempts, and remove the worktrees of all of them with their branches. A worktree stays when it has files that are in no commit or another session is at work in it',
         inputSchema: z.object({
           contractId: z.string().min(1),
           attemptId: z.string().min(1),

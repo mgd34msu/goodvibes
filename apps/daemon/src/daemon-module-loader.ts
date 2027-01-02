@@ -116,7 +116,7 @@ import { folderInWorktree } from './moved-project-folders.ts';
 import { PurchaseChats } from './purchase-chats.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { isRemoteAccessOn } from './remote-access-state.ts';
-import { chatsIn, goOnInProject } from './removed-worktree-chats.ts';
+import { assertNobodyAtWork, chatsIn, goOnInProject } from './removed-worktree-chats.ts';
 import { isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerAgentCopyRpcs, registerAgentModelRpcs } from './rpc-agent-models.ts';
@@ -747,6 +747,7 @@ export function populateOptInCatalog(deps: {
       ...contractWorktreeProvisioner,
       removeWorktree: async (input) => {
         const chats = chatsIn(sink, input.worktreePath);
+        if (!input.force) assertNobodyAtWork(daemonCtx, chats, input.worktreePath);
         try {
           await contractWorktreeProvisioner.removeWorktree(input);
         } finally {

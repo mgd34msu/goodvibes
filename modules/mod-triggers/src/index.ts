@@ -25,6 +25,7 @@ import {
 import {
   createActionGrant,
   executeActionGrant,
+  shownCommand,
   verifyActionGrant,
   type GrantExecutionResult,
   type NeverRunCheck,
@@ -1300,7 +1301,7 @@ export function createTriggersModule(
           if (!replaces && engine.getGrant(command.id)) {
             throw new Error(`There is a command "${command.id}" already. Choose another short name, or take that one back first.`);
           }
-          return engine.registerGrant(command);
+          return shownCommand(engine.registerGrant(command));
         },
       });
       ctx.registerRpc({
@@ -1308,7 +1309,7 @@ export function createTriggersModule(
         riskClass: 'read',
         description: 'List registered trigger action grants',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ grants: assertActive().listGrants() }),
+        handler: async () => ({ grants: await Promise.all(assertActive().listGrants().map(shownCommand)) }),
       });
       ctx.registerRpc({
         method: 'triggers.grants.revoke',

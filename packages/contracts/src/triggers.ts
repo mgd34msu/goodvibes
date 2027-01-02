@@ -54,7 +54,9 @@ export interface TriggerCommand {
   readonly description: string;
   readonly command: string;
   readonly args?: readonly string[] | undefined;
+  /** One that is no full path is a folder of the project that the trigger runs in. */
   readonly cwd?: string | undefined;
+  readonly isFolderMissing?: true | undefined;
   readonly digest: string;
 }
 
@@ -107,6 +109,16 @@ export const triggerWhenText = (trigger: ListedTrigger): string =>
   [triggerEventText(trigger.eventType), conditionText(trigger)].filter(Boolean).join(', ');
 
 export const triggerCommandLine = ({ command, args = [] }: Pick<TriggerCommand, 'command' | 'args'>): string => joinCommandLine([command, ...args]);
+
+/** Where a command of triggers runs. */
+export function commandFolderText({ cwd, isFolderMissing }: Pick<TriggerCommand, 'cwd' | 'isFolderMissing'>): string {
+  if (cwd === undefined) return 'In the folder of the project';
+  if (!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(cwd)) return `In the folder ${cwd} of the project`;
+  return `In the folder ${cwd}${isFolderMissing ? ', which isn\'t there' : ''}`;
+}
+
+export const savedCommandText = ({ cwd, isFolderMissing }: Pick<TriggerCommand, 'cwd' | 'isFolderMissing'>, isReplaced: boolean): string =>
+  `${isReplaced ? 'Replaced' : 'Added'} the command${isFolderMissing ? `, but its folder isn't there: ${cwd}` : ''}`;
 
 /** The command a trigger runs. None when it sends a prompt, or when its command was changed or taken back since. */
 export function commandOfTrigger({ grantId, grantDigest }: ListedTrigger, commands: readonly TriggerCommand[]): TriggerCommand | undefined {

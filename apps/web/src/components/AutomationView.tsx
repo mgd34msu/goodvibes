@@ -21,8 +21,10 @@ import { watchedForgeName, type WatchedForgeId } from '@goodvibes/client-runtime
 import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import {
+  commandFolderText,
   commandOfTrigger,
   placeOfWords,
+  savedCommandText,
   TRIGGER_EVENTS,
   triggerCommandLine,
   triggerText,
@@ -585,7 +587,7 @@ export function AutomationView(props: {
                   <input className="gv-input gv-mono" style={{ flex: '1 1 150px', minWidth: 0 }} aria-label="Program" placeholder="Program, such as bun" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
                   <input className="gv-input gv-mono" style={{ flex: '1 1 230px', minWidth: 0 }} aria-label="What the program is given" placeholder="What it is given, such as run lint" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
                 </div>
-                <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder, if not the project's" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
+                <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder, if not the project's, such as tools or ~/scripts" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -595,7 +597,7 @@ export function AutomationView(props: {
                     const parsedArgs = splitCommandLine(grantArgs);
                     const same = triggerGrants.find((g) => g.id === id);
                     const add = (): Promise<void> => runGuardedMutation(
-                      (c) => c.call('triggers.grants.register', {
+                      (c) => c.call<TriggerCommand>('triggers.grants.register', {
                         id,
                         description: grantDesc.trim(),
                         command: grantCmd.trim(),
@@ -604,14 +606,14 @@ export function AutomationView(props: {
                         confirmedBy: 'owner',
                         ...(same ? { replaces: true } : {}),
                       }),
-                      async (_, emptied) => {
+                      async (command, emptied) => {
                         setGrantId(emptied(grantId));
                         setGrantDesc(emptied(grantDesc));
                         setGrantCmd(emptied(grantCmd));
                         setGrantArgs(emptied(grantArgs));
                         setGrantCwd(emptied(grantCwd));
                         await loadTab();
-                        onNotify(same ? 'Replaced the command' : 'Added the command', 'success');
+                        onNotify(savedCommandText(command, same !== undefined), command.isFolderMissing ? 'error' : 'success');
                       },
                     );
                     // With another description only, its triggers go on
@@ -640,7 +642,7 @@ export function AutomationView(props: {
                     <div key={g.id} className="gv-row-between" data-row={g.id} style={{ fontSize: 12, gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
                         <strong><code>{g.id}</code></strong> · <code>{triggerCommandLine(g)}</code>
-                        <div className="gv-muted">{g.description}</div>
+                        <div className="gv-muted" style={{ overflowWrap: 'anywhere' }}>{g.description}<br />{commandFolderText(g)}</div>
                       </div>
                       {g.revokedAt ? (
                         <span className="gv-pill">taken back</span>

@@ -5,9 +5,11 @@
 import { isUnknownMethod, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { DATE_LANGUAGE, firstChars, listedProjects, splitCommandLine } from '@goodvibes/contracts';
 import {
+  commandFolderText,
   commandOfTrigger,
   isFailedFiring,
   placeOfWords,
+  savedCommandText,
   TRIGGER_EVENTS,
   triggerCommandLine,
   triggerEventText,
@@ -236,7 +238,7 @@ class TriggerScreen extends PagesScreen<Page> {
     }
     const back = this.backFromHere(isSure ? 2 : 1);
     this.work('Saving', async () => {
-      await this.call('triggers.grants.register', {
+      const saved = await this.client.call<TriggerCommand>('triggers.grants.register', {
         id,
         description,
         command,
@@ -248,7 +250,7 @@ class TriggerScreen extends PagesScreen<Page> {
       if (this.typedCommand === typedCommand) this.typedCommand = NEW_COMMAND;
       back();
       await this.load();
-      return same ? 'Replaced the command' : 'Added the command';
+      return { said: savedCommandText(saved, same !== undefined), isPartly: saved.isFolderMissing === true };
     });
   }
 
@@ -458,7 +460,8 @@ class TriggerScreen extends PagesScreen<Page> {
         ...headed(commands.length === 1 ? '1 command' : `${commands.length} commands`, commands.map((command): Row => ({
           id: `command ${command.id}`,
           label: command.id,
-          detail: triggerCommandLine(command),
+          detail: `${firstChars(triggerCommandLine(command), ROW_CHARS)}. ${commandFolderText(command)}`,
+          ...(command.isFolderMissing ? { right: 'its folder isn\'t there', isDanger: true } : {}),
           run: () => this.open({ at: 'command', commandId: command.id }),
         }))),
       ],
@@ -484,7 +487,7 @@ class TriggerScreen extends PagesScreen<Page> {
       lines: [
         { text: command.description },
         { text: `It runs ${line}` },
-        { text: command.cwd ? `In the folder ${command.cwd}` : 'In the folder of the project' },
+        { text: commandFolderText(command), ...(command.isFolderMissing ? { isWarning: true } : {}) },
         { text: users.length > 0 ? `Triggers that run it: ${users.join(', ')}` : 'No trigger runs it.' },
       ],
       rows: [{ id: 'take back', label: 'Take it back…', isDanger: true, run: () => this.open({ at: 'take back', commandId }) }],
@@ -502,7 +505,7 @@ class TriggerScreen extends PagesScreen<Page> {
         this.field({ id: 'id', label: 'Short name', value: typed.id, help: 'Such as lint-check.' }, (id) => put({ id })),
         this.field({ id: 'description', label: 'What it does', value: typed.description }, (description) => put({ description })),
         this.field({ id: 'line', label: 'Command', value: typed.line, help: 'The program and what it is given, such as: bun run lint' }, (line) => put({ line })),
-        this.field({ id: 'folder', label: 'Folder', value: typed.folder, help: 'If it is not that of the project.', whenEmpty: 'that of the project' }, (folder) => put({ folder })),
+        this.field({ id: 'folder', label: 'Folder', value: typed.folder, help: 'If it is not that of the project, such as tools for a folder in it, or ~/scripts.', whenEmpty: 'that of the project' }, (folder) => put({ folder })),
         ...(isWhole ? [{ id: 'save', label: 'Add it', decides: true, run: () => this.saveCommand() }] : []),
       ],
     };

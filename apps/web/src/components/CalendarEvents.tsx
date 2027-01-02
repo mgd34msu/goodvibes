@@ -2,8 +2,8 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
 import {
-  ANSWERED_DATES, answeringAddress, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen,
-  hasDatesToAnswer, invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
+  ANSWERED_DATES, answeringAddress, answeringHelp, answerInvitation, answerOf, CALENDAR_FILE, changingCalendar, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats,
+  eventWhen, hasDatesToAnswer, invitedAddresses, invitedLines, loadCalendarEvents, notInFileText, notReadText, OWN_ADDRESS, repeatProblem,
   type CalendarEvent, type Calendars, type CalendarStretch, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { monthFormat } from '@goodvibes/contracts/month-names';
@@ -189,9 +189,8 @@ export function CalendarEvents({
   const rows = events.slice(0, Math.max(drawn, 1 + events.findIndex(({ id }) => id === wanted?.id)));
   const stretch = view === 'month' ? MONTH.format(first) : `${MONTH.format(first)} to ${MONTH.format(after.getTime() - 1)}`;
 
-  const invitation = events.find(isInvitation);
-  /** For every invitation there is one, or for none. */
-  const ownAddress = invitation && answeringAddress(invitation, accounts, ownerEmail);
+  const invitations = events.filter(isInvitation);
+  const ownAddresses = invitations.map((ev) => answeringAddress(ev, accounts, ownerEmail));
   const answer = (ev: CalendarEvent, address: string | undefined, choice: (typeof EVENT_ANSWERS)[number]): void => {
     if (address === undefined) {
       addressField.current?.focus();
@@ -243,9 +242,9 @@ export function CalendarEvents({
       )}
       {file && file.notRead.length > 0 && <div role="alert" style={WARNING}>{notInFileText(file.notRead)}</div>}
       {view === 'month' && <MonthGrid first={first} events={events} />}
-      {invitation && (
+      {invitations.length > 0 && (
         <>
-          <Field label="Answer invitations as" help={ownAddress !== undefined ? `Left empty: ${ownAddress}` : ownerReading && OWN_ADDRESS.wanted}>
+          <Field label="Answer invitations as" help={ownerReading || !ownAddresses.includes(undefined) ? answeringHelp(ownAddresses) : undefined}>
             <input
               ref={addressField}
               className="gv-input"
@@ -256,7 +255,7 @@ export function CalendarEvents({
             />
           </Field>
           <datalist id={invitedId}>
-            {ownAddress === undefined && [...new Set(events.flatMap(({ attendees = [] }) => attendees.map(({ email }) => email)))].map((email) => <option key={email} value={email} />)}
+            {[...new Set(invitations.filter((_, at) => ownAddresses[at] === undefined).flatMap(invitedAddresses))].map((email) => <option key={email} value={email} />)}
           </datalist>
           {ownerReading && !ownerReading.isOff && <LoadStatusLine reading={ownerReading} what="Your details" onLoad={onLoadOwner} />}
         </>

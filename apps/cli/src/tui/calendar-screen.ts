@@ -3,6 +3,7 @@ import {
   addEvent,
   ANSWERED_DATES,
   answeringAddress,
+  answeringHelp,
   answerInvitation,
   answerOf,
   CALENDAR_FILE,
@@ -24,6 +25,7 @@ import {
   eventWhen,
   hasDatesToAnswer,
   importIcs,
+  invitedAddresses,
   invitedLines,
   isUnknownMethod,
   loadCalendarEvents,
@@ -362,11 +364,13 @@ class CalendarScreen extends PagesScreen<Page> {
   private answer(event: CalendarEvent, choice: (typeof EVENT_ANSWERS)[number]): void {
     const address = this.addressFor(event);
     if (address === undefined) {
+      const invited = invitedAddresses(event);
       this.edit({
         label: 'Your own address',
-        help: OWN_ADDRESS.wanted,
+        help: `${OWN_ADDRESS.wanted}${invited.length > 0 ? ` Invited: ${invited.join(', ')}` : ''}`,
         enter: `answer "${choice[1]}"`,
         before: '',
+        problemOf: (typed) => (/^([^\s@]+@[^\s@]+)?$/.test(typed.trim()) ? undefined : 'Not an email address'),
         save: (_, typed) => {
           this.typedAddress = typed.trim();
           this.screen.editor = undefined;
@@ -535,7 +539,7 @@ class CalendarScreen extends PagesScreen<Page> {
               this.field(
                 {
                   id: 'address', label: 'Answer as', value: this.typedAddress, whenEmpty: address,
-                  help: address === undefined ? OWN_ADDRESS.wanted : 'Your address in the invitation. Empty: the address of yours that is invited.',
+                  help: answeringHelp([answeringAddress(event, this.calendars?.accounts ?? [], this.owner.email)]),
                 },
                 (typed) => { this.typedAddress = typed; },
               ),

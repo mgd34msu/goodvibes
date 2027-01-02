@@ -26,6 +26,8 @@ export interface CalendarEvent extends EventDates {
   readonly accountId?: string | undefined;
   /** The other calendar the event is kept in: only there can it be changed. */
   readonly keptIn?: string | undefined;
+  /** The address of the one who invites. */
+  readonly organizer?: string | undefined;
   readonly attendees?: ReadonlyArray<{
     readonly email: string;
     readonly name?: string | undefined;
@@ -106,22 +108,35 @@ export function invitedLines({ attendees = [] }: CalendarEvent): string[] {
   return attendees.map(({ name, email, status }) => `${name && name !== email ? `${name} (${email})` : email}: ${ANSWER_TEXTS[status]}`);
 }
 
-/** Said when GoodVibes knows no address of the person's own to answer an invitation with. */
+/** Said where no address of the person's own that GoodVibes knows is invited. */
 export const OWN_ADDRESS = {
-  wanted: 'Enter your own address, the one you were invited with. Saved under About You, it is used for every invitation.',
-  first: 'Enter your own address first, so that the answer is yours.',
+  wanted: 'Enter the address you were invited with. Saved under About You, it is used for every invitation sent to it.',
+  first: 'Enter the address you were invited with first, so that the answer is yours.',
 } as const;
 
-/** The address an invitation is answered with: one of the person's own, before all others one that is invited. Undefined when none is known. */
+const isSameAddress = (one: string, other: string): boolean => one.trim().toLowerCase() === other.trim().toLowerCase();
+
+/** The address an invitation is answered with: the one of the person's own that is invited. Undefined when none is, as with an account that goes by a user name. */
 export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string | undefined {
-  const own = [
+  return [
     ...accounts.filter(({ id }) => id === ev.accountId),
     ...accounts.filter(({ id }) => id !== ev.accountId),
     { emailOrUser: ownerEmail },
-  ].map(({ emailOrUser }) => emailOrUser.trim()).filter(Boolean);
-  const invited = ev.attendees?.map(({ email }) => email.trim()) ?? [];
-  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0];
+  ].map(({ emailOrUser }) => emailOrUser.trim()).find((own) => ev.attendees?.some(({ email }) => isSameAddress(email, own)));
 }
+
+/** What is said at the field for the person's address. `addresses` are those the shown invitations are answered with when it is left empty. */
+export function answeringHelp(addresses: ReadonlyArray<string | undefined>): string {
+  const own = new Set(addresses);
+  const isMissing = own.delete(undefined);
+  if (own.size === 0) return OWN_ADDRESS.wanted;
+  if (own.size === 1 && !isMissing) return `Left empty: ${[...own][0]}`;
+  return `Left empty: the address of yours that is invited.${isMissing ? ' Where none is, enter the one you were invited with.' : ''}`;
+}
+
+/** The addresses of which one can be the person's own: all that are invited but the organizer's. */
+export const invitedAddresses = ({ attendees = [], organizer = '' }: CalendarEvent): string[] =>
+  attendees.map(({ email }) => email).filter((email) => !isSameAddress(email, organizer));
 
 /** What an address has answered to an invitation. */
 export function answerOf({ attendees }: CalendarEvent, address: string | undefined): EventAnswer | 'NEEDS-ACTION' | undefined {

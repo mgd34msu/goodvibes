@@ -20,6 +20,7 @@ import { assistantFolder, StoreWhenPossible } from '@goodvibes/sandbox';
 import { AssistantAbility } from './assistant-availability.ts';
 import { AssistantAgents } from './assistant-agents.ts';
 import { AssistantChatCopy } from './assistant-chat-copy.ts';
+import { looksLeftSince } from './assistant-check-sessions.ts';
 import { assistantClock } from './assistant-clock.ts';
 import { dayForBriefing } from './assistant-briefing-data.ts';
 import { AssistantFiles, clockOfFiles } from './assistant-files.ts';
@@ -193,6 +194,7 @@ function createHost({ daemon, begin, tellDevices, channelReplies }: AssistantPar
     noteRead,
     stateOf,
     stop: (lookId) => { engine.cancelTurn(lookId); },
+    leftSince: ({ sessionId }, at) => looksLeftSince(sink.db, sessionId, clock.toOwn(at)),
     forget: (lookId) => {
       const session = sink.getSession(lookId);
       if (!session || stateOf(lookId) === 'works' || stateOf(lookId) === 'waits') return;

@@ -28,7 +28,7 @@ Keyboard handling across the WebUI and TUI is governed by declarative registries
 | --- | --- | --- |
 | WebUI shortcut registry (`apps/web/src/lib/shortcut-registry.ts`) | `0` overlapping-scope chord collisions (`findShortcutCollisions().length === 0`) | `bun scripts/shortcuts-check.ts` |
 | TUI keybinding catalog (`apps/cli/src/tui/keybindings.ts` + `modal-key-contexts.ts`) | `0` conflicts across all default global and modal contexts (`KeybindingsManager.getConflicts().length === 0`) | `bun scripts/shortcuts-check.ts` |
-| TUI registry-backed help lines (`buildTuiShortcutsHelpLines()`) | Generated from live `KeybindingsManager` and includes `Ctrl+G p`, `d`, and `Ctrl+D` | `bun scripts/shortcuts-check.ts` |
+| TUI list of keys (`buildTuiShortcutSections()`) | Generated from live `KeybindingsManager`, without the actions that have no key | `bun scripts/shortcuts-check.ts` |
 | WebUI global `window.addEventListener('keydown', ...)` AST guard | Strictly allowlisted to centralized dispatchers (`modal-portal.ts`, `App.tsx`, `ChatView.tsx`) and to files that watch presses without handling a shortcut (`keypress-guard.ts`, `click-guard.ts`, `type-ahead.ts`) | `bun scripts/shortcuts-check.ts` |
 | Modal focus-trap & `inert` isolation | Opening any modal marks `#root` and lower modals `inert`; `Tab`/`Shift+Tab` stay trapped inside the topmost dialog | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | Stacked `Escape` dismissal | Pressing `Escape` dismisses strictly the topmost dialog layer (e.g., confirm alertdialog before Settings) and restores focus | `apps/web/e2e/perf-and-polish.e2e.ts` |

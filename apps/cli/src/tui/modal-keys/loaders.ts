@@ -64,6 +64,13 @@ function projectName(tui: TuiSessionState, projectId: string | undefined): strin
   return tui.client.getState().projects.find((p) => p.id === projectId)?.name;
 }
 
+/** Who does what a schedule is for, or where that runs. */
+function whoOrWhere(tui: TuiSessionState, projectId: string | undefined): { readonly assistant: string } | { readonly place: string } {
+  const { assistantProject } = tui.client.getState();
+  if (projectId !== undefined && projectId === assistantProject?.id) return { assistant: assistantProject.name };
+  return { place: projectId === undefined ? 'the project used last' : projectName(tui, projectId) ?? 'another project' };
+}
+
 /** The folder of the project the open session belongs to. */
 export function projectFolder(tui: TuiSessionState): string {
   const { sessions, projects } = tui.client.getState();
@@ -589,16 +596,17 @@ async function readResourceInspector(
         deleteHint: 'delete',
         items: list.map((s) => {
           const when = scheduleTimeText(s, res?.defaultTimeZone);
+          const by = whoOrWhere(tui, s.projectId);
           return {
             id: s.id,
             label: s.name,
-            desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
+            desc: `${when} · ${'assistant' in by ? `${by.assistant} does it` : by.place}`,
             right: s.enabled ? 'on' : 'off',
             status: s.enabled ? ('ok' as const) : ('off' as const),
             schedule: s,
             detailLines: [
               `When: ${when}`,
-              `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
+              'assistant' in by ? `Who does it: ${by.assistant}` : `Runs in: ${by.place}`,
               `Status: ${s.enabled ? 'on' : 'off'}`,
               ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
               `ID: ${s.id}`,

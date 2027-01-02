@@ -115,7 +115,7 @@ You can give an action other keys in `~/.goodvibes/v4/keybindings.json`, which t
 { "version": 1, "overrides": { "palette.open": ["ctrl+l"], "modal.bookmarks": ["leader l", "f4"] } }
 ```
 
-`leader` stands for the first key of two, `Ctrl+G`. The chat says at the start, and the list of keys (`?`) shows, when something in this file can't be used and when two actions have the same key. These actions can have other keys:
+`leader` stands for the first key of two, `Ctrl+G`. An empty list, `[]`, takes an action its key, and the list of keys leaves it out. The chat says at the start, and the list of keys (`?`) shows, when something in this file can't be used and when two actions have the same key. These actions can have other keys:
 
 - **Screens**: `leader`, `palette.open`, `history.search`, `transcript.search`, `mode.cycle`, `fleet.toggle`, `work-tree.focus`, `editor.open`, `modal.models`, `modal.diff`, `modal.context`, `modal.bookmarks`, `modal.mcp`, `modal.setup`, `blocks.actions`, `secret.field`
 - **Message box**: `composer.paste`, `composer.undo`, `composer.yank`, `composer.yank-pop`, `composer.kill-to-start`, `composer.kill-line`, `composer.kill-word-back`, `composer.kill-word-forward`, `composer.line-start`, `composer.line-end`, `composer.word-left`, `composer.word-right`

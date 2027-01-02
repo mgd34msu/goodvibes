@@ -131,6 +131,7 @@ import { placeBefore, useHoldPage, useKeptPlace, usePlaceState } from '../lib/pa
 import {
   builtinSlashSuggestions,
   mergeSlashSuggestions,
+  NO_CHAT_YET,
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
@@ -1400,7 +1401,11 @@ export function ChatView(props: {
   };
 
   const handleExportSession = async (format: 'markdown' | 'json'): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    if (!client) return;
+    if (!activeSessionId) {
+      onNotify(NO_CHAT_YET);
+      return;
+    }
     try {
       const res = await client.call<{ content: string; format: string }>('session.export', {
         sessionId: activeSessionId,

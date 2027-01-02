@@ -152,7 +152,7 @@ export {
   pathMatchesSensitivePattern,
 } from './command-expansion.ts';
 
-export { keptAnswerFor, type KeptAnswer } from './approval-scope.ts';
+export { keptAnswerFor, wordsForRule, type KeptAnswer } from './approval-scope.ts';
 export { givenNote, PolicyGate } from './policy-gate.ts';
 export { isRelativePath, signInTheWay } from './remembered-rules.ts';
 export { runsOnAnotherMachine } from './policy-gate-eval.ts';

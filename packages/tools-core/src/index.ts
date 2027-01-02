@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { CallAhead, CallDescription, FoundFile, LookAhead, ModuleToolRegistration, RiskClass, ToolFile, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { wordsForRule, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
 import {
   afterAskingGit,
   assertSafeWorkspaceDir,
@@ -1250,8 +1250,10 @@ export function createBuiltinCoreTools(options?: {
       }
       if (res.exitCode !== 0 || res.timedOut) {
         // Who asked for it only has to leave it out, unless the decision model keeps the command off the network anyway.
+        const words = containment.isolateNetwork ? wordsForRule(input.command) : undefined;
+        const allowed = words === undefined ? 'every use of exec' : `commands that start with "${words}"`;
         const netHint = !containment.isolateNetwork ? '' : resolveToolContainment(ctx, {}).isolateNetwork
-          ? ' [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, at any level with a saved rule that allows this command, or when they approve it online on its card, if one comes.]'
+          ? ` [It ran without the network, because the decision model was sure that it needs none. If that is why it failed, tell the user: it gets the network at the autonomy level High, at any level with a saved rule that allows ${allowed}, or when they approve it online on its card, if one comes.]`
           : ' [It ran without the network, as you asked with isolateNetwork.]';
         return {
           ok: false,

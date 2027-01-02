@@ -230,6 +230,14 @@ export function isKeptAsWhole(req: PolicyRequest): boolean {
   return isWhole(req.rawInput);
 }
 
+/** With which words a saved rule can allow a command. None for one that can do anything, such as `curl`, or that is several in one. */
+export function wordsForRule(command: string): string | undefined {
+  const plain = command.trim();
+  if (!isPlainCommand(plain)) return undefined;
+  const words = plain.split(/\s+/);
+  return [words[0]!, words.slice(0, 2).join(' ')].find((start) => `${plain} `.startsWith(`${start} `) && isSafeRememberedCommandPrefix(start));
+}
+
 /** The first two words of a command, or the path of a file, where that says it all. */
 function byWordsOrPath(req: PolicyRequest): KeptAnswer | undefined {
   const commands = commandsOf(req);

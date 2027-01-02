@@ -295,7 +295,8 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
 
   const computeDecisionDrift = (limit = 100): DecisionDriftSummary => {
     try {
-      const entries = decisionLog.query({ limit });
+      // A question that was no longer wanted, as when the user stopped the reply, says nothing about the model.
+      const entries = decisionLog.query({ limit, excludeErrorKind: 'aborted' });
       let answered = 0;
       let failed = 0;
       let ownerApproved = 0;

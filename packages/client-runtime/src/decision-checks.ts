@@ -117,7 +117,7 @@ export const missedKinds = ({ calibrationRecord }: MeasuredModel): ReadonlyArray
 
 /** What came of the last ones. Missing without any where no decision model is set. */
 export function lastDecisionsLine({ total, answered, failed, ownerApproved, ownerDenied, ownerOverrides }: LastDecisions, measured: MeasuredModel | undefined): string | undefined {
-  if (total === 0) return measured?.target ? 'It was not asked for a decision yet.' : undefined;
+  if (total === 0) return measured?.target ? 'It has not decided anything yet.' : undefined;
   return `Of the last decisions, ${answered} were answered and ${failed} failed. You allowed ${ownerApproved} yourself, refused ${ownerDenied}, and decided ${ownerOverrides} differently than it did. ${DECISIONS_ARE_KEPT}`;
 }
 

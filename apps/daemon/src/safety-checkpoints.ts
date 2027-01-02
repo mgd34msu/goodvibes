@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CHECKPOINT_IS_GONE, type CheckpointRecord } from '@goodvibes/contracts';
-import type { KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
+import { isAtOrIn, type FoldersOfChat, type KeepSafetyCheckpoints } from '@goodvibes/vcs-git';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -46,6 +46,13 @@ export function checkpointOf(sink: EventSink, sessionId: string, isIt: (checkpoi
   if (!found) throw new Error('This chat has no such checkpoint.');
   if (found.gone) throw new Error(CHECKPOINT_IS_GONE);
   return found.checkpoint;
+}
+
+/** The folders of a chat that stay as they are when those in `back` go back, without the ones that are known to be `gone`. */
+export function foldersNotHeld({ inGit, others }: FoldersOfChat, back: readonly { readonly cwd: string }[], gone: readonly string[]): string[] {
+  const known = [...back.map(({ cwd }) => cwd), ...gone];
+  return [...inGit.map(({ cwd }) => cwd), ...others.map(({ folder }) => folder)]
+    .filter((folder) => !isAtOrIn(folder, known) && !known.some((other) => isAtOrIn(other, [folder])));
 }
 
 /** The checkpoints made together with this one, one for each folder. `gone` are the folders whose checkpoint Git no longer has. */

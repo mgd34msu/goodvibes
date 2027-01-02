@@ -147,7 +147,7 @@ import { noteChosenModel } from './pinned-models.ts';
 import { ProjectMoves } from './project-moves.ts';
 import { RunIdSchema } from './run-loans.ts';
 import { refusedByHook, refusedByPlugin } from './hook-refusal.ts';
-import { checkpointOf, checkpointsMadeWith } from './safety-checkpoints.ts';
+import { checkpointOf, checkpointsMadeWith, foldersNotHeld } from './safety-checkpoints.ts';
 import { stopInChat } from './chat-stop.ts';
 import { roomForTexts } from './file-text-budget.ts';
 import { withoutHeld, withoutHeldTexts } from './text-delta-dedup.ts';
@@ -1695,16 +1695,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
         const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
         const { checkpoints, gone } = p.singleRepoOnly === true ? { checkpoints: [checkpoint], gone: [] } : checkpointsMadeWith(sink, checkpoint);
+        const notOfChat: string[] = [];
         for (const cp of checkpoints) {
           const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: () => policy.requiresOsContainment() });
           if (dirs.length === 0) {
-            throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${cp.repoPath ?? primaryCwd}`);
+            const folder = cp.repoPath ?? primaryCwd;
+            if (cp.id === checkpoint.id) throw notAllowed(`This checkpoint is of a folder that the chat doesn't work in any more: ${folder}`);
+            notOfChat.push(folder);
           }
           entries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
         }
+        const all = p.singleRepoOnly === true ? undefined : daemon.execution?.checkpointFoldersOf(p.sessionId);
+        const notHeld = all ? foldersNotHeld(all, entries, gone) : [];
 
         const putBack = async (options: PutBackOptions) => {
-          if (entries.length === 1) return { ok: true, gone, ...await restoreHiddenCheckpoint({ ...options, cwd: entries[0]!.cwd, checkpoint }) };
+          if (entries.length === 1) {
+            return { ok: true, gone, notHeld, notOfChat, ...await restoreHiddenCheckpoint({ ...options, cwd: entries[0]!.cwd, checkpoint }) };
+          }
           const multiRes = await restoreMultiRepoCheckpointGroup({ ...options, groupId: checkpoint.groupId ?? checkpoint.id, entries });
           const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
           const primarySafety = multiRes.safetyCheckpoints[0];
@@ -1722,6 +1729,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             })),
             safetyCheckpoints: multiRes.safetyCheckpoints,
             gone,
+            notHeld,
+            notOfChat,
             leftAlone: multiRes.leftAlone,
             notRemoved: multiRes.notRemoved,
             unreadable: multiRes.unreadable,

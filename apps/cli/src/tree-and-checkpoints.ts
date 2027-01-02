@@ -68,7 +68,6 @@ export interface UndoRewindResult extends RestoreAnswer {
   readonly keptMessages?: number | undefined;
   readonly workspaceRestored?: boolean | undefined;
   readonly restoredGroupId?: string | undefined;
-  readonly restoredRepos?: readonly string[] | undefined;
 }
 
 /**
@@ -137,7 +136,7 @@ export function formatUndoSummary(res: UndoRewindResult, whyFilesStay: string | 
   const undone = `Your last message was taken back (${takenBack(res)}).`;
   if (whyFilesStay) return `${undone} ${whyFilesStay}, so files stayed as they are.`;
   // The line below it says which files stayed, and why.
-  if (!res.workspaceRestored && res.gone?.length) return undone;
+  if (!res.workspaceRestored && (res.gone?.length || res.notOfChat?.length)) return undone;
   if (!res.workspaceRestored) return `${undone} The files stayed as they are: there is no checkpoint from before it.`;
   const folders = (res.restoredRepos ?? []).map((r) => sanitizeDisplayText(r)).join(', ');
   return `${undone} The files are back as they were before it${folders ? `: ${folders}` : ''}.`;

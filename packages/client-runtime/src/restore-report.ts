@@ -8,6 +8,12 @@ export interface RestoreAnswer {
   readonly unreadable?: readonly string[] | undefined;
   /** The other folders of the chat whose checkpoint Git no longer has. */
   readonly gone?: readonly string[] | undefined;
+  /** The folders of the chat that the checkpoint doesn't hold. */
+  readonly notHeld?: readonly string[] | undefined;
+  /** The folders it holds that the chat doesn't work in any more. */
+  readonly notOfChat?: readonly string[] | undefined;
+  /** All folders that went back, when there are several. */
+  readonly restoredRepos?: readonly string[] | undefined;
   /** Why only the files went back and not the chat, in a sentence without its period. */
   readonly onlyFiles?: string | undefined;
   readonly removedMessages?: number | undefined;
@@ -19,13 +25,14 @@ const inWords = (count: number): string => `${count} ${count === 1 ? 'message' :
 
 /** What is said once the files of a checkpoint are back, and the chat with them, in sentences without the last period. */
 export function describeWayBack(label: string, res: RestoreAnswer): string {
-  const { removedMessages = 0, keptMessages = 0 } = res;
+  const { removedMessages = 0, keptMessages = 0, restoredRepos = [] } = res;
   const chat = [
     ...(removedMessages > 0 ? [`${inWords(removedMessages)} from after it ${removedMessages === 1 ? 'is' : 'are'} gone`] : []),
     ...(keptMessages > 0 ? [`${inWords(keptMessages)} from after it ${keptMessages === 1 ? 'is' : 'are'} only in another branch now`] : []),
   ].join(', and ');
   return [
     `The files ${chat ? 'and the chat ' : ''}are as they were at “${label}”${chat ? `: ${chat}` : ''}`,
+    ...(restoredRepos.length > 1 ? [`Folders that went back: ${named(restoredRepos)}`] : []),
     describeLeftAlone(res),
   ].filter(Boolean).join('. ');
 }
@@ -50,10 +57,14 @@ export function describeKept({ folders = [], notHeld = [] }: KeptAnswer): string
 }
 
 /** Says what a rewind left alone, and why. Empty for nothing. */
-export function describeLeftAlone({ leftAlone = [], notRemoved = [], unreadable = [], gone = [], onlyFiles }: RestoreAnswer = {}): string {
+export function describeLeftAlone({
+  leftAlone = [], notRemoved = [], unreadable = [], gone = [], notHeld = [], notOfChat = [], onlyFiles,
+}: RestoreAnswer = {}): string {
   return [
     ...(onlyFiles ? [onlyFiles] : []),
     ...(gone.length > 0 ? [`Left as they are, since Git no longer has their checkpoint: ${named(gone)}`] : []),
+    ...(notHeld.length > 0 ? [`Left as they are, since the checkpoint doesn't hold them: ${named(notHeld)}`] : []),
+    ...(notOfChat.length > 0 ? [`Left as they are, since the chat doesn't work in them any more: ${named(notOfChat)}`] : []),
     ...(unreadable.length > 0 ? [`Left as they are, since GoodVibes can't read them or commands must not: ${named(unreadable)}`] : []),
     ...(leftAlone.length > 0 ? [`Left alone, as part of another repository: ${named(leftAlone)}`] : []),
     ...(notRemoved.length > 0 ? [`Not removed, since the checkpoint can't tell whether they were there: ${named(notRemoved)}`] : []),

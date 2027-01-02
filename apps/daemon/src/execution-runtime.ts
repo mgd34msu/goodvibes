@@ -50,7 +50,7 @@ import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
 import { mcpServersOfValue } from './mcp-manager.ts';
-import { checkpointsMadeWith, keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
+import { checkpointsMadeWith, foldersNotHeld, keepInSession, sayWithoutCheckpoint } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -116,8 +116,14 @@ export interface SessionWorkspaceResolution {
 /** What became of the files when they were to go back to where they were before a turn. */
 export interface TurnFilesBack {
   readonly workspaceRestored: boolean;
+  /** The folders that went back, when there are several. */
+  readonly restoredRepos?: readonly string[] | undefined;
   /** The folders that stay as they are since Git no longer has their checkpoint. */
   readonly gone?: readonly string[] | undefined;
+  /** The folders of the chat that stay as they are since no checkpoint holds them. */
+  readonly notHeld?: readonly string[] | undefined;
+  /** The folders that stay as they are since the chat doesn't work in them any more. */
+  readonly notOfChat?: readonly string[] | undefined;
   /** What the restore left alone because it is, or belongs to, another repository inside the project. */
   readonly leftAlone?: readonly string[] | undefined;
   /** What stays since it can have been there at the checkpoint, which does not hold it. */
@@ -539,27 +545,35 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       ...(primaryCwd ? [primaryCwd] : []),
       ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
     ]);
-    const placesOf = async (cp: CheckpointRecord): Promise<Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }>> => {
-      const candidate = cp.repoPath ?? primaryCwd;
-      if (!candidate) return [];
-      const found = await resolveCheckpointFolders(candidate, folders, { requireOsContainment: requireOs });
-      return found.map((cwd) => ({ cwd, checkpoint: cp }));
-    };
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const target = matchingTurnCps.find((c) => Boolean(c.groupId)) ?? matchingTurnCps[0]!;
     const { checkpoints, gone } = checkpointsMadeWith(daemon.sink, target);
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
-    for (const cp of checkpoints) entries.push(...(await placesOf(cp)));
-    if (entries.length === 0) {
-      return { workspaceRestored: false };
+    const notOfChat: string[] = [];
+    for (const checkpoint of checkpoints) {
+      const folder = checkpoint.repoPath ?? primaryCwd;
+      if (!folder) continue;
+      const found = await resolveCheckpointFolders(folder, folders, { requireOsContainment: requireOs });
+      if (found.length === 0) notOfChat.push(folder);
+      entries.push(...found.map((cwd) => ({ cwd, checkpoint })));
     }
+    if (entries.length === 0) return { workspaceRestored: false, notOfChat };
     const options = { keepSafetyCheckpoints: keepInSession(daemon, sessionId), requireOsContainment: requireOs };
     const restoring = entries.length > 1 || checkpoints.length > 1
       ? restoreMultiRepoCheckpointGroup({ ...options, groupId: target.groupId ?? target.id, entries })
       : restoreHiddenCheckpoint({ ...options, ...entries[0]! });
     const restored = await restoring.finally(() => daemon.registry.listChanged('git'));
-    return { workspaceRestored: true, gone, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved, unreadable: restored.unreadable };
+    return {
+      workspaceRestored: true,
+      ...(entries.length > 1 ? { restoredRepos: entries.map(({ cwd }) => cwd) } : {}),
+      gone,
+      notHeld: foldersNotHeld(checkpointFoldersOf(sessionId), entries, gone),
+      notOfChat,
+      leftAlone: restored.leftAlone,
+      notRemoved: restored.notRemoved,
+      unreadable: restored.unreadable,
+    };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (

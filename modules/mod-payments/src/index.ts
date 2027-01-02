@@ -930,6 +930,7 @@ export function createPaymentsModule(
         deleteCard: (profileId) => { deleteCard(profileId); },
         dropOrder: (windowId) => settleOrder(windowId, 'cancelled', 'The order was not placed.'),
         onPut: () => {
+          waits?.limitsCame();
           ctx.listChanged?.('payments');
           options?.purchaseHost?.changed();
         },

@@ -219,6 +219,11 @@ export class PurchaseWaits {
     return changed;
   }
 
+  /** A limit or a card came from another machine of the group, or went with it. */
+  limitsCame(): void {
+    this.decisions.keep(() => { this.limitsChanged(); });
+  }
+
   /** The user answered without confirming or declining, so it is not bought until they do. */
   leaveUnclear(windowId: string): void {
     const win = this.windows.getWindow(windowId);

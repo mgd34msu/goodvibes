@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
+import { z } from 'zod';
 import { cantBeRead, firstChars, hasLineBreak, notEncrypted } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runStatements } from '@goodvibes/kernel';
@@ -7,6 +8,7 @@ import { redactLocalText, redactLogText, redactValue, type ExportRedactionContex
 import {
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
+  readBoundedTextStream,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -80,7 +82,7 @@ interface SentOfLane extends Flushed {
   readonly isMissing: boolean;
 }
 
-type Outcome = { readonly ok: true } | {
+type Outcome = { readonly ok: true; readonly refused?: Refused | undefined } | {
   readonly ok: false;
   readonly error: string;
   /** The receiver would refuse it again. */
@@ -88,6 +90,13 @@ type Outcome = { readonly ok: true } | {
   /** The receiver has nothing for this kind at its address. */
   readonly isMissing?: true;
 };
+
+/** What a receiver left out of a request that it took. It wants it sent no second time. */
+interface Refused {
+  /** How many figures or spans. */
+  readonly count: number;
+  readonly why: string;
+}
 
 /** What is sent of one kind. Many receivers take only one of the two, so neither waits for the other. */
 interface Lane {
@@ -117,6 +126,47 @@ function inMemory(): Database {
 function together(signal: Signal, items: readonly WaitingItem[]): string {
   const name = signal === 'metrics' ? 'resourceMetrics' : 'resourceSpans';
   return JSON.stringify({ [name]: items.flatMap(({ payload }) => (JSON.parse(payload) as Record<string, readonly unknown[]>)[name] ?? []) });
+}
+
+/** How many of these items went missing when the receiver left out so many of their figures or spans. Which ones it doesn't say. */
+function itemsLost(items: readonly WaitingItem[], refused: number): number {
+  let sent = 0;
+  for (const { payload } of items) {
+    JSON.parse(payload, (key, value: unknown) => {
+      if ((key === 'dataPoints' || key === 'spans') && Array.isArray(value)) sent += value.length;
+      return value;
+    });
+  }
+  return Math.min(items.length, Math.ceil((refused * items.length) / Math.max(1, sent)));
+}
+
+const TakenSchema = z.object({
+  partialSuccess: z.object({
+    // In JSON the protocol has whole numbers of 64 bits as text.
+    rejectedDataPoints: z.coerce.number().positive().optional().catch(undefined),
+    rejectedSpans: z.coerce.number().positive().optional().catch(undefined),
+    errorMessage: z.string().optional().catch(undefined),
+  }),
+});
+const MOST_OF_ANSWER = 64 * 1024;
+const MOST_OF_REASON = 500;
+
+/** What the receiver says it left out of what it took. */
+async function refusedIn(res: Response, host: string): Promise<Refused | undefined> {
+  let answer: unknown;
+  try {
+    answer = JSON.parse((await readBoundedTextStream(res, MOST_OF_ANSWER)).text);
+  } catch {
+    // It has them, whatever else it says.
+    return undefined;
+  }
+  const taken = TakenSchema.safeParse(answer);
+  if (!taken.success) return undefined;
+  const { rejectedDataPoints, rejectedSpans, errorMessage } = taken.data.partialSuccess;
+  const count = rejectedDataPoints ?? rejectedSpans;
+  if (count === undefined) return undefined;
+  const reason = firstChars(errorMessage?.trim() ?? '', MOST_OF_REASON);
+  return { count, why: reason ? `${host} did not take all measurements: ${reason}` : `${host} did not take all measurements and does not say why.` };
 }
 
 const SAFE_SPAN_ATTR_KEYS = new Set([
@@ -623,12 +673,15 @@ export class OtlpExporter {
               redirect: 'error',
               signal: combinedSignal,
             });
+        if (res.ok) {
+          const refused = await refusedIn(res, dest.url.host);
+          return { ok: true, refused: refused && { ...refused, why: this.redactError(refused.why, auth) } };
+        }
         // Discard response body without buffering unbounded payloads into RAM
         try { await res.body?.cancel(); } catch { /* ignore */ }
         if (res.status >= 300 && res.status < 400) {
           return { ok: false, error: `${dest.url.host} sends to another address (HTTP ${res.status}). Enter that one instead.` };
         }
-        if (res.ok) return { ok: true };
         lastErr = whyRefused(dest.url, res.status, auth !== undefined);
         if (isRefusedForGood(res.status)) return { ok: false, error: lastErr, isForGood: true };
         if (MISSING.has(res.status)) return { ok: false, error: lastErr, isMissing: true };
@@ -707,10 +760,15 @@ export class OtlpExporter {
       if (this.disposed || (stop.aborted && !outcome.ok)) break;
       if (outcome.ok) {
         waiting.remove(next);
-        exported += next.length;
-        this.exportedTotal += next.length;
-        this.lastExportAt = Date.now();
+        const lost = outcome.refused ? itemsLost(next, outcome.refused.count) : 0;
+        const taken = next.length - lost;
+        exported += taken;
+        this.exportedTotal += taken;
+        failed += lost;
+        this.failedTotal += lost;
+        if (taken > 0) this.lastExportAt = Date.now();
         lane.atOnce = Math.min(MOST_AT_ONCE, lane.atOnce * 2);
+        problem = outcome.refused?.why ?? problem;
         lane.problem = problem;
         continue;
       }

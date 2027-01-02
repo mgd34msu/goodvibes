@@ -1,8 +1,9 @@
 /** Everything the usage history does with its database. Runs in a thread of its own. */
 import { randomUUID } from 'node:crypto';
 import type { PriceList } from '@goodvibes/driver-core/price-list';
-import type {
-  OwnPrice, SentFigures, UsageDay, UsagePrices, UsageProgramState, UsageReadingProgress, UsageRequest,
+import {
+  RECORDING_PROGRAMS,
+  type OwnPrice, type SentFigures, type UsageDay, type UsagePrices, type UsageProgramState, type UsageReadingProgress, type UsageRequest,
 } from '@goodvibes/contracts/usage';
 import type { UsageEntry } from './entry.ts';
 import { readConversationUsage, readDays, readHistory, type UsageFigureRows } from './history.ts';
@@ -77,7 +78,9 @@ export class UsageEngine {
       group.push(entry);
       groups.set(entry.program, group);
     }
-    for (const [program, group] of groups) this.store.save({ program, source: '' }, group);
+    for (const [program, group] of groups) {
+      this.store.save({ program, source: '', isByHand: RECORDING_PROGRAMS.some((recording) => recording === program) }, group);
+    }
     const progress = { size: 0, changedAt: 0, inode: 0, reader: 1, offset: upTo, tail: new Uint8Array(), state: '', unreadLines: 0 };
     this.store.save({ program: OWN_NOTES, source: '' }, [], { path: '', progress });
     this.pricing.priceNew();

@@ -563,19 +563,23 @@ export class ComposerBuffer {
     this.cursor += shown.length;
   }
 
+  private inBox(): Pick<UndoEntry, 'text' | 'cursor'> {
+    return { text: this.text, cursor: this.cursor };
+  }
+
   private withPastes({ text, cursor }: Pick<UndoEntry, 'text' | 'cursor'>): ComposerDraft {
     return { text, cursor, pasteBlocks: [...this.pasteBlocks.values()].filter((block) => text.includes(block.token)) };
   }
 
   /** What is in the box, with its pasted text and images. */
   getDraft(): ComposerDraft {
-    return this.withPastes(this);
+    return this.withPastes(this.inBox());
   }
 
   /** What is being written. While an earlier message is only looked at, that is what was written before. */
   getWritten(): ComposerDraft {
     const written = this.shownEarlier?.written;
-    return this.withPastes(written?.text.trim() ? written : this);
+    return this.withPastes(written?.text.trim() ? written : this.inBox());
   }
 
   /** Go on with something written earlier, in place of what is there. */
@@ -771,7 +775,7 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     const prev = this.shownEarlier?.written ?? this.undoStack.pop();
     if (!prev) return false;
-    this.redoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
+    this.redoStack.push({ ...this.inBox(), at: Date.now() });
     this.text = prev.text;
     this.cursor = prev.cursor;
     this.shownEarlier = undefined;
@@ -782,8 +786,7 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     const next = this.redoStack.pop();
     if (!next) return false;
-    const { text, cursor } = this.shownEarlier?.written ?? this;
-    this.undoStack.push({ text, cursor, at: Date.now() });
+    this.undoStack.push({ ...(this.shownEarlier?.written ?? this.inBox()), at: Date.now() });
     this.text = next.text;
     this.cursor = next.cursor;
     this.shownEarlier = undefined;

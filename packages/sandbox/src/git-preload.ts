@@ -10,14 +10,14 @@ import { keptLibrary, libraryFor } from './preload-library.ts';
  */
 export const libraryForCalledGit = (home: string): string | null => keptLibrary(home, 'called-git', libraryFor(forX64, forArm64));
 
-/** What starts a command so that it finds the programs of a folder first, and with `library` also the `git` in there by any path. */
-export const withFirst = (folder: string, library: string | null): readonly string[] => (library === null
-  ? ['/bin/sh', '-c', 'PATH=$1:$PATH; shift; exec "$@"', 'sh', folder]
-  : ['/bin/sh', '-c', START_WITH_LIBRARY, 'sh', folder, library]);
+/** What starts a command with `first` at the start of its `PATH`, and with `library` so that it finds the `git` in `folder` by any path. */
+export const withFirst = (first: string, folder: string, library: string | null): readonly string[] => (library === null
+  ? ['/bin/sh', '-c', 'PATH=$1:$PATH; shift; exec "$@"', 'sh', first]
+  : ['/bin/sh', '-c', START_WITH_LIBRARY, 'sh', first, folder, library]);
 
 /** The one of GCC that looks for faults in the use of memory gives up where it isn't the first library, unless it is told not to look. */
 const START_WITH_LIBRARY = `PATH=$1:$PATH
-export GV_CALLED_GIT="$2
-$1" LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}$2" ASAN_OPTIONS="\${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0"
-shift 2
+export GV_CALLED_GIT="$3
+$2" LD_PRELOAD="\${LD_PRELOAD:+$LD_PRELOAD:}$3" ASAN_OPTIONS="\${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0"
+shift 3
 exec "$@"`;

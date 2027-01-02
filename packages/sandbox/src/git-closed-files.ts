@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { FIND_COMMAND, FORGET_COPY } from './git-config-discovery.ts';
 import { hashOf, keptFolder } from './git-identity.ts';
+import { lastingGitFolder } from './lasting-git.ts';
 import { isPathAtOrInside, remembered } from './paths.ts';
 
 /*
@@ -86,6 +87,8 @@ while [ -n "$gv_rest" ]; do
     gv_git=
     continue
   fi
+  # That one only leads back to this one.
+  [ "$gv_one" != ${inShell(lastingGitFolder())} ] || continue
   gv_path=$gv_path:$gv_one
   [ -n "$gv_git" ] || [ ! -f "$gv_one/git" ] || [ ! -x "$gv_one/git" ] || gv_git=$gv_one/git
 done

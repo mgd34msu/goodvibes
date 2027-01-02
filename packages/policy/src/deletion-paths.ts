@@ -144,8 +144,8 @@ export function findDeletions(req: DeletionRequest): Deletions {
 
   const named = (operands: readonly Operand[], { cwd, isKnown }: Folder, machine?: Machine): void => {
     for (const operand of operands) {
-      if (!machine && isCatastrophicRmTargetPath(operand.value, cwd, homeDir)) rootOrHome = true;
       const path = pathOf(operand);
+      if (!machine && isCatastrophicRmTargetPath(operand.word?.built ? operand.value : path, cwd, homeDir)) rootOrHome = true;
       const isFull = /^(?:\/|~(?:\/|$))/.test(path);
       const problem = unnamed(operand) ?? (isKnown || isFull ? undefined : isInUnknownFolder(operand.value));
       if (problem) refused ??= problem;
@@ -258,9 +258,10 @@ export function findDeletions(req: DeletionRequest): Deletions {
     } else if (prog.program === 'git') {
       readGit(prog, machine);
     } else if (prog.program === 'find' && prog.args.includes('-delete')) {
-      for (const start of prog.args) {
-        if (/^[-(!]/.test(start)) break;
-        if (!machine && isCatastrophicRmTargetPath(start, prog.cwd, homeDir)) rootOrHome = true;
+      for (const [i, value] of prog.args.entries()) {
+        if (/^[-(!]/.test(value)) break;
+        const word = prog.words[i + 1];
+        if (!machine && isCatastrophicRmTargetPath(word?.built ? value : pathOf({ value, word }), prog.cwd, homeDir)) rootOrHome = true;
       }
       refused ??= HIDDEN;
     } else if (!machine && (prog.program === 'ssh' || CONTAINER_PROGRAMS.has(prog.program))) {

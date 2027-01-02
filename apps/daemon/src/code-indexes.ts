@@ -36,7 +36,8 @@ interface WhatIndexesNeed {
 }
 
 interface PlaceOfIndex {
-  readonly folder: string;
+  /** Without, nobody has it any more: it is from before 4.7.2, and no project and no chat is in its folder. */
+  readonly folder: string | undefined;
   readonly disk: string | undefined;
 }
 
@@ -71,7 +72,7 @@ export class CodeIndexes {
     for (const { store } of this.open.values()) store.embeddings.register(next, true);
   }
 
-  /** Deletes the indexes of folders that are gone, such as worktrees. One whose disk is only away stays. */
+  /** Deletes the indexes of folders that are gone, such as worktrees, and those that nobody has any more. One whose disk is only away stays. */
   removeGone(): Promise<void> {
     this.removal = this.removal.catch(() => {}).then(() => this.removeGoneNow());
     return this.removal;
@@ -106,10 +107,10 @@ export class CodeIndexes {
     const unnamed = new Map(Array.from(this.needs.folders(), (folder) => [this.fileOf(folder), resolve(folder)]));
     for (const name of readdirSync(place).filter((one) => one.endsWith('.sqlite'))) {
       const file = join(place, name);
-      const { folder, disk } = this.places.get(file) ?? await this.placeOf(file, unnamed.get(file)) ?? {};
-      if (folder === undefined || !isFolderGone(folder, disk)) continue;
-      const opened = this.open.get(folder);
-      this.open.delete(folder);
+      const at = this.places.get(file) ?? await this.placeOf(file, unnamed.get(file));
+      if (at === undefined || (at.folder !== undefined && !isFolderGone(at.folder, at.disk))) continue;
+      const opened = at.folder === undefined ? undefined : this.open.get(at.folder);
+      if (at.folder !== undefined) this.open.delete(at.folder);
       opened?.scheduler.dispose();
       opened?.store.close();
       // One that can't be deleted now is tried again the next time.
@@ -128,7 +129,11 @@ export class CodeIndexes {
       this.places.set(file, found);
       return found;
     }
-    if (folder === undefined) return undefined;
+    if (folder === undefined) {
+      // A damaged one says nothing of itself, and one that was only just opened is about to.
+      const isOpen = Array.from(this.open.keys()).some((one) => this.fileOf(one) === file);
+      return named === undefined || isOpen ? undefined : { folder: undefined, disk: undefined };
+    }
     const here = [homedir(), dirname(dirname(file))].find((one) => isPathAtOrInside(folder, one));
     return { folder, disk: here && diskOf(here) };
   }

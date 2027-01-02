@@ -2,6 +2,7 @@ import { accessSync, constants, existsSync, readdirSync, utimesSync, type Stats 
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closedGitSettings, hashOf, inBytes, keptIn, quoted, systemHooksPath } from './git-identity.ts';
+import { lastingGitFolder } from './lasting-git.ts';
 import { folderWith } from './sandbox-support-folders.ts';
 import { hasSeparateSettings, hooksPathOf, isUnchanged, settledStats, type Submodule } from './worktree-git.ts';
 
@@ -310,7 +311,7 @@ unset GV_GIT
 while [ -z "$gv_git" ] && [ -n "$gv_rest" ]; do
   gv_git=\${gv_rest%%:*}/git
   gv_rest=\${gv_rest#*:}
-  [ "$gv_git" != ${inShell(join(own, 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
+  [ "$gv_git" != ${inShell(join(own, 'git'))} ] && [ "$gv_git" != ${inShell(join(lastingGitFolder(home), 'git'))} ] && [ -f "$gv_git" ] && [ -x "$gv_git" ] && break
   gv_git=
 done
 if [ -z "$gv_git" ]; then

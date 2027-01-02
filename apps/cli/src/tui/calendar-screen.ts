@@ -863,7 +863,7 @@ class CalendarScreen extends PagesScreen<Page> {
       rows: [
         this.field({ id: 'path', label: 'Path of the .ics file', value: file.path }, (path) => { this.file = { ...file, path: path.trim() }; }),
         this.field(
-          { id: 'name', label: 'Calendar name (optional)', value: file.name, help: 'Shown at the events of this file, so that you can tell them from others.' },
+          { id: 'name', label: 'Calendar name', value: file.name, help: 'Shown at the events of this file, so that you can tell them from others.', whenEmpty: 'if you like' },
           (name) => { this.file = { ...file, name: name.trim() }; },
         ),
         ...(file.path ? [{ id: 'import', label: 'Import it', decides: true, run: () => this.importFile() }] : []),

@@ -21,7 +21,7 @@ import {
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import { ALT_KEY, type KeybindingsManager } from './keybindings.ts';
-import { buildTuiShortcutsHelpLines, type MainKeys } from './modal-key-contexts.ts';
+import type { MainKeys } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import type { PlaceOnScreen } from './keypress-guard.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
@@ -1822,7 +1822,7 @@ export function buildScreenFrame(
   if (state.secretPrompt) {
     const { title, text, inField, cursor } = state.secretPrompt;
     const drawn = state.secretPrompt.controls.map((c) => {
-      const row = `${renderKeycapPill(c.key, tokens, colorOn)} ${fg(tokens.textMuted)}${c.label}${rst}`;
+      const row = `${c.key ? `${renderKeycapPill(c.key, tokens, colorOn)} ` : ''}${fg(tokens.textMuted)}${c.label}${rst}`;
       return { id: c.id, row, width: getDisplayWidth(stripAnsi(row)) };
     });
     const drawnWidth = (): number => drawn.reduce((sum, c) => sum + c.width + 2, -2);
@@ -2666,6 +2666,3 @@ export class TuiCompositor {
     return frame;
   }
 }
-
-export { buildTuiShortcutsHelpLines };
-export const TUI_SHORTCUTS_HELP_LINES: readonly string[] = buildTuiShortcutsHelpLines();

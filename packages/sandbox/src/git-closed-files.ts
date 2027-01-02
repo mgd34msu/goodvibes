@@ -232,6 +232,8 @@ gv_names=$(gv_list H '')
 gv_out=
 # Whether one of them is named in the call, and not only in a folder that is.
 gv_named=
+# Closed folders that are named in the call. They are empty here, so Git adds nothing of them and doesn't say so.
+gv_shut=
 # Whether there is a "--" in the call, or else a path.
 gv_has_paths=
 gv_find_out() {
@@ -296,6 +298,25 @@ gv_find_out() {
         ;;
     esac
   done
+  [ "$gv_word" != add ] || gv_shut=$(CDPATH= && cd "$gv_at" && for gv_arg do
+    gv_arg=\${gv_arg%/}
+    # A link is added as it is.
+    [ -d "$gv_arg" ] && [ ! -L "$gv_arg" ] || continue
+    # By the path, as all of them can be one empty folder here.
+    case $gv_arg in
+      */*) gv_one=$(cd "\${gv_arg%/*}/" && pwd -P) ;;
+      *) gv_one=$(pwd -P) ;;
+    esac
+    gv_one=\${gv_one%/}/\${gv_arg##*/}
+    gv_one=\${gv_one#"\${gv_top%/}/"}
+    case "
+$gv_names" in *"
+$gv_one/"*) continue ;; esac
+    case "
+$gv_inside" in *"
+$gv_one
+"*) printf '%s\\n' "$gv_one" ;; esac
+  done)
   # Without one of these, Git adds nothing that it doesn't have, or nothing at all.
   [ -n "$gv_all" ] || [ "$gv_word$gv_has_paths" = add1 ] || return
   gv_out=$(gv_about '' ls-files --others --full-name -z $gv_seen 2>/dev/null | tr '\\0' '\\n')
@@ -326,8 +347,19 @@ case \${gv_name%% *} in
     [ ! -x "$gv_hook" ] || gv_out=$(gv_about '' ls-files --others --exclude-standard 2>/dev/null)
     ;;
 esac
+# Says it, and makes it end as Git does for a file that is to be ignored.
+gv_say_not_added() {
+  printf 'Closed to commands, so Git does not add it: %s\\n' "$(printf '%s' "$1" | tr '\\n' ' ')" >&2
+  [ -z "$gv_named$gv_shut" ] || [ "$gv_code" != 0 ] || gv_code=1
+}
 [ -z "$gv_for_hooks" ] || [ -n "$gv_out" ] || exec "$gv_git" "$@"
-[ -n "$gv_names$gv_out" ] || exec "$gv_git" "$@"
+if [ -z "$gv_names$gv_out" ]; then
+  [ -n "$gv_shut" ] || exec "$gv_git" "$@"
+  "$gv_git" "$@"
+  gv_code=$?
+  gv_say_not_added "$gv_shut"
+  exit "$gv_code"
+fi
 ${next?.isAlone ? `if [ -n "$gv_writes" ] && [ -z "\${GV_FROM-}" ]; then
   # In the place where the other one has Git work. Git names its repository to what it starts, but what is named in the command stays.
   [ "$gv_dir$gv_tree" = "\${GIT_DIR-}\${GIT_WORK_TREE-}" ] || exec "$gv_git" "$@"
@@ -487,14 +519,14 @@ case $gv_code:\${gv_name%% *} in
   0:* | *:commit | *:diff* | *:pull | *:status) ;;
   *) [ -z "$gv_names" ] || printf 'Closed to commands, so Git leaves it as it is here: %s\\n' "$(printf '%s' "$gv_names" | tr '\\n' ' ')" >&2 ;;
 esac
-if [ -n "$gv_out" ]; then
-  case \${gv_name%% *} in
-    add) printf 'Closed to commands, so Git does not add it: %s\\n' "$(printf '%s' "$gv_out" | tr '\\n' ' ')" >&2 ;;
-    stash) printf 'Closed to commands, so Git does not put it aside: %s\\n' "$(printf '%s' "$gv_out" | tr '\\n' ' ')" >&2 ;;
-  esac
-  # As Git does it for a file that is to be ignored.
-  [ -z "$gv_named" ] || [ "$gv_code" != 0 ] || gv_code=1
-fi
+case \${gv_name%% *}:$gv_out$gv_shut in
+  add: | stash:) ;;
+  add:*) gv_say_not_added "$gv_shut\${gv_shut:+\${gv_out:+ }}$gv_out" ;;
+  stash:*)
+    printf 'Closed to commands, so Git does not put it aside: %s\\n' "$(printf '%s' "$gv_out" | tr '\\n' ' ')" >&2
+    [ -z "$gv_named" ] || [ "$gv_code" != 0 ] || gv_code=1
+    ;;
+esac
 exit "$gv_code"
 `;
 

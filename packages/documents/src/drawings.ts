@@ -1,7 +1,7 @@
 /** What the charts and SmartArt graphics of an Office file say. Each is a part of its own. */
 import { DamagedDocument, type Archive } from './archive.ts';
 import { BlockReader, type DocxBlock } from './docx-blocks.ts';
-import { numberStyle, shownNumber } from './excel-number-format.ts';
+import { cellStyle, shownNumber } from './excel-number-format.ts';
 import { linksOf, relationsOf, targetsOf, type Relation } from './office-parts.ts';
 import { attribute, isOn, readXml, type XmlHandler } from './xml.ts';
 
@@ -116,7 +116,7 @@ class ChartReader implements XmlHandler {
 
 /** The texts of the points with these numbers, each with the names of the groups it is in. */
 function textsOf({ levels, format }: Points, numbers: readonly number[], startsIn1904: boolean): readonly string[] {
-  const style = numberStyle(0, format);
+  const style = cellStyle(0, format);
   const now = levels.map(() => '');
   return numbers.map((number) => {
     for (const [i, level] of levels.entries()) now[i] = level.get(number) ?? (i === 0 ? '' : now[i] ?? '');

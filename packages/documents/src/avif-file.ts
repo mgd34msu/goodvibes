@@ -1,6 +1,6 @@
 /**
- * Reads from an AVIF what its decoder leaves out or can't do: how large the picture is and how it is to be turned and mirrored,
- * and the pieces a large one is made of, so that each can be decoded by itself.
+ * Reads from an AVIF what its decoder leaves out or can't do: how large the picture is, how it is to be cropped, turned and
+ * mirrored, and the pieces a large one is made of, so that each can be decoded by itself.
  */
 import { UnreadablePicture } from './pixels.ts';
 
@@ -178,10 +178,32 @@ export interface AvifPieces {
   file(nth: number): Buffer;
 }
 
-export interface AvifSaid {
-  /** Before it is turned. */
+/** A part of a picture, in pixels. */
+export interface PicturePart {
+  readonly left: number;
+  readonly top: number;
   readonly width: number;
   readonly height: number;
+}
+
+/** What is left of a picture that was cropped. Nothing when that is all of it, or can't be. */
+function croppedTo(properties: readonly Property[], width: number, height: number): PicturePart | undefined {
+  const said = properties.find((property) => property.box.type === 'clap')?.box.body;
+  if (!said || said.length < 32) return undefined;
+  const number = (at: number): number => said.readInt32BE(at) / said.readUInt32BE(at + 4);
+  const [across, down] = [Math.round(number(0)), Math.round(number(8))];
+  // It says how far the middle of the part is from that of the picture.
+  const [left, top] = [Math.round((width - across) / 2 + number(16)), Math.round((height - down) / 2 + number(24))];
+  const isPart = across > 0 && down > 0 && left >= 0 && top >= 0 && left + across <= width && top + down <= height;
+  return isPart && (across < width || down < height) ? { left, top, width: across, height: down } : undefined;
+}
+
+export interface AvifSaid {
+  /** Before it is cropped and turned. */
+  readonly width: number;
+  readonly height: number;
+  /** Only this part of it is to be seen. */
+  readonly cropped?: PicturePart;
   /** How the picture is to be turned to stand upright, as EXIF counts it; 1 is not at all. */
   readonly orientation: number;
   /** Without it the picture is one piece, or its pieces are put together in an unusual way. */
@@ -303,7 +325,8 @@ export function whatAvifSays(bytes: Uint8Array): AvifSaid | undefined {
     const properties = file.items.get(file.mainId)?.properties ?? [];
     const [width, height] = sizeOf(properties);
     const pieces = piecesOf(file, width, height);
-    return { width, height, orientation: orientationOf(properties), ...(pieces ? { pieces } : {}) };
+    const cropped = croppedTo(properties, width, height);
+    return { width, height, orientation: orientationOf(properties), ...(cropped ? { cropped } : {}), ...(pieces ? { pieces } : {}) };
   } catch {
     return undefined;
   }

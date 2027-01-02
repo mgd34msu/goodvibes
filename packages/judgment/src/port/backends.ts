@@ -87,24 +87,10 @@ export async function askBackend<Q extends Questions>(
   onDispatch?: () => void,
 ): Promise<SystemOneResult<Q>> {
   const adapter = judgmentAdapter(config.endpoint);
-  const cloudflareHeaders = headers
-    ? Object.fromEntries(Object.entries(headers).filter(([k]) => {
-      const lower = k.toLowerCase();
-      return lower === 'traceparent' || lower === 'tracestate';
-    }))
-    : undefined;
   let raw: unknown = adapter === 'openai-logprobs'
     ? await askOpenAiLogprobs(config, request, signal, headers, onDispatch)
     : adapter === 'cloudflare-workers-ai'
-      ? await requestWithoutDeadline(
-          config,
-          'POST',
-          '',
-          signal,
-          request,
-          cloudflareHeaders && Object.keys(cloudflareHeaders).length > 0 ? cloudflareHeaders : undefined,
-          onDispatch,
-        )
+      ? await requestWithoutDeadline(config, 'POST', '', signal, request, undefined, onDispatch)
       : await systemOneWithoutDeadline(config, request, signal, headers, onDispatch);
   if (adapter === 'cloudflare-workers-ai') {
     if (!record(raw) || raw.success !== true || !record(raw.result)) {

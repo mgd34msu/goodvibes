@@ -12,7 +12,7 @@ export { NONE };
 
 const MAX_CANDIDATES = LIMITS.maxChoiceOptions - 1;
 
-/** The selection settings a selector or a compound's recheck pass needs. */
+/** What a selector asks, and the bands that read its answers. */
 export interface SelectionConfig {
   /** What the pick is for; refer to `context` and `candidates` (each has an `id`). */
   readonly instructions: EntryType;
@@ -93,8 +93,7 @@ function selectionQuestions(
   return questions;
 }
 
-/** Exact selector wire input, shared with consumers validating retained receipts. */
-export function buildSelectionInput(
+function selectionInput(
   config: Pick<SelectionConfig, 'instructions' | 'fitInstructions'>,
   context: JsonValue,
   candidates: readonly Candidate[],
@@ -126,11 +125,6 @@ export function selectionOutcome(pick: ChoiceReading, winnerFit: YesNoReading | 
   if (pick.outcome === 'escalate') return 'escalate';
   const bothAct = pick.outcome === 'act' && winnerFit.outcome === 'act';
   return bothAct ? 'act' : 'confirm';
-}
-
-/** One selection request, shared by selectors and by compounds that recheck a shortlist. */
-export async function runSelection(port: JudgmentPort, request: SelectionRequest): Promise<Selection> {
-  return selectCandidates(port, request, true);
 }
 
 /**
@@ -224,7 +218,7 @@ async function selectGroups(port: JudgmentPort, request: SelectionRequest, group
 async function askSelection(port: JudgmentPort, request: SelectionRequest, partitionOnOverflow = true, parallel = true): Promise<Selection> {
   const { header, config, candidates } = request;
   const ids = candidates.map(candidate => candidate.id);
-  const { state, questions } = buildSelectionInput(config, request.context, candidates);
+  const { state, questions } = selectionInput(config, request.context, candidates);
   let result: JudgmentResult<Record<string, Question>>;
   try { result = await askAs(port, header, request.pattern, state, questions, request.options); }
   catch (error) {
@@ -268,7 +262,7 @@ export function defineSelector(spec: SelectSpec): Selector {
   const selector: Selector = {
     ...header,
     select: (port, context, candidates, options = {}) =>
-      runSelection(port, { header: spec, pattern: 'select', config: spec, context, candidates, options }),
+      selectCandidates(port, { header: spec, pattern: 'select', config: spec, context, candidates, options }, true),
     checkFixtures: (port, options = {}) =>
       checkEachFixture(spec.fixtures, options, async (fixture, run) => {
         const got = await selector.select(port, fixture.context, fixture.candidates, run);

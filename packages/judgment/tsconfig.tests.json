@@ -6,6 +6,6 @@
     "rewriteRelativeImportExtensions": false,
     "tsBuildInfoFile": "dist/.tests.tsbuildinfo"
   },
-  "include": ["test", "scripts"],
+  "include": ["test"],
   "references": [{ "path": "./tsconfig.json" }]
 }

@@ -2,65 +2,30 @@ import { describe, expect, test } from 'bun:test';
 import {
   askOpenAiLogprobs,
   composeBatteries,
-  createModelCatalog,
   createSystemOnePort,
   defineBattery,
-  defineCounter,
-  defineJudge,
   defineRerank,
-  fanOut,
   JUDGMENT_FAILURE_REASONS,
   JudgmentError,
-  judgmentConfigFromEnv,
   noul,
-  probeLocalLogprobsTarget,
   rated,
   readChoice,
-  renderMarkdown,
-  splitCompound,
   SqliteDecisionLog,
   STAKES_BANDS,
   validEndpointURL,
-  verifyThenEscalate,
   withDecisionLog,
   yesNo,
   type JudgmentConfig,
   type JudgmentPort,
 } from '../src/index.ts';
 
-describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, catalog, env)', () => {
+describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF)', () => {
   test('validEndpointURL rejects cloud metadata hosts while accepting local loopback and public endpoints', () => {
     expect(validEndpointURL('http://169.254.169.254')).toBe(false);
     expect(validEndpointURL('http://169.254.169.254/latest/meta-data')).toBe(false);
     expect(validEndpointURL('http://metadata.google.internal')).toBe(false);
     expect(validEndpointURL('http://127.0.0.1:8080/v1')).toBe(true);
     expect(validEndpointURL('https://api.typesafe.ai')).toBe(true);
-  });
-
-  test('createModelCatalog normalizes trailing /v1 so local runtimes never hit /v1/v1/models', async () => {
-    const requestedUrls: string[] = [];
-    const cfg: JudgmentConfig = {
-      endpoint: {
-        kind: 'local',
-        baseURL: 'http://127.0.0.1:8080/v1',
-        apiKey: '',
-        authentication: 'none',
-        adapter: 'openai-logprobs',
-      },
-      model: 'qwen-local',
-      timeoutMs: 5_000,
-      retry: {},
-      fetch: (async (input) => {
-        requestedUrls.push(String(input));
-        return new Response(JSON.stringify({ data: [{ id: 'qwen-local' }] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }) as typeof fetch,
-    };
-    const models = await createModelCatalog(cfg).list();
-    expect(models.map((m) => m.name)).toEqual(['qwen-local']);
-    expect(requestedUrls).toEqual(['http://127.0.0.1:8080/v1/models']);
   });
 
   test('askOpenAiLogprobs rejects positive logprobs, surfaces content_filter, and includes legend on ScoreResponse', async () => {
@@ -189,18 +154,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect(composed.name).toBe('test.composed');
   });
 
-  test('judgmentConfigFromEnv accepts GOODVIBES_DECISION_API_KEY and keyless loopback endpoints', () => {
-    const hosted = judgmentConfigFromEnv({ GOODVIBES_DECISION_API_KEY: 'gv-key-test' });
-    expect(hosted.endpoint.apiKey).toBe('gv-key-test');
-    expect(hosted.endpoint.authentication).toBe('bearer');
-
-    const local = judgmentConfigFromEnv({ TYPESAFE_BASE_URL: 'http://127.0.0.1:8080/v1' });
-    expect(local.endpoint.kind).toBe('local');
-    expect(local.endpoint.authentication).toBe('none');
-    expect(local.endpoint.apiKey).toBe('');
-  });
-
-  test('createSystemOnePort & probeLocalLogprobsTarget enforce DNS SSRF resolution even without bypassing transport', async () => {
+  test('createSystemOnePort enforces DNS SSRF resolution even without bypassing transport', async () => {
     let fetchCalled = 0;
     const dnsRebindToMetadata = async () => [{ address: '169.254.169.254', family: 4 as const }];
     const port = createSystemOnePort({
@@ -227,26 +181,6 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow(/never connects/);
-    expect(fetchCalled).toBe(0);
-
-    const probe = await probeLocalLogprobsTarget({
-      endpoint: {
-        kind: 'hosted',
-        baseURL: 'https://evil-rebind.example.com/v1',
-        apiKey: 'test-placeholder-key',
-        authentication: 'bearer',
-        adapter: 'openai-logprobs',
-      },
-      model: 'local-test',
-      timeoutMs: 5_000,
-      retry: {},
-      dnsLookupFn: dnsRebindToMetadata,
-      fetch: (async () => {
-        fetchCalled += 1;
-        return new Response('{}', { status: 200 });
-      }) as typeof fetch,
-    });
-    expect(probe.ok).toBe(false);
     expect(fetchCalled).toBe(0);
   });
 
@@ -291,32 +225,6 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
         }),
       ).rejects.toThrow(/truncated|incomplete/i);
     }
-  });
-
-  test('createModelCatalog normalizes /v1/chat/completions and multiple trailing slashes', async () => {
-    const requestedUrls: string[] = [];
-    const cfg: JudgmentConfig = {
-      endpoint: {
-        kind: 'local',
-        baseURL: 'http://127.0.0.1:8080/v1/chat/completions///',
-        apiKey: '',
-        authentication: 'none',
-        adapter: 'openai-logprobs',
-      },
-      model: 'qwen-local',
-      timeoutMs: 5_000,
-      retry: {},
-      fetch: (async (input) => {
-        requestedUrls.push(String(input));
-        return new Response(JSON.stringify({ data: [{ id: 'qwen-local' }] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }) as typeof fetch,
-    };
-    const models = await createModelCatalog(cfg).list();
-    expect(models.map((m) => m.name)).toEqual(['qwen-local']);
-    expect(requestedUrls).toEqual(['http://127.0.0.1:8080/v1/models']);
   });
 
   test('composeBatteries inherits single pinned part.model and rejects conflicting part models', async () => {
@@ -552,7 +460,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect(res.answers.sev.legend['1']).toBe(criterion1);
   });
 
-  test('askOpenAiLogprobs aborts siblings on , rejects batch model-mismatch, omits undefined Question line, and empty GOODVIBES_DECISION_API_KEY falls back', async () => {
+  test('askOpenAiLogprobs aborts siblings on a failure, rejects batch model-mismatch, and omits undefined Question line', async () => {
     // 1. Worker failure aborts sibling in-flight requests and stops pulling queued items
     let dispatchedCount = 0;
     let abortedSiblings = 0;
@@ -701,18 +609,6 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
       expect(p).not.toContain('Question: undefined');
       expect(p).not.toContain('undefined');
     }
-
-    // 4. Empty or whitespace GOODVIBES_DECISION_API_KEY falls back to TYPESAFE_API_KEY
-    const fallbackCfg = judgmentConfigFromEnv({
-      GOODVIBES_DECISION_API_KEY: '   ',
-      TYPESAFE_API_KEY: 'fallback-decision-key-placeholder',
-    });
-    expect(fallbackCfg.endpoint.apiKey).toBe('fallback-decision-key-placeholder');
-    const emptyCfg = judgmentConfigFromEnv({
-      GOODVIBES_DECISION_API_KEY: '',
-      TYPESAFE_API_KEY: 'fallback-decision-key-placeholder',
-    });
-    expect(emptyCfg.endpoint.apiKey).toBe('fallback-decision-key-placeholder');
   });
 
   test('D- #6: askOpenAiLogprobs rejects missing/blank model and malformed/negative/non-integer usage counts', async () => {
@@ -778,7 +674,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect(validRes.usage.output_tokens).toBe(1);
   });
 
-  test('transient DNS errors classify as retryable unavailable without leaking host, metadata IPs stay invalid-request, and probeLocalLogprobsTarget honors abort during stalled DNS', async () => {
+  test('transient DNS errors classify as retryable unavailable without leaking host, and metadata IPs stay invalid-request', async () => {
     // 1. Persistent EAI_AGAIN triggers bounded retry (2 attempts total), returns kind='unavailable', and leaks zero hostname/OS text
     let dnsAttempts = 0;
     let fetchCalls = 0;
@@ -921,38 +817,6 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect((metaErr as JudgmentError).kind).toBe('invalid-request');
     expect((metaErr as JudgmentError).message).toBe(JUDGMENT_FAILURE_REASONS['cloud-address']);
     expect(metaDnsAttempts).toBe(1);
-
-    // 5. probeLocalLogprobsTarget honors caller abort during stalled DNS lookup
-    let probeFetchCalled = 0;
-    const callerAc = new AbortController();
-    const probePromise = probeLocalLogprobsTarget(
-      {
-        endpoint: {
-          kind: 'hosted',
-          baseURL: 'https://stalled-dns.example.com/v1',
-          apiKey: 'test-placeholder-key',
-          authentication: 'bearer',
-          adapter: 'openai-logprobs',
-        },
-        model: 'local-test',
-        timeoutMs: 5_000,
-        retry: {},
-        dnsLookupFn: () => new Promise(() => {
-          // Intentionally unresolved DNS lookup to verify abort racing
-        }),
-        fetch: (async () => {
-          probeFetchCalled += 1;
-          return new Response('{}', { status: 200 });
-        }) as typeof fetch,
-      },
-      callerAc.signal,
-    );
-    queueMicrotask(() => callerAc.abort(new Error('caller aborted stalled DNS')));
-    const probeRes = await probePromise;
-    expect(probeRes.ok).toBe(false);
-    expect(probeRes.supportsLogprobs).toBe(false);
-    expect(probeRes.reason).toContain('caller aborted stalled DNS');
-    expect(probeFetchCalled).toBe(0);
   });
 
   test('openai-logprobs rejects duplicate raw tokens and total probability mass > 1.01', async () => {
@@ -1147,7 +1011,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect(captured.some((m) => m.system.includes('Question: Does the draft derive from the source?'))).toBe(true);
   });
 
-  test('URL suffix stripping in createModelCatalog and askOpenAiLogprobs operates strictly on pathname without corrupting host authority', async () => {
+  test('URL suffix stripping in askOpenAiLogprobs operates strictly on pathname without corrupting host authority', async () => {
     const requestedUrls: string[] = [];
     const makeFetch = (body: unknown): typeof fetch =>
       (async (input) => {
@@ -1158,59 +1022,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
         });
       }) as typeof fetch;
 
-    const catalogCfg: JudgmentConfig = {
-      endpoint: {
-        kind: 'local',
-        baseURL: 'http://127.0.0.1:8080/chat/completions',
-        apiKey: '',
-        authentication: 'none',
-        adapter: 'openai-logprobs',
-      },
-      model: 'local-m',
-      timeoutMs: 5_000,
-      retry: {},
-      fetch: makeFetch({ data: [{ id: 'local-m' }] }),
-    };
-    await createModelCatalog(catalogCfg).list();
-    expect(requestedUrls).toEqual(['http://127.0.0.1:8080/v1/models']);
-
-    // Hostname `chat` with path `/completions` must NEVER strip across `https://` to host `v1`
-    requestedUrls.length = 0;
-    const chatHostCfg: JudgmentConfig = {
-      endpoint: {
-        kind: 'hosted',
-        baseURL: 'https://chat/completions',
-        apiKey: ['test', 'bearer', 'token', 'abc'].join('-'),
-        authentication: 'bearer',
-        adapter: 'openai-logprobs',
-      },
-      model: 'hosted-m',
-      timeoutMs: 5_000,
-      retry: {},
-      fetch: makeFetch({ data: [{ id: 'hosted-m' }] }),
-    };
-    await createModelCatalog(chatHostCfg).list();
-    expect(requestedUrls).toEqual(['https://chat/completions/v1/models']);
-
-    // Single-label host `v1` must keep `/v1/models` and `/v1/chat/completions`
-    requestedUrls.length = 0;
-    const v1HostCfg: JudgmentConfig = {
-      endpoint: {
-        kind: 'hosted',
-        baseURL: 'https://v1',
-        apiKey: ['test', 'bearer', 'token', 'def'].join('-'),
-        authentication: 'bearer',
-        adapter: 'openai-logprobs',
-      },
-      model: 'hosted-m',
-      timeoutMs: 5_000,
-      retry: {},
-      fetch: makeFetch({ data: [{ id: 'hosted-m' }] }),
-    };
-    await createModelCatalog(v1HostCfg).list();
-    expect(requestedUrls).toEqual(['https://v1/v1/models']);
-
-    requestedUrls.length = 0;
+    // Single-label host `v1` must keep `/v1/chat/completions`
     const chatReqCfg: JudgmentConfig = {
       endpoint: {
         kind: 'hosted',
@@ -1312,125 +1124,7 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     expect(forwardedSignal).toBe(controller.signal);
   });
 
-  test('renderMarkdown handles >65,536 backtick runs without call-stack overflow', () => {
-    const line = '` '.repeat(70_000);
-    const md = renderMarkdown([
-      {
-        type: 'code',
-        text: line,
-        confidence: 0.95,
-        headingLevel: 'section',
-        step: 0,
-        callout: 'note',
-      },
-    ]);
-    expect(md.startsWith('```\n')).toBe(true);
-    expect(md.endsWith('\n```\n')).toBe(true);
-  });
-
-  test('verifyThenEscalate and splitCompound respect pre-aborted and mid-flight AbortSignal before side-effecting steps', async () => {
-    const aborted = new AbortController();
-    aborted.abort(new DOMException('cancelled', 'AbortError'));
-
-    let produced = 0;
-    let evidenced = 0;
-    const judge = defineJudge({
-      name: 'test-judge',
-      version: 1,
-      description: 'judge',
-      accuracyFloor: 0.9,
-      band: STAKES_BANDS.high.yesNo,
-      fixtures: [{ name: 'f1', goal: 'g', criteria: ['c'], output: 'ok', expect: 'pass' }],
-    });
-    const dummyPort: JudgmentPort = {
-      model: 'test-model',
-      async ask() {
-        throw new Error('should not be called');
-      },
-    };
-
-    await expect(
-      verifyThenEscalate(
-        dummyPort,
-        judge,
-        [{ name: 't1', produce: async () => { produced += 1; return 'out'; } }],
-        { goal: 'g', criteria: ['c'], evidence: () => { evidenced += 1; return 'ev'; } },
-        { signal: aborted.signal },
-      ),
-    ).rejects.toThrow();
-    expect(produced).toBe(0);
-    expect(evidenced).toBe(0);
-
-    // Mid-flight abort between produce() and evidence()
-    const midAbort = new AbortController();
-    await expect(
-      verifyThenEscalate(
-        dummyPort,
-        judge,
-        [{
-          name: 't1',
-          produce: async () => {
-            produced += 1;
-            midAbort.abort(new DOMException('mid-cancelled', 'AbortError'));
-            return 'out';
-          },
-        }],
-        { goal: 'g', criteria: ['c'], evidence: () => { evidenced += 1; return 'ev'; } },
-        { signal: midAbort.signal },
-      ),
-    ).rejects.toThrow();
-    expect(produced).toBe(1);
-    expect(evidenced).toBe(0);
-
-    // splitCompound aborts before detector and before split()
-    const detector = defineBattery({
-      name: 'split-det',
-      version: 1,
-      description: 'det',
-      accuracyFloor: 0.9,
-      items: { multiple: yesNo('multiple?', STAKES_BANDS.high.yesNo) },
-      fixtures: [{ name: 'f1', state: 'a and b', expect: { multiple: 'yes' } }],
-    });
-    let splitCalled = 0;
-    await expect(
-      splitCompound(
-        dummyPort,
-        detector,
-        async () => { splitCalled += 1; return ['a', 'b']; },
-        'do a and b',
-        { signal: aborted.signal },
-      ),
-    ).rejects.toThrow();
-    expect(splitCalled).toBe(0);
-
-    const midSplitAbort = new AbortController();
-    const abortingPort: JudgmentPort = {
-      model: 'test-model',
-      async ask() {
-        midSplitAbort.abort(new DOMException('split-cancelled', 'AbortError'));
-        return {
-          answers: { multiple: { type: 'noul', noul: 0.95 } } as never,
-          model: 'test-model',
-          requestedModel: 'test-model',
-          usage: { inputTokens: 1, outputTokens: 1 },
-          latencyMs: 1,
-          requestId: 'req-split',
-        };
-      },
-    };
-    await expect(
-      splitCompound(
-        abortingPort,
-        detector,
-        async () => { splitCalled += 1; return ['a', 'b']; },
-        'do a and b',
-        { signal: midSplitAbort.signal },
-      ),
-    ).rejects.toThrow();
-    expect(splitCalled).toBe(0);
-  });
-
-  test('composeBatteries, fanOut, defineCounter, and defineReranker guard answers with Object.hasOwn and throw JudgmentError on missing answers', async () => {
+  test('composeBatteries and defineRerank guard answers with Object.hasOwn and throw JudgmentError on missing answers', async () => {
     const emptyAnswersPort: JudgmentPort = {
       model: 'test-model',
       async ask() {
@@ -1455,19 +1149,6 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     });
     const composed = composeBatteries({ name: 'comp-a', version: 1, parts: { a: partA } });
     await expect(composed.run(emptyAnswersPort, { x: 1 })).rejects.toThrow(JudgmentError);
-
-    await expect(fanOut(emptyAnswersPort, { x: 1 }, { a: partA })).rejects.toThrow(JudgmentError);
-
-    const counter = defineCounter({
-      name: 'cnt',
-      version: 1,
-      description: 'cnt',
-      accuracyFloor: 0.9,
-      condition: 'is fruit?',
-      band: STAKES_BANDS.high.yesNo,
-      fixtures: [{ name: 'f1', items: ['apple'], expect: 1 }],
-    });
-    await expect(counter.count(emptyAnswersPort, ['apple'])).rejects.toThrow(JudgmentError);
 
     const reranker = defineRerank({
       name: 'rr',

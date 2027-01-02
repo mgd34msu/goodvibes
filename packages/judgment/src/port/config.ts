@@ -54,12 +54,6 @@ export interface JudgmentConfig {
   /** Optional DNS lookup override for SSRF resolution verification (primarily for deterministic tests). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   /**
-   * Starts the per-attempt timeout: calls `expire` once `timeoutMs` has passed
-   * and returns what cancels it. Defaults to a timer; a proof passes its own
-   * so the timeout fires when the proof says, not after real time.
-   */
-  readonly attemptTimer?: (timeoutMs: number, expire: () => void) => () => void;
-  /**
    * When the longest running reply began, by `performance.now()`; undefined while none runs. A model that stopped
    * answering is tested only while one runs, or when something asked since the last test. All a reply waits for from a
    * model that does not answer has one time limit together.
@@ -108,39 +102,6 @@ export function decisionEndpoint(
   };
 }
 
-/**
- * Builds the config from the standard TypeSafe environment variables:
- * TYPESAFE_API_KEY, TYPESAFE_BASE_URL (a loopback address selects a local
- * model) and TYPESAFE_DEFAULT_MODEL.
- */
-export function judgmentConfigFromEnv(
-  env: Readonly<Record<string, string | undefined>>,
-  overrides: Partial<Omit<JudgmentConfig, 'endpoint'>> = {},
-): JudgmentConfig {
-  const baseURL = env['TYPESAFE_BASE_URL']?.trim() || HOSTED_BASE_URL;
-  if (!validEndpointURL(baseURL)) throw new JudgmentError('invalid-request', "the address of the decision model can't be used; it takes a plain address without sign-in data, ? or #");
-  const kind = endpointKind(baseURL);
-  const apiKey = env['GOODVIBES_DECISION_API_KEY']?.trim() || env['TYPESAFE_API_KEY']?.trim() || '';
-  if (!apiKey && kind !== 'local') {
-    throw new JudgmentError('invalid-request', 'GOODVIBES_DECISION_API_KEY / TYPESAFE_API_KEY is not set; the judgment port has no key');
-  }
-  return {
-    endpoint: {
-      kind,
-      baseURL,
-      apiKey,
-      ...(apiKey ? { authentication: 'bearer' as const } : { authentication: 'none' as const }),
-    },
-    model: overrides.model ?? (env['TYPESAFE_DEFAULT_MODEL']?.trim() || DEFAULT_MODEL),
-    timeoutMs: overrides.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS,
-    retry: overrides.retry ?? {},
-    ...(overrides.signal === undefined ? {} : { signal: overrides.signal }),
-    ...(overrides.fallbacks === undefined ? {} : { fallbacks: overrides.fallbacks }),
-    ...(overrides.fetch === undefined ? {} : { fetch: overrides.fetch }),
-    ...(overrides.dnsLookupFn === undefined ? {} : { dnsLookupFn: overrides.dnsLookupFn }),
-  };
-}
-
 /** Validate the complete chain before constructing clients or transmitting state. */
 export function validateJudgmentConfig(config: JudgmentConfig): void {
   if (config.signal !== undefined && !(config.signal instanceof AbortSignal)) {
@@ -167,9 +128,8 @@ export function validateJudgmentConfig(config: JudgmentConfig): void {
       throw new JudgmentError('invalid-request', 'invalid judgment backend capabilities or model aliases');
     }
   }
-  if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 0 || config.timeoutMs > 2_147_483_647
-    || 'totalTimeoutMs' in config) {
-    throw new JudgmentError('invalid-request', 'judgment attempt timeout must be 0 or valid timer milliseconds; total-time limits belong on a request as deadlineMs');
+  if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 0 || config.timeoutMs > 2_147_483_647) {
+    throw new JudgmentError('invalid-request', 'judgment attempt timeout must be 0 or valid timer milliseconds');
   }
   retryPolicy(config.retry);
 }

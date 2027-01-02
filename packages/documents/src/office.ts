@@ -3,7 +3,7 @@ import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, parts
 import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './docx-blocks.ts';
 import { drawnIn } from './drawings.ts';
 import { shownTarget, targetOfFormula, withAddress } from './links.ts';
-import { numberStyle, shownNumber, type NumberStyle } from './excel-number-format.ts';
+import { cellStyle, shownNumber, shownText, type CellStyle } from './excel-number-format.ts';
 import { linksOf, mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './office-parts.ts';
 import { marksFor, placeMarks, type Place, type PlaceMarks, type SlideMarks } from './slide-numbers.ts';
 import { WordStyles } from './word-styles.ts';
@@ -207,10 +207,12 @@ function columnOf(cell: string): number | undefined {
   return column === 0 ? undefined : column - 1;
 }
 
-/** What the numbers in the cells of each style are, where they are more than a number. */
-function numberStyles(xml: string): readonly (NumberStyle | undefined)[] {
+/** How the cells of each style are shown, where that is more than the number or text in them. */
+function cellStyles(xml: string): readonly (CellStyle | undefined)[] {
   const formats = new Map<number, string>();
-  const styles: Array<NumberStyle | undefined> = [];
+  /** Many styles have the same format. */
+  const read = new Map<number, CellStyle | undefined>();
+  const styles: Array<CellStyle | undefined> = [];
   let isOfCells = false;
   readXml(xml, {
     wantsText: false,
@@ -219,7 +221,8 @@ function numberStyles(xml: string): readonly (NumberStyle | undefined)[] {
       else if (name === 'numFmt') formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
       else if (name === 'xf' && isOfCells) {
         const id = Number(attribute(tag, 'numFmtId') ?? '0');
-        styles.push(numberStyle(id, formats.get(id)));
+        if (!read.has(id)) read.set(id, cellStyle(id, formats.get(id)));
+        styles.push(read.get(id));
       }
     },
     close: (name) => { if (name === 'cellXfs') isOfCells = false; },
@@ -346,15 +349,19 @@ export class Workbook {
   private printed: readonly string[] = [];
   /** Where the cells of the sheet that is being read go, by their numbers, as far as they weren't written yet. */
   private links: SheetLinks = new Map();
+  /** Whether a style puts something around texts, which hardly any does. */
+  private readonly changesTexts: boolean;
 
   private constructor(
     private readonly archive: Archive,
     private readonly relations: ReadonlyMap<string, Relation>,
     private readonly sheets: ReadonlyArray<{ readonly name: string; readonly path: string }>,
     private readonly shared: readonly string[],
-    private readonly styles: readonly (NumberStyle | undefined)[],
+    private readonly styles: readonly (CellStyle | undefined)[],
     private readonly startsIn1904: boolean,
-  ) {}
+  ) {
+    this.changesTexts = styles.some((style) => style?.kind === 'number' && style.text);
+  }
 
   static async open(archive: Archive): Promise<Workbook> {
     const main = await mainPart(archive, 'xl/workbook.xml');
@@ -376,7 +383,7 @@ export class Workbook {
       // As they are, each would keep the whole piece it comes from in memory.
       for (const text of texts.join('\0').split('\0', texts.length)) shared.push(text);
     }
-    const styles = numberStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
+    const styles = cellStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
     return new Workbook(archive, relations, sheets, shared, styles, said.some(({ tag }) => /^(?:1|true|on)$/.test(attribute(tag, 'date1904') ?? '')));
   }
 
@@ -508,7 +515,7 @@ export class Workbook {
 
   private cell(attributes: string, inner: string): string {
     const type = shortAttribute(attributes, 't');
-    if (type === 'inlineStr') return cellText(inner);
+    if (type === 'inlineStr') return this.textCell(attributes, cellText(inner));
     const saved = inner.lastIndexOf('</v>');
     if (saved < 0) {
       if (/<f[\s/>]/.test(inner)) this.hasMissingResults = true;
@@ -516,10 +523,22 @@ export class Workbook {
     }
     const raw = decodeXmlEntities(inner.slice(inner.lastIndexOf('>', saved) + 1, saved).trim());
     if (raw === '') return inner.includes('<![') ? this.cell(attributes, withoutRawTexts(inner)) : '';
-    if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
+    if (type === 's') {
+      const text = this.shared[Number.parseInt(raw, 10)];
+      return text === undefined ? `[the text ${raw} of this cell is missing in the file]` : this.textCell(attributes, text);
+    }
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
+    if (type === 'str') return this.textCell(attributes, withItsSigns(raw));
     if (type !== '' && type !== 'n') return withItsSigns(raw);
-    return shownNumber(raw, this.styles[Number(shortAttribute(attributes, 's') || '0')], this.startsIn1904);
+    return shownNumber(raw, this.styleOf(attributes), this.startsIn1904);
+  }
+
+  private styleOf(attributes: string): CellStyle | undefined {
+    return this.styles[Number(shortAttribute(attributes, 's') || '0')];
+  }
+
+  private textCell(attributes: string, text: string): string {
+    return this.changesTexts ? shownText(text, this.styleOf(attributes)) : text;
   }
 }
 

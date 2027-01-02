@@ -48,7 +48,7 @@ const isBusy = ({ status }: Pick<SessionRecord | AgentRunRecord, 'status'>): boo
 
 /** The chats of the agents that a session has started, first those at work and then the newest. */
 export const agentsStartedBy = (state: ClientRuntimeState, sessionId: string): readonly SessionRecord[] =>
-  state.sessions.filter((one) => one.parentSessionId === sessionId)
+  state.sessions.filter((one) => one.agent && one.parentSessionId === sessionId)
     .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)) || b.createdAt - a.createdAt);
 
 /** The chat of an agent, or how one gets on whose chat is on another machine. */

@@ -371,6 +371,7 @@ export class BrowserController {
       readonly action?: boolean | undefined;
       readonly isStep?: boolean | undefined;
       readonly isHeard?: boolean | undefined;
+      readonly isAwaited?: boolean | undefined;
       readonly reading?: PageReading | undefined;
     },
     stop?: AbortSignal,
@@ -423,6 +424,7 @@ export class BrowserController {
         expression: isHeard ? unlessHeld(expression) : expression,
         returnByValue: true,
         ...(options?.action ? { userGesture: true } : {}),
+        ...(options?.isAwaited ? { awaitPromise: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,

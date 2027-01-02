@@ -445,7 +445,7 @@ describe('mod-browser', () => {
       querySelectorAll(sel: string): MockEl[];
       click(): void;
       focus(): void;
-      dispatchEvent(ev: unknown): void;
+      dispatchEvent(ev: unknown): boolean;
     }
     interface MockShadowRoot {
       nodeType: number;
@@ -524,7 +524,7 @@ describe('mod-browser', () => {
         querySelectorAll(sel) { return sel === '*' ? collectAll(this.children) : []; },
         click() { this.clicked = true; },
         focus() { this.focused = true; },
-        dispatchEvent() {},
+        dispatchEvent: () => true,
       };
       return el;
     };

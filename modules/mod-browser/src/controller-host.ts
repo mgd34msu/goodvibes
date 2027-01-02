@@ -155,6 +155,8 @@ export interface BrowserControllerHost {
       readonly isStep?: boolean | undefined;
       /** The page has to hear of it, as of something that is typed, so it waits while Chromium holds the page still. An action always does. */
       readonly isHeard?: boolean | undefined;
+      /** The script gives a promise, and what comes of that is the answer. */
+      readonly isAwaited?: boolean | undefined;
       /** This reads a page of any size, and takes as long as that takes once the page answers at all. */
       readonly reading?: PageReading | undefined;
     },

@@ -134,10 +134,12 @@ import {
   askOutlookForThread,
   bareSubject,
   CLOCKS_APART_MS,
+  fetchAnswersInto,
   LOCAL_THREAD,
   localThread,
   mailSaysInSteps,
   referenceTo,
+  threadOfMail,
   type MailThread,
 } from './reply-threading.ts';
 import {
@@ -204,7 +206,7 @@ import { withDrafts } from './imap-drafts.ts';
 import { fetchNewViaImap, numbersInInbox, walkInbox } from './imap-inbox.ts';
 import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
 import { withSentFolder } from './imap-session.ts';
-import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
+import { UNKNOWN_SENDER, type ImapFetchedMessage, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { FILE_PIECES_MIGRATION, KeptFiles } from './attachment-store.ts';
 import { LONG_TEXTS_MIGRATION, LongTexts, readWhole, SHORTEST_BEGINNING, WHOLE_TEXT, type HeldText, type StoredText } from './large-mail-text.ts';
@@ -232,7 +234,10 @@ import {
   type MimeAttachmentSpec,
   type OutgoingFile,
 } from './mime.ts';
-import { isIncompleteMail, keepAnswers, lookAtOldMails, waitingMail, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './mail-repair.ts';
+import {
+  isIncompleteMail, keepAnswers, lookAtOldMails, waitingMail,
+  type FoundMail, type ImapHead, type MailAnswer, type OldMail, type OldMailLookUp,
+} from './mail-repair.ts';
 import { OlderMails, type MailboxOnServer, type OnServer } from './server-mail-list.ts';
 import { outlookIdsInInbox, readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
 import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
@@ -384,6 +389,9 @@ type ConnectedMailbox = {
 } & ({ readonly kind: 'gmail' | 'outlook' } | { readonly kind: 'imap'; readonly source: ImapSource });
 
 type NewMail = Pick<ImapFetchedMessage, 'receivedAt' | 'arrivedAt'>;
+
+/** In place of `new` for a mail that came in and that its server has not sent yet. */
+const UNSENT_NEWS = 'not sent yet';
 
 /** What is known of a mail on an IMAP server; of some only the Message-ID. */
 type MailOnImap = Partial<Pick<ImapFetchedMessage, 'messageId' | 'fromAddr' | 'subject' | 'receivedAt'>>;
@@ -1041,12 +1049,11 @@ export class EmailService {
     if (externalKey && this.isStored(externalKey)) return externalKey;
     const finalId = externalKey ?? id;
     const acctScope = input.accountId ?? 'default';
-    const derivedThreadId = input.threadId
-      ?? (inReplyTo
-        ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(inReplyTo, acctScope)?.thread_id
-          ?? localThread(acctScope, inReplyTo))
-        : localThread(acctScope, bareSubject(subject) || finalId));
+    const derivedThreadId = input.threadId ?? threadOfMail(this.db, acctScope, { id: finalId, subject, inReplyTo });
     const missesSomething = input.received === 'not known' || input.isIncomplete === true;
+    const isNews = input.isNews === true && folder === 'inbox';
+    /** Nobody knows yet which mail it is. */
+    const isUnsent = input.isIncomplete === true && fromAddr === UNKNOWN_SENDER && messageId === undefined;
 
     this.db.transaction(() => {
       this.db.query(
@@ -1069,40 +1076,46 @@ export class EmailService {
         references ?? null,
         input.uid ?? null,
         input.flags ? JSON.stringify(input.flags) : null,
-        isReceived ? 'new' : null,
+        isReceived ? isUnsent && isNews ? UNSENT_NEWS : 'new' : null,
         missesSomething ? 0 : null,
         missesSomething ? 0 : null,
         input.replyTo ?? null,
       );
-      if (messageId && !input.threadId) {
-        // An older mail can come in after its answers, which then wait under its id.
-        this.db.query('UPDATE mod_emails SET thread_id = ? WHERE thread_id = ? AND account_id = ?')
-          .run(derivedThreadId, localThread(acctScope, messageId), acctScope);
-      }
+      if (messageId && !input.threadId) fetchAnswersInto(this.db, derivedThreadId, acctScope, messageId);
       for (const file of files) this.addFile(finalId, file);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
 
-    if (!isReceived) return finalId;
-
-    this.triage({
-      emailId: finalId,
-      accountId: input.accountId ?? 'default',
-      fromAddr,
-      rawFromAddr: rawFromForTriage,
-      subject,
-      receivedAt,
-      ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
-      ...(messageId ? { messageId } : {}),
-    });
-    if (input.isNews && folder === 'inbox') {
-      this.transport?.onMailCameIn?.({
-        id: finalId, accountId: acctScope, fromAddr, subject, text: text.body, receivedAt, arrivedAt: input.arrivedAt, ...(messageId ? { messageId } : {}),
-      });
+    if (isReceived && !isUnsent) {
+      this.hasCome({
+        emailId: finalId, accountId: acctScope, fromAddr, rawFromAddr: rawFromForTriage, subject, receivedAt,
+        ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
+        ...(messageId ? { messageId } : {}),
+      }, text.body, isNews);
     }
-
     return finalId;
   }
+
+  /** Called once for each mail that was received, as soon as it is known who sent it. */
+  private hasCome(mail: MailToCompare, text: string, isNews: boolean): void {
+    this.triage(mail);
+    if (!isNews) return;
+    const { emailId: id, accountId, fromAddr, subject, receivedAt, arrivedAt, messageId } = mail;
+    this.transport?.onMailCameIn?.({ id, accountId, fromAddr, subject, text, receivedAt, arrivedAt, ...(messageId ? { messageId } : {}) });
+  }
+
+  /** The mail server did not send a mail when it came in, and has sent it now. */
+  private readonly hasComeLater = (id: string, { rawFrom, arrivedAt }: ImapHead): void => {
+    const row = this.rowOf(id);
+    if (!row) return;
+    const { accountId = 'default', fromAddr, subject, receivedAt, messageId, triageStatus } = this.headOfRow(row);
+    this.db.query("UPDATE mod_emails SET triage_status = 'new' WHERE id = ?").run(id);
+    this.hasCome({
+      emailId: id, accountId, fromAddr, rawFromAddr: rawFrom, subject, receivedAt,
+      ...(arrivedAt !== undefined ? { arrivedAt } : {}),
+      ...(messageId ? { messageId } : {}),
+    }, row.body, triageStatus === UNSENT_NEWS);
+  };
 
   /** Compares a mail that is stored with those that are waited for, and tells of it when it is one of them. */
   private triage(mail: MailToCompare): void {
@@ -2364,7 +2377,8 @@ export class EmailService {
   /** The same for other mails. `otherwise` is said of a mailbox of which nobody knows when it was connected. */
   private newsOf({ accountId }: ConnectedMailbox, otherwise: boolean): (mail: NewMail) => boolean {
     const connectedAt = this.accounts.getAccount(accountId)?.createdAt;
-    return ({ arrivedAt, receivedAt }) => (connectedAt === undefined ? otherwise : (arrivedAt ?? receivedAt ?? 0) > connectedAt - CLOCKS_APART_MS);
+    // Without a time it is one that has only just come in, and that its server did not send
+    return ({ arrivedAt, receivedAt }) => (connectedAt === undefined ? otherwise : (arrivedAt ?? receivedAt ?? Date.now()) > connectedAt - CLOCKS_APART_MS);
   }
 
   /** Stores mails from Gmail or Outlook; returns how many were not here yet. The lists hear of them unless `isQuiet`. */
@@ -2677,7 +2691,7 @@ export class EmailService {
     this.catchingUp.add(accountId);
     void lookAtOldMails({
       ...this.oldMailLookUp(accountId, isImap),
-      db: this.db, texts: this.longTexts, accountId, signal: this.disposeController.signal, isStopped, onChanged: this.mailsChanged,
+      db: this.db, texts: this.longTexts, accountId, signal: this.disposeController.signal, isStopped, onChanged: this.mailsChanged, onCome: this.hasComeLater,
     })
       .catch(() => { /* the next sync goes on with it */ })
       .finally(() => this.catchingUp.delete(accountId));
@@ -2692,7 +2706,7 @@ export class EmailService {
       const within = AbortSignal.any([this.disposeController.signal, shared]);
       const answers = await this.oldMailLookUp(accountId, mail.uid !== null).lookUp([mail], within)
         .catch(() => new Map<OldMail, MailAnswer>()); // It stays as it is, and says what is missing.
-      if (!this.disposed && await keepAnswers({ db: this.db, texts: this.longTexts }, answers, 'opened')) this.mailsChanged();
+      if (!this.disposed && await keepAnswers({ db: this.db, texts: this.longTexts, onCome: this.hasComeLater }, answers, 'opened')) this.mailsChanged();
     }, signal);
   }
 

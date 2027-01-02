@@ -16,7 +16,7 @@ import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMa
 import { joinPieces } from './large-response.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
-import type { FoundMail, MailAnswer } from './mail-repair.ts';
+import type { FoundMail, ImapHead, MailAnswer } from './mail-repair.ts';
 import type { ImapResponseChunk } from './pinned-transport.ts';
 import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
 
@@ -217,6 +217,11 @@ export function isOtherMail(stored: string | null, found: string | undefined): b
   return stored !== null && id !== '' && id !== stored && redactLocalText(id) !== stored;
 }
 
+function headOf(headers: ReadonlyMap<string, string>, arrivedAt: number | undefined): ImapHead {
+  const said = (name: string): string | undefined => sanitizeInboundHeader(headers.get(name) ?? '') || undefined;
+  return { rawFrom: said('from') ?? '', messageId: said('message-id'), inReplyTo: said('in-reply-to'), references: said('references'), arrivedAt };
+}
+
 /**
  * Stored mails as the mailbox has them now; one that the connection did not last for is missing from the answer. A text
  * is only fetched where the stored one can be wrong: a mail that is a single plain text was read whole otherwise.
@@ -228,7 +233,7 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
   const { found, refused, lost } = await readKnownMails(mailbox, mails, async (connection, uid, stored): Promise<FoundMail | undefined> => {
     const { send, answerTo } = connection;
     const structureTag = send(`UID FETCH ${uid} (UID INTERNALDATE BODYSTRUCTURE)`);
-    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID CONTENT-TYPE)])`);
+    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])`);
     const answers = [await answerTo(structureTag), await answerTo(headerTag)] as const;
     for (const { isOk, status } of answers) if (!isOk) throw new NotSentError(status);
     const lines = answers[0].chunks.map(withLiteral);
@@ -239,7 +244,10 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
     if (structure === undefined) return undefined;
     const headers = header ? parseHeaderBlock(header, structure) : undefined;
     if (isOtherMail(stored.messageId, headers?.get('message-id'))) return undefined;
-    const shown = { ...(headers ? shownHeaders(headers) : {}), receivedAt: mailDate(headers?.get('date'), items?.internalDate) };
+    const shown = {
+      ...(headers ? { ...shownHeaders(headers), head: headOf(headers, items?.internalDate) } : {}),
+      receivedAt: mailDate(headers?.get('date'), items?.internalDate),
+    };
     const mail = parseBodyStructure(structure);
     if (!mail || (isOnlyText(mail) && !stored.isTextBroken && !wasReadWrong(mail))) return { ...shown, isIncomplete: false, attachments: [] };
     const content = await readMailContent(mail, async (part) => {

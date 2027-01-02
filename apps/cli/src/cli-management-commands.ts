@@ -897,9 +897,10 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]`, parsed.output, out, errOut);
     }
     const res = await client.call<ListedKeys>('secrets.list', {});
-    out(parsed.output === 'json'
-      ? `${JSON.stringify(res, null, 2)}\n`
-      : [...res.secrets.map((s) => `${s.key} (${s.scope})`), ...listedKeysNotes(res)].map((line) => `${sanitizeDisplayText(line)}\n`).join('') || '\n');
+    const lines = res.secrets.length === 0
+      ? ['No keys or passwords are stored. This stores one: goodvibes secrets set <KEY>']
+      : [...res.secrets.map((s) => `${s.key} (${s.scope})`), ...listedKeysNotes(res)];
+    out(parsed.output === 'json' ? `${JSON.stringify(res, null, 2)}\n` : lines.map((line) => `${sanitizeDisplayText(line)}\n`).join(''));
     return 0;
   }
 

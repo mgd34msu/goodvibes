@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { askCanAnswer, lastChat, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { askCanAnswer, isRefused, lastChat, nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   firstChars,
@@ -242,6 +242,9 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     await activeClient.call('workspace.trust.set', {
       path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? (await projectHere()).path,
       trusted: true,
+    }).catch((err: unknown) => {
+      // The folder of an old chat can be gone. There is nothing to trust then, and the chat can go on.
+      if (!isRefused(err, 'NO_FOLDER')) throw err;
     });
   }
 

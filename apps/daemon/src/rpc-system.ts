@@ -444,6 +444,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const resolvedPath = validateWorkspacePath(p.path);
+      // Trust can be taken back from one that is gone.
+      if (p.trusted) assertProjectFolder(resolvedPath, false);
       const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
       if (p.trusted) {
         if (daemon.projectPlaces.has(resolvedPath)) daemon.projectPlaces.take(resolvedPath);

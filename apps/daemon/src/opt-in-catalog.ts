@@ -479,6 +479,7 @@ export function createDefaultOptInCatalog(deps: {
   /** The channels the assistant may write to by itself, the ones that get everything first. */
   readonly writesByItselfTo?: (() => readonly string[]) | undefined;
   readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+  readonly nameOverRelay?: (() => string | undefined) | undefined;
   readonly isRelayedCaller?: (() => boolean) | undefined;
   readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
   readonly onRelayCodeRevoked?: ((event: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
@@ -1762,6 +1763,7 @@ export function createDefaultOptInCatalog(deps: {
         {
           secretStore: deps.secretPort,
           defaultRelayUrl: deps.defaultRelayUrl,
+          nameOverRelay: deps.nameOverRelay,
           isRelayedCaller: deps.isRelayedCaller,
           getExtraSecrets: deps.getExtraSecrets,
           getRelayReachabilitySnapshot: deps.getRelayReachabilitySnapshot,

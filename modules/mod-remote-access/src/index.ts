@@ -991,14 +991,16 @@ function reedSolomonEcc(data: readonly number[], ecLen: number): number[] {
 const MAX_QR_BYTES = 520;
 
 /**
- * A pairing over the relay, with the name the other device shows for this machine: the given one, or its own if there is
- * room for it.
+ * A pairing over the relay, with the name the other device shows for this machine: the one that is set, or its own. One
+ * that there is no room for is left out.
  */
-function encodeNamedPairing(payload: RelayPairingPayload, label: string | undefined, options?: { readonly allowLoopback?: boolean | undefined }): string {
-  const given = label?.trim();
+function encodeNamedPairing(payload: RelayPairingPayload, nameThatIsSet?: string, options?: { readonly allowLoopback?: boolean | undefined }): string {
   // macOS adds `.local` to the name.
-  const named = encodeRelayPairingPayload({ ...payload, l: given || hostname().replace(/\.local$/i, '') }, options);
-  return given || Buffer.byteLength(named) <= MAX_QR_BYTES ? named : encodeRelayPairingPayload(payload, options);
+  for (const l of [nameThatIsSet?.trim(), hostname().replace(/\.local$/i, '')]) {
+    const named = l && encodeRelayPairingPayload({ ...payload, l }, options);
+    if (named && Buffer.byteLength(named) <= MAX_QR_BYTES) return named;
+  }
+  return encodeRelayPairingPayload(payload, options);
 }
 
 function encodeQrMatrix(payload: string): boolean[][] {
@@ -1232,6 +1234,8 @@ export function createRemoteAccessModule(
   options?: NoticeHooks & {
     readonly secretStore?: RelaySecretStorePort | undefined;
     readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+    /** What the user wants this machine to be called where it is added over the relay. */
+    readonly nameOverRelay?: (() => string | undefined) | undefined;
     readonly isRelayedCaller?: (() => boolean) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly getRelayReachabilitySnapshot?: (() => RelayReachabilitySnapshot | null | undefined) | undefined;
@@ -1579,7 +1583,6 @@ export function createRemoteAccessModule(
           deviceId: z.string().trim().min(1),
           name: z.string().min(1),
           relayUrl: z.string().url().optional(),
-          label: z.string().optional(),
         }),
         handler: async (p) => {
           const caller = assertLastingCaller();
@@ -1609,7 +1612,7 @@ export function createRemoteAccessModule(
               k: identity.publicKeyBase64Url,
               c: minted.code,
               ...(signIn ? { h: markOfSignIn(signIn.token_hash) } : {}),
-            }, p.label);
+            }, options?.nameOverRelay?.());
             const qr = generatePairingQr(payload);
             return { record: minted.record, payload, qr };
           })();

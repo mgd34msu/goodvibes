@@ -900,6 +900,10 @@ export function populateOptInCatalog(deps: {
       const configured = readConfiguredRelayUrl();
       return configured || undefined;
     },
+    nameOverRelay: () => {
+      const name = sink.getSetting<unknown>('remote.relayLabel', null);
+      return typeof name === 'string' ? name : undefined;
+    },
     isRelayedCaller: () => requestRelayedStorage.getStore() === true,
     getRelayReachabilitySnapshot: () => live.relayReachabilityController?.snapshot() ?? null,
     onRelayCodeRevoked: () => {

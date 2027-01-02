@@ -925,7 +925,7 @@ describe('mod-remote-access', () => {
         undefined,
         (devId) => revokedCallbackIds.push(devId),
         () => activeCaller,
-        { secretStore: memorySecrets() },
+        { secretStore: memorySecrets(), nameOverRelay: () => 'Home Workstation' },
       );
       const rpcs = new Map<string, { readonly riskClass: string; readonly invoke: (raw: unknown) => Promise<unknown> }>();
       await mod.setup({
@@ -954,7 +954,6 @@ describe('mod-remote-access', () => {
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_default_qr',
           name: 'Unconfigured Relay QR',
-          label: 'Home Workstation',
         })).rejects.toThrow(/No relay is set up yet/);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
@@ -963,10 +962,9 @@ describe('mod-remote-access', () => {
           deviceId: 'dev_default_qr',
           name: 'Explicit Relay QR',
           relayUrl: 'wss://relay.example.test/ws',
-          label: 'Home Workstation',
         }) as { payload: string; qr: { svg: string; ascii: string } };
         expect(mintedRelay.payload.startsWith('gvrelay1.')).toBe(true);
-        expect(mintedRelay.payload.length).toBeGreaterThan(230);
+        expect(decodeRelayPairingPayload(mintedRelay.payload).l).toBe('Home Workstation');
         expect(mintedRelay.qr.svg).toContain('<svg');
         expect(mintedRelay.qr.ascii).toContain('██');
 

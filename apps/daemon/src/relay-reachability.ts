@@ -389,16 +389,12 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
     }
 
     const controller: RelayReachabilityController = new remoteAccessRt.RelayReachabilityController({
-      config: () => {
-        const lbl = sink.getSetting<unknown>('remote.relayLabel', null);
-        return {
-          enabled:
-            managedPolicy?.limits?.allowRemoteAccess !== false
-            && sink.getSetting<boolean>('remote.relayEnabled', false) === true,
-          url: readConfiguredRelayUrl(),
-          ...(typeof lbl === 'string' && lbl.trim() ? { label: lbl.trim() } : {}),
-        };
-      },
+      config: () => ({
+        enabled:
+          managedPolicy?.limits?.allowRemoteAccess !== false
+          && sink.getSetting<boolean>('remote.relayEnabled', false) === true,
+        url: readConfiguredRelayUrl(),
+      }),
       featureFlagEnabled: () =>
         !live.daemonStopped
         && managedPolicy?.limits?.allowRemoteAccess !== false

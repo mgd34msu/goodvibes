@@ -67,7 +67,6 @@ export function describeRelayStatus(
 export interface RelayReachabilityConfig {
   readonly enabled: boolean;
   readonly url: string;
-  readonly label?: string | undefined;
 }
 
 export interface RelayReachabilitySnapshot {

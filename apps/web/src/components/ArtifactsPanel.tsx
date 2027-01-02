@@ -1,8 +1,10 @@
 import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import { codeBlocks } from '@goodvibes/contracts/code-fence';
+import { codeFileName } from '../lib/code-file-names.ts';
+import { canCopyPictures, copyPicture, copyTextOnceRead, textOfPdf } from '../lib/copy-file-contents.ts';
 import { safeCopyText } from '../lib/copy-text.ts';
 import { openWorkspaceFile, revealInFileManager } from '../lib/desktop-actions.ts';
 import { useIsOnThisComputer } from '../lib/desktop-hosts.ts';
@@ -23,16 +25,22 @@ const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
 );
 
-export interface SessionArtifact {
+interface ListedFile {
   readonly id: string;
   readonly title: string;
   readonly language: string;
-  readonly content: string;
   readonly messageId: string;
-  readonly isAttachment?: boolean | undefined;
-  readonly source?: { readonly sessionId: string; readonly attachment: AttachmentRecord } | undefined;
   readonly filePath?: string | undefined;
 }
+interface PieceOfCode extends ListedFile {
+  readonly code: string;
+  readonly source?: undefined;
+}
+interface AttachedFile extends ListedFile {
+  readonly code?: undefined;
+  readonly source: { readonly sessionId: string; readonly attachment: AttachmentRecord };
+}
+export type SessionArtifact = PieceOfCode | AttachedFile;
 
 function extractSafeWorkspaceHintPath(hint: string): string | undefined {
   const trimmed = hint.trim();
@@ -63,9 +71,7 @@ function artifactsOf(msg: MessageRecord): readonly SessionArtifact[] {
       id: `${msg.id}_att_${att.id}`,
       title: `Attachment: ${name}`,
       language: docKind ?? (attachedPictureType(att) || isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
-      content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
       messageId: msg.id,
-      isAttachment: true,
       source: { sessionId: msg.sessionId, attachment: att },
       ...(attPath ? { filePath: attPath } : {}),
     });
@@ -79,9 +85,8 @@ function artifactsOf(msg: MessageRecord): readonly SessionArtifact[] {
       id: `${msg.id}_art_${idx}`,
       title: note,
       language: lang || 'text',
-      content: code,
+      code,
       messageId: msg.id,
-      isAttachment: false,
       ...(hintPath ? { filePath: hintPath } : {}),
     });
   }
@@ -110,11 +115,32 @@ const ArtifactRow = memo(function ArtifactRow({ id, title, language, isShown, on
   );
 });
 
-/** What an attached file says that has no viewer of its own. */
-function textOfAttachment(artifact: SessionArtifact): string | undefined {
-  if (!artifact.isAttachment || artifact.language !== 'text' || !artifact.content.startsWith('data:')) return undefined;
-  const bytes = decodeBase64Bytes(artifact.content);
-  return (bytes && fileText(bytes)) ?? 'This file holds no text that can be shown.';
+const nameOf = ({ title }: SessionArtifact): string => title.replace(/^Attachment:\s*/i, '');
+
+const NO_TEXT = 'This file holds no text that can be shown.';
+
+/** What an attached file says that has no viewer of its own. Nothing when it is no text. */
+function textOfAttachment({ language, source }: SessionArtifact): string | undefined {
+  if (language !== 'text' || !source?.attachment.dataBase64) return undefined;
+  const bytes = decodeBase64Bytes(source.attachment.dataBase64);
+  return bytes ? fileText(bytes) : undefined;
+}
+
+/** In the place of a file whose contents are still on their way. Once they are here, its message has them. */
+function LateContents({ client, message, name }: { readonly client: GoodVibesClient; readonly message: MessageRecord; readonly name: string }) {
+  const [problem, setProblem] = useState<string | null>(null);
+  const load = (): void => {
+    setProblem(null);
+    client.wholeMessage(message).catch((err: unknown) => setProblem(whyNotDone(`${name} can't be shown here`, err)));
+  };
+  useEffect(load, [client, message.id]);
+  if (problem === null) return <div className="gv-muted">Loading…</div>;
+  return (
+    <div className="gv-row-wrap" role="alert">
+      <span>{problem}</span>
+      <button type="button" className="gv-btn" onClick={load}>Try again</button>
+    </div>
+  );
 }
 
 /** So much of a text that is too large for the page is shown. */
@@ -134,7 +160,7 @@ function BeginningOfText({ client, messageId, sessionId, attachment }: {
         const whole = nextOffset === undefined ? bytes : bytes.subarray(0, bytes.lastIndexOf(10) + 1 || bytes.length);
         const text = fileText(whole);
         setShown(text === undefined
-          ? { text: 'This file holds no text that can be shown.' }
+          ? { text: NO_TEXT }
           : { text, note: nextOffset === undefined ? undefined : `The first ${fileSizeText(whole.length)} of ${fileSizeText(attachment.sizeBytes)}. Download the file to see the rest.` });
       })
       .catch((err: unknown) => { if (!leaving.signal.aborted) setShown({ text: errMsg(err) }); });
@@ -165,6 +191,8 @@ export function ArtifactsPanel(props: {
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = usePlaceState<string | null>('chat.files.shown', null);
   const [download, setDownload] = useState<{ readonly id: string; readonly percent: number; readonly stop: () => void } | null>(null);
+  const [copying, setCopying] = useState<string | null>(null);
+  const preview = useRef<HTMLDivElement | null>(null);
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -176,48 +204,28 @@ export function ArtifactsPanel(props: {
   if (!open) return null;
 
   const downloadArtifact = (art: SessionArtifact): void => {
-    const dataUriMatch = art.isAttachment ? /^data:([^;,]+);base64,([\s\S]+)$/i.exec(art.content) : null;
-    let blob: Blob;
-    let ext = art.language === 'typescript' || art.language === 'ts' ? 'ts'
-      : art.language === 'javascript' || art.language === 'js' ? 'js'
-      : art.language === 'python' || art.language === 'py' ? 'py'
-      : art.language === 'rust' || art.language === 'rs' ? 'rs'
-      : art.language === 'svg' ? 'svg'
-      : art.language === 'json' ? 'json'
-      : art.language === 'markdown' || art.language === 'md' ? 'md'
-      : art.language === 'pdf' || art.language === 'docx' || art.language === 'xlsx' || art.language === 'pptx' ? art.language
-      : 'txt';
-    if (dataUriMatch) {
-      const rawMime = (dataUriMatch[1] ?? 'application/octet-stream').trim().toLowerCase();
-      const docKindForMime = detectDocumentKind(rawMime, art.title);
-      const safeMime = docKindForMime
-        ? getDocumentMimeType(docKindForMime)
-        : isSafeAttachmentImageMime(rawMime)
-          ? rawMime
-          : 'application/octet-stream';
-      const b64 = (dataUriMatch[2] ?? '').replace(/\s+/g, '');
-      const raw = safeAtob(b64);
-      if (raw === null) {
-        onNotify('This file was not stored whole, so it cannot be downloaded.', 'error');
-        return;
-      }
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-      blob = new Blob([bytes], { type: safeMime });
-      if (docKindForMime) ext = docKindForMime;
-      else if (safeMime === 'image/png') ext = 'png';
-      else if (safeMime === 'image/jpeg') ext = 'jpg';
-      else if (safeMime === 'image/webp') ext = 'webp';
-      else if (safeMime === 'image/gif') ext = 'gif';
-    } else {
-      blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
+    if (!art.source) {
+      const name = codeFileName(art);
+      void saveFile(name, new Blob([art.code], { type: 'text/plain;charset=utf-8' }), onNotify, `Downloaded ${name}`);
+      return;
     }
-    // A file keeps its name, and one that lacks the ending of its kind gets it. Only the title of a piece of code is shortened.
-    const title = art.title.replace(/^Attachment:\s*/i, '');
-    const wanted = dataUriMatch ? title : title.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
-    const ending = /\.(\w+)$/.exec(wanted)?.[1]?.toLowerCase().replace('jpeg', 'jpg');
-    const name = ending === ext || (dataUriMatch && ext === 'txt') ? wanted : `${wanted}.${ext}`;
-    void saveFile(name, blob, onNotify, `Downloaded ${name}`);
+    const { mimeType, dataBase64 } = art.source.attachment;
+    const raw = dataBase64 === undefined ? null : safeAtob(dataBase64);
+    if (raw === null) {
+      onNotify('This file was not stored whole, so it cannot be downloaded.', 'error');
+      return;
+    }
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+    const title = nameOf(art);
+    const mime = mimeType.trim().toLowerCase();
+    const docKind = detectDocumentKind(mime, title);
+    const type = docKind ? getDocumentMimeType(docKind) : isSafeAttachmentImageMime(mime) ? mime : 'application/octet-stream';
+    // A file keeps its name, and one that lacks the ending of its kind gets it.
+    const own = docKind ?? ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' } as Readonly<Record<string, string>>)[type];
+    const ending = /\.(\w+)$/.exec(title)?.[1]?.toLowerCase().replace('jpeg', 'jpg');
+    const name = own === undefined || ending === own ? title : `${title}.${own}`;
+    void saveFile(name, new Blob([bytes], { type }), onNotify, `Downloaded ${name}`);
   };
 
   /** A file that does not stand in its message comes in pieces. */
@@ -254,18 +262,55 @@ export function ArtifactsPanel(props: {
     }
   };
 
-  const svgDataUri = active && active.language === 'svg' && active.content.trim().startsWith('<svg')
-    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(active.content)}`
+  const code = active?.code;
+  const svgDataUri = active?.language === 'svg' && code?.trim().startsWith('<svg')
+    ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(code)}`
     : null;
-  const stored = active?.source?.attachment.storedAs !== undefined ? active.source : undefined;
-  const picture = active?.language === 'image' && (stored || active.source?.attachment.dataBase64) ? active.source : undefined;
+  const file = active?.source?.attachment;
+  const contents = file?.dataBase64;
+  const stored = file?.storedAs !== undefined ? active?.source : undefined;
+  const isLate = file?.dataLeftOut === true && contents === undefined;
+  const isGone = file !== undefined && contents === undefined && !stored && !isLate;
+  const lateMessage = isLate ? messages.find(({ id }) => id === active?.messageId) : undefined;
+  const picture = active?.language === 'image' && (stored || contents) ? active.source : undefined;
   const activeDocKind: DocumentArtifactKind | null =
     active && (active.language === 'pdf' || active.language === 'docx' || active.language === 'xlsx' || active.language === 'pptx')
       ? active.language
       : null;
   // The service draws the pages of a PDF, so its contents need not be here.
-  const canShowDocument = active !== undefined && (/^data:[^;,]+;base64,/i.test(active.content) || stored !== undefined
-    || (activeDocKind === 'pdf' && active.source?.attachment.dataLeftOut === true));
+  const canShowDocument = activeDocKind !== null && (Boolean(contents) || stored !== undefined || (activeDocKind === 'pdf' && isLate));
+  const pdf = activeDocKind === 'pdf' && active?.source ? pdfOfMessage(client, active.source.sessionId, active.messageId, active.source.attachment) : undefined;
+  const storedDocument = activeDocKind !== null && stored && active ? storedFileOf(client, stored.sessionId, active.messageId, stored.attachment) : undefined;
+
+  const textOfShownDocument = async (): Promise<string> => {
+    if (pdf?.ask) return textOfPdf(pdf.ask.byPress());
+    const bytes = storedDocument ? await storedDocument.load(new AbortController().signal, false) : decodeBase64Bytes(contents ?? '');
+    if (!bytes || activeDocKind === null || activeDocKind === 'pdf') throw new Error('It was not stored whole.');
+    const { textOfDocument } = await loadPart(() => import('../lib/document-parsers.ts'));
+    return textOfDocument(activeDocKind, bytes);
+  };
+  const copyShownPicture = async (): Promise<boolean> => {
+    const shown = preview.current?.querySelector('img');
+    if (!shown?.complete || shown.naturalWidth === 0) throw new Error("It isn't shown here.");
+    return copyPicture(shown);
+  };
+  /** What Copy does with the file that is shown. Nothing when it holds neither text nor a picture this browser copies. */
+  const copyIt = code !== undefined ? () => safeCopyText(code)
+    : picture ? (canCopyPictures() ? copyShownPicture : undefined)
+    : canShowDocument ? (pdf && !pdf.ask ? undefined : () => copyTextOnceRead(textOfShownDocument()))
+    : attachedText ? () => safeCopyText(attachedText)
+    : undefined;
+  const copy = async (art: SessionArtifact, take: () => Promise<boolean>): Promise<void> => {
+    setCopying(art.id);
+    try {
+      const ok = await take();
+      onNotify(ok ? 'Copied.' : `This browser didn't copy it.${picture ? '' : ' Select it and copy it by hand.'}`, ok ? 'info' : 'error');
+    } catch (err) {
+      onNotify(whyNotDone(`${nameOf(art)} can't be copied`, err), 'error');
+    } finally {
+      setCopying(null);
+    }
+  };
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
@@ -340,23 +385,12 @@ export function ArtifactsPanel(props: {
                         </button>
                       </>
                     )}
-                    {!stored && (
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        onClick={() => {
-                          void safeCopyText(attachedText ?? active.content).then((ok) => {
-                            onNotify(
-                              ok ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.",
-                              ok ? 'info' : 'error',
-                            );
-                          });
-                        }}
-                      >
-                        <Copy size={12} /> Copy
+                    {(copyIt || isLate) && (
+                      <button type="button" className="gv-btn" disabled={!copyIt || copying !== null} onClick={() => { if (copyIt) void copy(active, copyIt); }}>
+                        <Copy size={12} /> {copying === active.id ? 'Copying…' : 'Copy'}
                       </button>
                     )}
-                    {download?.id === active.id ? (
+                    {isGone ? null : download?.id === active.id ? (
                       <button type="button" className="gv-btn gv-btn-danger" onClick={download.stop}>
                         <Square size={12} /> Stop ({download.percent}%)
                       </button>
@@ -372,8 +406,14 @@ export function ArtifactsPanel(props: {
                     <img src={svgDataUri} alt={active.title} style={{ maxHeight: 220, maxWidth: '100%' }} />
                   </div>
                 )}
-                <div className="gv-artifacts-preview">
-                  {picture ? (
+                <div className="gv-artifacts-preview" ref={preview}>
+                  {code !== undefined ? (
+                    <HighlightedCodeBlock code={code} language={active.language} />
+                  ) : contents === '' ? (
+                    <div className="gv-muted">This file is empty.</div>
+                  ) : isGone ? (
+                    <div className="gv-muted">The file itself was not kept.{file?.path && ` It was at ${file.path}.`}</div>
+                  ) : picture ? (
                     <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
                       <AttachedPicture key={active.id} client={client} messageId={active.messageId} {...picture} maxHeight="60vh" />
                     </div>
@@ -382,19 +422,19 @@ export function ArtifactsPanel(props: {
                       <DocumentArtifactViewer
                         id={`files ${active.id}`}
                         kind={activeDocKind}
-                        title={active.title.replace(/^Attachment:\s*/i, '')}
-                        dataBase64OrUri={stored ? undefined : active.content}
-                        stored={stored && storedFileOf(client, stored.sessionId, active.messageId, stored.attachment)}
-                        pdf={active.source && pdfOfMessage(client, active.source.sessionId, active.messageId, active.source.attachment)}
+                        title={nameOf(active)}
+                        dataBase64OrUri={stored ? undefined : contents}
+                        stored={storedDocument}
+                        pdf={pdf}
                         onDownload={() => void downloadWhole(active)}
                       />
                     </Suspense>
                   ) : stored && client ? (
                     <BeginningOfText key={active.id} client={client} messageId={active.messageId} {...stored} />
-                  ) : attachedText !== undefined ? (
-                    <pre className="gv-attached-text">{attachedText}</pre>
+                  ) : isLate && client && lateMessage ? (
+                    <LateContents key={active.id} client={client} message={lateMessage} name={nameOf(active)} />
                   ) : (
-                    <HighlightedCodeBlock code={active.content} language={active.language} />
+                    <pre className="gv-attached-text">{attachedText ?? NO_TEXT}</pre>
                   )}
                 </div>
               </div>

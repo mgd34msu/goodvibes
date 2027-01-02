@@ -123,6 +123,7 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
   private attemptView(attempt: ContractAttemptState): View {
     const { label, driverId, model, sessionId, verificationStatus } = attempt;
     const notChecked = criteriaNotChecked(attempt);
+    const whyNot = this.whyNotTaken(attempt);
     const used = this.from.used.get(sessionId ?? '')?.text;
     const { files, untracked } = changesOf(attempt);
     const count = files.length + untracked.length;
@@ -136,13 +137,14 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
         { text: [nameOfProgram(driverId), model, attemptState(attempt), used].filter(Boolean).join(' · '), isWarning: attemptMark(attempt) === 'bad' },
         ...(notChecked === undefined ? [] : [{ text: notChecked, isWarning: true }]),
         ...(verdict ? [{ text: judgeLine(label, verdict), isWarning: !verdict.satisfied }] : []),
+        ...(whyNot !== undefined && verificationStatus === 'pending' ? [{ text: whyNot }] : []),
         ...(written.text ? [] : [{ text: verificationStatus === 'pending' ? 'It has said nothing yet.' : 'It has said nothing.' }]),
       ],
       rows: [
         ...(count > 0 ? [{ id: 'files', label: 'What it changed', right: `${count} ${count === 1 ? 'file' : 'files'}`, run: () => this.open({ at: 'files' }) }] : []),
         ...(this.from.attempts.length > 1 ? [{ id: 'others', label: 'Compare it with another attempt', run: () => this.open({ at: 'others' }) }] : []),
         { id: 'judge', label: this.isJudging ? 'Judging…' : 'Ask the Judge', isMuted: this.isJudging, run: () => this.judge(attempt) },
-        ...(this.whyNotTaken(attempt) ? [] : [{
+        ...(whyNot !== undefined ? [] : [{
           id: 'take',
           label: this.isTaking ? 'Taking it…' : `Take ${label}…`,
           isMuted: this.isTaking,

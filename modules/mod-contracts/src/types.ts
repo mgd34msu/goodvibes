@@ -75,6 +75,8 @@ export interface ContractAttemptRecord {
   readonly criteriaError?: string | undefined;
   /** The user paused it, and it goes on when they resume it. */
   readonly isPaused?: true | undefined;
+  /** It has ended, and its work is being checked or waits for that. */
+  readonly isChecking?: true | undefined;
   readonly decisionId?: string | undefined;
   readonly winner: boolean;
   readonly createdAt: number;

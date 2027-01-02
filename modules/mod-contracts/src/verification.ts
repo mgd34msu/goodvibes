@@ -42,6 +42,7 @@ import {
   BRANCH_NOT_KNOWN,
   CANCELLED,
   CHANGED_AFTER_CHECK,
+  CHANGED_AND_AT_WORK,
   CHANGED_MEANWHILE,
   COMPLETED,
   gitFailed,
@@ -90,6 +91,8 @@ export interface ContractVerificationHost {
   captureContractVerificationSnapshot(contractId: string): ContractVerificationSnapshot | null;
   matchesContractVerificationSnapshot(contractId: string, snapshot: ContractVerificationSnapshot): boolean;
   enqueueAttemptWork<T>(attemptId: string, fn: () => Promise<T>): Promise<T>;
+  /** Begins to check an attempt once more, unless it is at work: then it is checked at its end, and this is false. */
+  checkAgain(attempt: ContractAttemptRecord): boolean;
   failAttemptAndConsumeFixRound(
     contractId: string,
     attemptId: string,
@@ -282,6 +285,7 @@ async function checkAttempt(
   contract: WorkContractRecord,
   said: Pick<AttemptPatch, 'summary' | 'answer'>,
   projectPath: string | undefined,
+  usesRound: boolean,
 ): Promise<ContractAttemptRecord | null> {
   const generation = host.getGeneration();
   const snapshot = host.captureContractVerificationSnapshot(attempt.contractId);
@@ -326,7 +330,7 @@ async function checkAttempt(
         attempt.id,
       );
       if (verdict && deliverable) host.keepVerdict(contract, attempt.id, verdict, deliverable);
-      settleContract(host.db, attempt.contractId, verdict?.against === undefined ? 'passed' : 'failed');
+      settleContract(host.db, attempt.contractId, verdict?.against === undefined ? 'passed' : usesRound ? 'failed' : undefined);
       host.bumpAttemptEpoch(attempt.id);
       return true;
     }).immediate();
@@ -341,7 +345,7 @@ async function checkAttempt(
     return host.failAttemptAndConsumeFixRound(
       attempt.contractId,
       attempt.id,
-      { failureReason: wrong, diffStat: diff?.diffStat, unifiedDiff: diff?.unifiedDiff },
+      { failureReason: wrong, diffStat: diff?.diffStat, unifiedDiff: diff?.unifiedDiff, usesNoRound: !usesRound },
       { expectedContractSnapshot: snapshot, expectedAttemptEpoch: epoch },
     );
   });
@@ -386,7 +390,15 @@ export async function onPostTurnImpl(host: ContractVerificationHost, input: Cont
     });
   }
   const projectPath = host.resolveProjectPath ? host.resolveProjectPath(contract.projectId) : input.projectPath;
-  return checkAttempt(host, attempt, contract, { summary, answer: input.content }, projectPath);
+  return checkAttempt(host, attempt, contract, { summary, answer: input.content }, projectPath, true);
+}
+
+/** Checks once more what an attempt made, when it is measured by other criteria now or went on since. That uses up no round. */
+export async function checkAgainImpl(host: ContractVerificationHost, attemptId: string): Promise<ContractAttemptRecord | null> {
+  const attempt = host.getAttempt(attemptId);
+  const contract = attempt && host.getContract(attempt.contractId);
+  if (!contract || isTerminalContractStatus(contract.status)) return null;
+  return checkAttempt(host, attempt, contract, {}, host.resolveProjectPath?.(contract.projectId), false);
 }
 
 /** Why an attempt can't be taken, as far as its last check says. */
@@ -452,7 +464,7 @@ export async function pickWinnerWithMergeImpl(
       if (!projectPath) return refused(PROJECT_GONE);
       const wtCheck = await verifyManagedWorktreeState(host, { projectId: contract.projectId, attempt: target, provisioner, projectPath });
       if (!wtCheck.ok) throw new Error(notTaken(wtCheck.reason));
-      if (!target.verifiedHeadSha || target.verifiedHeadSha !== wtCheck.headSha) return refused(CHANGED_AFTER_CHECK);
+      if (!target.verifiedHeadSha || target.verifiedHeadSha !== wtCheck.headSha) return refused(host.checkAgain(target) ? CHANGED_AFTER_CHECK : CHANGED_AND_AT_WORK);
       // Re-check contract and attempt state immediately before mutating the main repo via mergeWorktree
       if (host.getGeneration() !== gen) return refused(SWITCHED_OFF);
       const contractNow = host.getContract(contractId);

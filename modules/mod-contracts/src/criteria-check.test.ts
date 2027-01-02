@@ -47,6 +47,46 @@ test('work that clearly misses the criteria doesn\'t pass, and the user can take
   }
 });
 
+test('with other criteria the attempts that have ended are checked again, and can be taken after that', async () => {
+  const { engine, contract, attempt, ends, end } = await contractsInProject();
+  const { model, requests, judge: asked } = judge();
+  engine.judge = asked;
+  let changed = (): void => {};
+  engine.onChanged = () => { changed(); };
+  const areChecked = (contractId: string): Promise<void> => new Promise((resolve) => {
+    changed = () => { if (engine.listAttempts(contractId, '').items.every(({ verificationStatus }) => verificationStatus !== 'pending')) resolve(); };
+  });
+  try {
+    const payments = contract({ criteria: CRITERIA });
+    engine.updateStatus(payments.id, 'running');
+    const [one, two] = [await attempt(payments, { 'pay.txt': 'finished\n' }), await attempt(payments, { 'basket.txt': 'x\n' })];
+    await ends(one);
+    model.meets = 0.01;
+    await ends(two);
+    expect(engine.getContract(payments.id)?.fixRounds).toBe(1);
+
+    const first = areChecked(payments.id);
+    engine.amendContract({ contractId: payments.id, instruction: 'Tests too', add: ['There is a test'] });
+    expect(engine.openContract(payments.id)).toMatchObject({
+      contract: { status: 'verifying' }, attempts: [{ verificationStatus: 'pending', isChecking: true }, { verificationStatus: 'pending', isChecking: true }],
+    });
+    await first;
+    expect(JSON.stringify(requests.at(-1)?.state)).toContain('There is a test');
+    expect(engine.openContract(payments.id)).toMatchObject({
+      contract: { status: 'stopped', fixRounds: 0 }, attempts: [{ verificationStatus: 'failed', criteriaCheck: 'unmet' }, { verificationStatus: 'failed', criteriaCheck: 'unmet' }],
+    });
+
+    model.meets = 0.99;
+    const second = areChecked(payments.id);
+    engine.amendContract({ contractId: payments.id, instruction: 'No tests', dropIds: ['crit_2'] });
+    await second;
+    expect(engine.getAttempt(two.id)).toMatchObject({ verificationStatus: 'passed', criteriaCheck: 'met' });
+    expect(await engine.pickWinnerWithMerge(payments.id, one.id)).toMatchObject({ ok: true, merged: true });
+  } finally {
+    end();
+  }
+});
+
 test('an attempt says whether its criteria were checked', async () => {
   const { engine, contract, attempt, ends, end } = await contractsInProject();
   const { model, judge: asked } = judge();

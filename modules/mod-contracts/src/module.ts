@@ -626,7 +626,7 @@ export function createContractsModule(
       ctx.registerTool?.({
         name: 'contract_change',
         description:
-          'Change a work contract: its title, its goal, or its acceptance criteria (add, reword or drop them). It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
+          'Change a work contract: its title, its goal, or its acceptance criteria (add, reword or drop them). It gets new rounds, so one that has used up its rounds can run again. When the criteria change, attempts that have ended are checked again by them. contract_list shows the ids of the contracts and of their criteria.',
         riskClass: 'write',
         inputSchema: z.object({
           contractId: z.string().trim().min(1),
@@ -653,7 +653,7 @@ export function createContractsModule(
             return { output: `Contract "${change.contractId}" has no criterion ${unknown.join(', ')}. Its criteria: ${[...known].join(', ') || 'none'}.`, isError: true };
           }
           const { notes } = eng.amendContract(change);
-          const contract = eng.getContract(change.contractId)!;
+          const contract = eng.shownContract(change.contractId)!;
           return {
             output: [
               notes.length > 0 ? notes.join('\n') : 'It stayed as it was.',

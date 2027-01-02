@@ -21,6 +21,7 @@ import {
   isFixRoundBudgetExhausted,
   isPastFixing,
   isTerminalContractStatus,
+  LAUNCHING_ATTEMPT,
   rowToContract,
   safeParseJson,
   toStructuredCriteria,
@@ -45,9 +46,12 @@ import {
   type StructuredCriterion,
   type WorkContractRecord,
 } from './types.ts';
-import { onPostTurnImpl, pickWinnerWithMergeImpl, type ContractVerificationHost } from './verification.ts';
+import { checkAgainImpl, onPostTurnImpl, pickWinnerWithMergeImpl, type ContractVerificationHost } from './verification.ts';
 import { assertInOrder } from './task-order.ts';
 import { assertNotOver, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
+
+/** A check reads a whole worktree and asks the decision model. */
+const CHECKED_AT_ONCE = 4;
 
 export class ContractEngine {
   private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
@@ -55,7 +59,10 @@ export class ContractEngine {
   private generation = 0;
   private readonly inFlightWinnerPicks = new Map<string, Promise<void>>();
   private readonly attemptMutationEpoch = new Map<string, number>();
+  /** The checks of each attempt, one after the other. */
   private readonly attemptWorkQueues = new Map<string, Promise<unknown>>();
+  /** The attempts that wait to be checked again. */
+  private readonly toCheck = new Set<string>();
   private readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   private readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   private readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
@@ -166,7 +173,8 @@ export class ContractEngine {
 
   /** The contracts from the one changed last on, page by page. */
   listContracts(wanted: Parameters<typeof contractsPage>[1]): ListPage<WorkContractRecord> {
-    return contractsPage(this.db, wanted);
+    const { items, nextCursor } = contractsPage(this.db, wanted);
+    return { items: items.map((contract) => this.withChecks(contract)), nextCursor };
   }
 
   /** A contract by itself, for whoever doesn't need its tasks, attempts and checks. */
@@ -178,15 +186,31 @@ export class ContractEngine {
   /** The attempts of a contract from the oldest on, page by page. */
   listAttempts(contractId: string, cursor: string): ListPage<ContractAttemptRecord> {
     const { items, nextCursor } = attemptsPage(this.db, contractId, cursor);
-    return { items: this.withPauses(items), nextCursor };
+    return { items: this.asTheyStand(items), nextCursor };
   }
 
-  private withPauses(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
-    return attempts.map((attempt) => (
-      attempt.verificationStatus === 'pending' && attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId)
-        ? { ...attempt, isPaused: true as const }
-        : attempt
-    ));
+  /** What is only known while GoodVibes runs: whether one without a verdict is paused, or is being checked. */
+  private asTheyStand(attempts: readonly ContractAttemptRecord[]): ContractAttemptRecord[] {
+    return attempts.map((attempt) => {
+      if (attempt.verificationStatus !== 'pending') return attempt;
+      if (this.isBeingChecked(attempt.id)) return { ...attempt, isChecking: true as const };
+      return attempt.sessionId !== undefined && this.attemptSessions?.isPaused(attempt.sessionId) ? { ...attempt, isPaused: true as const } : attempt;
+    });
+  }
+
+  /** A contract is called running only while an attempt is at work, not when all that are open are being checked. */
+  private withChecks(contract: WorkContractRecord): WorkContractRecord {
+    if (contract.status !== 'running' || (this.toCheck.size === 0 && this.attemptWorkQueues.size === 0)) return contract;
+    const open = this.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM mod_contract_attempts WHERE contract_id = ? AND verification_status = 'pending' AND (session_id IS NOT NULL OR summary = ?)",
+    ).all(contract.id, LAUNCHING_ATTEMPT);
+    return open.length > 0 && open.every(({ id }) => this.isBeingChecked(id)) ? { ...contract, status: 'verifying' } : contract;
+  }
+
+  /** A contract as it is shown. */
+  shownContract(contractId: string): WorkContractRecord | null {
+    const contract = this.getContract(contractId);
+    return contract && this.withChecks(contract);
   }
 
   private listTasks(contractId: string): ContractTaskRecord[] {
@@ -212,7 +236,7 @@ export class ContractEngine {
   /** A contract and all that belongs to it: every attempt with its answer and its changes. */
   getContractDetail(contractId: string): ContractDetailRecord | null {
     const about = this.aboutContract(contractId);
-    return about && { ...about, attempts: this.withPauses(allAttempts(this.db, contractId)) };
+    return about && { ...about, attempts: this.asTheyStand(allAttempts(this.db, contractId)) };
   }
 
   /** The same with the first page of its attempts. `listAttempts` has the others. */
@@ -224,7 +248,7 @@ export class ContractEngine {
   }
 
   private aboutContract(contractId: string): Omit<ContractDetailRecord, 'attempts'> | null {
-    const contract = this.getContract(contractId);
+    const contract = this.shownContract(contractId);
     return contract && {
       contract,
       tasks: this.listTasks(contractId),
@@ -321,8 +345,9 @@ export class ContractEngine {
     const dropSet = new Set(input.dropIds ?? []);
     const amendmentId = `amd_${randomUUID().slice(0, 10)}`;
     const instruction = input.instruction.trim();
+    const again: string[] = [];
 
-    return this.db.transaction(() => {
+    const amendment = this.db.transaction(() => {
       const currentRow = this.db.query<RawContractRow, [string]>(
         'SELECT * FROM mod_contracts WHERE id = ?',
       ).get(input.contractId);
@@ -391,17 +416,8 @@ export class ContractEngine {
             updated_at = ?
         WHERE id = ? AND status NOT IN ('cancelled', 'completed')
       `).run(title, goal, JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
-      if (criteriaAddedOrReworded || stakesChanged) {
-        this.db.query(
-          "UPDATE mod_contract_attempts SET verification_status = 'pending', verified_head_sha = NULL WHERE contract_id = ? AND verification_status = 'passed'",
-        ).run(input.contractId);
-        const affectedAttempts = this.db.query<{ id: string }, [string]>(
-          'SELECT id FROM mod_contract_attempts WHERE contract_id = ?',
-        ).all(input.contractId);
-        for (const att of affectedAttempts) {
-          this.bumpAttemptEpoch(att.id);
-        }
-      }
+      const isMeasuredAnew = criteriaAddedOrReworded || stakesChanged;
+      if (isMeasuredAnew || after.length < before.length) again.push(...this.reopenAttempts(input.contractId, isMeasuredAnew));
       settleContract(this.db, input.contractId);
       this.db.query(`
         INSERT INTO mod_contract_amendments (
@@ -429,6 +445,49 @@ export class ContractEngine {
         createdAt: now,
       };
     }).immediate();
+    void this.checkAgain(again);
+    return amendment;
+  }
+
+  /**
+   * Takes back what was found about the attempts that are measured by other criteria now, and says which of them are to be
+   * checked again. One that is at work is checked at its end.
+   */
+  private reopenAttempts(contractId: string, isMeasuredAnew: boolean): string[] {
+    const again = this.db.query<{ id: string; session_id: string | null; verification_status: string; criteria_check: string | null }, [string]>(
+      'SELECT id, session_id, verification_status, criteria_check FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at, rowid',
+    ).all(contractId).filter(({ id, verification_status: status, criteria_check: check }) => (
+      status === 'pending'
+        ? this.isBeingChecked(id)
+        : (status === 'passed' || check === 'unmet') && (isMeasuredAnew || check !== 'met')
+    ));
+    for (const { id } of again) this.updateAttempt(id, { verificationStatus: 'pending' });
+    return again.flatMap(({ id, session_id: sessionId }) => (this.isSessionAtWork(sessionId) ? [] : [id]));
+  }
+
+  private isSessionAtWork(sessionId: string | null | undefined): boolean {
+    return Boolean(sessionId && this.attemptSessions?.state(sessionId).at === 'work');
+  }
+
+  /**
+   * Checks once more what attempts made, when they are measured by other criteria now or went on since. Each tells its
+   * verdict by itself, so nothing is thrown.
+   */
+  async checkAgain(attemptIds: readonly string[]): Promise<void> {
+    const { generation } = this;
+    const left = attemptIds.filter((id) => !this.toCheck.has(id));
+    for (const id of left) this.toCheck.add(id);
+    await Promise.all(Array.from({ length: Math.min(CHECKED_AT_ONCE, left.length) }, async () => {
+      for (let id = left.shift(); id !== undefined && this.generation === generation; id = left.shift()) {
+        const checking = checkAgainImpl(this.getVerificationHost(), id).catch(() => null);
+        this.toCheck.delete(id);
+        await checking;
+      }
+    }));
+  }
+
+  private isBeingChecked(attemptId: string): boolean {
+    return this.toCheck.has(attemptId) || this.attemptWorkQueues.has(attemptId);
   }
 
   listAmendments(contractId: string, limit = 50): ContractAmendmentRecord[] {
@@ -957,6 +1016,11 @@ export class ContractEngine {
       captureContractVerificationSnapshot: (contractId) => this.captureContractVerificationSnapshot(contractId),
       matchesContractVerificationSnapshot: (contractId, snapshot) => this.matchesContractVerificationSnapshot(contractId, snapshot),
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
+      checkAgain: ({ id, sessionId }) => {
+        if (this.isSessionAtWork(sessionId)) return false;
+        void this.checkAgain([id]);
+        return true;
+      },
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
       stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
@@ -982,6 +1046,7 @@ export class ContractEngine {
     this.inFlightWinnerPicks.clear();
     this.attemptMutationEpoch.clear();
     this.attemptWorkQueues.clear();
+    this.toCheck.clear();
     this.attempts.dispose();
   }
 }

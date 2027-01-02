@@ -38,15 +38,22 @@ export interface ContractAttemptState {
   /** Why the decision model that is set gave no answer about them. */
   readonly criteriaError?: string | undefined;
   readonly isPaused?: boolean | undefined;
+  /** It has ended, and its work is being checked. */
+  readonly isChecking?: boolean | undefined;
+  /** With a worktree of its own: the branch its work is on. */
+  readonly branchName?: string | undefined;
   readonly winner: boolean;
 }
 
 const ENDED = { met: 'passed', unclear: 'ended, look at it yourself', unmet: 'ended, criteria not met' } as const;
 
 /** How far an attempt is, in a few words. */
-export function attemptState({ winner, isPaused, verificationStatus, criteriaCheck }: Pick<ContractAttemptState, 'winner' | 'isPaused' | 'verificationStatus' | 'criteriaCheck'>): string {
+export function attemptState(
+  { winner, isPaused, isChecking, verificationStatus, criteriaCheck }: Pick<ContractAttemptState, 'winner' | 'isPaused' | 'isChecking' | 'verificationStatus' | 'criteriaCheck'>,
+): string {
   if (winner) return 'winner';
   if (isPaused) return 'paused';
+  if (isChecking) return 'being checked';
   if (verificationStatus !== 'passed') return verificationStatus ?? '';
   return criteriaCheck ? ENDED[criteriaCheck] : 'ended, criteria not checked';
 }
@@ -97,7 +104,7 @@ export const judgedWork = (
 
 /** Why an attempt can't be taken, or can't any more. Undefined when it can. `status` is that of the contract. */
 export function whyNotTaken(
-  attempt: Pick<ContractAttemptState, 'winner' | 'verificationStatus' | 'criteriaCheck'>,
+  attempt: Pick<ContractAttemptState, 'winner' | 'verificationStatus' | 'criteriaCheck' | 'branchName' | 'isChecking' | 'isPaused'>,
   attempts: readonly { readonly id: string; readonly label: string; readonly winner: boolean }[],
   status: string | undefined,
 ): string | undefined {
@@ -106,6 +113,11 @@ export function whyNotTaken(
   if (taken) return `${taken.label} is taken already, and the contract is finished.`;
   if (status === 'cancelled') return 'The contract is cancelled.';
   if (status === 'completed') return 'The contract is finished already.';
+  // What is on a branch goes into the project only once it was checked.
+  if (attempt.verificationStatus === 'pending' && attempt.branchName !== undefined) {
+    if (attempt.isChecking) return 'It is being checked. You can take it after that.';
+    return `It is ${attempt.isPaused ? 'paused' : 'still at work'}. You can take it when it is done and was checked.`;
+  }
   // When it only doesn't meet the criteria, that is for the user to decide.
   return attempt.verificationStatus === 'failed' && attempt.criteriaCheck !== 'unmet' ? 'It failed, so it can\'t be taken.' : undefined;
 }
@@ -182,6 +194,9 @@ export function unchangeableReason({ status, locked }: Pick<ChangeableContract, 
   if (status === 'cancelled') return 'This contract is cancelled.';
   return locked ? 'This contract is locked and can\'t be changed.' : undefined;
 }
+
+/** What other criteria mean for the attempts that are there. */
+export const AFTER_OTHER_CRITERIA = 'When the criteria change, attempts that have ended are checked again by them.';
 
 export function contractRounds({ fixRounds, maxFixRounds }: Pick<ChangeableContract, 'fixRounds' | 'maxFixRounds'>): string {
   return `${fixRounds} of ${maxFixRounds} rounds used`;

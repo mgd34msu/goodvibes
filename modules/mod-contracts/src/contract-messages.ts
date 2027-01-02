@@ -41,7 +41,8 @@ export const SWITCHED_OFF = 'The contracts were switched off meanwhile, or GoodV
 export const CHANGED_WHILE_JUDGED = 'The contract was changed while it was judged. Judge it again.';
 export const ATTEMPT_CHANGED_WHILE_JUDGED = 'This attempt went on while it was judged. Judge it again.';
 
-export const CHANGED_AFTER_CHECK = 'The work of this attempt changed after its check. Check it again, then take it.';
+export const CHANGED_AFTER_CHECK = 'The work of this attempt changed after its check. It is checked again now, and you can take it after that.';
+export const CHANGED_AND_AT_WORK = 'The work of this attempt changed after its check, and it is still at work. It is checked again when it is done, and you can take it after that.';
 export const MERGED_NOT_COMPLETED = 'The work of this attempt is in the project now, but the contract could not be marked as completed.';
 
 export const CHAT_OF_OTHER_PROJECT = 'That chat is in another project than the contract.';

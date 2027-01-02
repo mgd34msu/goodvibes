@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import {
   aboutEnding,
+  AFTER_OTHER_CRITERIA,
   contractChange,
   contractRounds,
   draftOfCriteria,
@@ -91,7 +92,7 @@ export function ContractChange(props: {
             });
           }}
         >
-          <div className="gv-muted">Saving gives the contract new rounds. Attempts that passed are judged again by criteria that are new or reworded. Attempts at work go on with what they were told.</div>
+          <div className="gv-muted">Saving gives the contract new rounds. {AFTER_OTHER_CRITERIA} Attempts at work go on with what they were told.</div>
           <input
             className="gv-input"
             aria-label="Title of the contract"

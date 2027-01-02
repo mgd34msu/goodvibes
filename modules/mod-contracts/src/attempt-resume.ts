@@ -35,10 +35,17 @@ async function pickUp(engine: ContractEngine, sessions: ContractAttemptSessions,
   const { sessionId } = attempt;
   const session = sessionId === undefined ? undefined : sessions.state(sessionId);
   if (session?.at === 'work') return;
+  const isAnswered = engine.getAttempt(attempt.id)?.answer !== undefined;
+  // It had ended and was checked again when GoodVibes stopped, as the contract was changed after that. Its chat can have been deleted.
+  const wasCheckedAgain = session?.at === 'end'
+    ? isAnswered && session.status === 'completed' && engine.listAmendments(attempt.contractId, 1).some(({ createdAt }) => createdAt > session.endedAt)
+    : isAnswered && session?.at === 'gone';
+  if (wasCheckedAgain) {
+    await engine.checkAgain([attempt.id]);
+    return;
+  }
   if (sessionId !== undefined && session?.at === 'end') {
-    // After an amendment a finished attempt is open again until someone judges it by the new criteria.
-    const amended = engine.listAmendments(attempt.contractId, 1).some((a) => a.createdAt > session.endedAt);
-    if (!amended) await engine.onPostTurn({ sessionId, status: session.status, content: session.content });
+    await engine.onPostTurn({ sessionId, status: session.status, content: session.content });
     return;
   }
   if (sessionId !== undefined && session?.at === 'interrupted' && canGoOn(attempt)) {

@@ -123,7 +123,7 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 - <a id="the-model-of-new-chats-and-agents"></a>To set what new chats and agents begin with, without opening a chat, choose the program and its model under **Settings → Programs → New chats and agents** in the web app, or the model under **Model for New Chats and Agents** in `/settings` of the terminal app. A chat or an agent that has begun keeps its model, whatever you change there. An agent that works on another of your computers begins with the default model of that one. For agents you can also choose [models of their own](#models-for-agents). The chat of an agent shows the model it has.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
 - `goodvibes providers use <model>` sets the model for the program that new chats begin with. When that program can't use the model, new chats begin with GoodVibes' own agent from then on, and the command says so.
-- `/model default` goes back to automatic selection, or to the default of the program that answers the session.
+- `/model <name>` takes the model with that name, in the web app and in the terminal app, and keeps it like one you pick. A name that is in no list is taken too, and you are told that GoodVibes doesn't know it. `/model default` gives the chat the model that new chats with its program begin with, and leaves that one as it is.
 
 ### Models for Agents
 

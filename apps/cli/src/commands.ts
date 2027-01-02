@@ -26,6 +26,7 @@ import {
   stateWords,
   StoppedWaitingError,
   storeKeys,
+  takeTypedModel,
   unofferedApprovalText,
   versionLine,
   whyNotDone,
@@ -150,7 +151,7 @@ import {
   SUBSCRIPTION_LOGINS,
   type LineTerminal,
 } from './program-login.ts';
-import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { effortItems, setSessionEffort } from './program-models.ts';
 import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
@@ -1237,7 +1238,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Choose the model of this chat',
       usage: '/model [<provider/model|default>]',
       async run(args, ctx) {
-        const model = args[0];
+        const model = args.join(' ').trim();
         if (!model) {
           if (ctx.openWorkspaceModal) {
             await ctx.openWorkspaceModal('model');
@@ -1246,10 +1247,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /model <provider/model|default>\n');
           return;
         }
-        const notice = await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
+        const said = await takeTypedModel((method, params) => ctx.client.call(method, params), ctx.sessionId, model, ctx.client.getState().rights === undefined);
         ctx.refreshStatus?.();
-        ctx.write(model === 'default' ? 'This chat takes the model you chose for all chats.\n' : `"${sanitizeDisplayText(model)}" answers from now on.\n`);
-        if (notice) ctx.write(`${notice}\n`);
+        ctx.write(`${sanitizeDisplayText(said)}\n`);
       },
     }),
     defineCommand({

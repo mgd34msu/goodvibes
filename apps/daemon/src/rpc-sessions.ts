@@ -585,6 +585,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       projectId: z.string().min(1).optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
+      /** Gives the chat the model that new chats begin with, in place of `model`. */
+      defaultModel: z.literal(true).optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
         id: z.string().min(1),
@@ -635,7 +637,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId
         || (nextDriverId === 'acp' && (p.acpAgentId !== undefined || (named.acpAgentId !== undefined && named.acpAgentId !== before.acpAgentId)));
       const nextAgentId = p.acpAgentId ?? named.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      const nextModel = programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model))
+      const nextModel = p.defaultModel || (programChanges && (p.model === undefined || (named.acpAgentId !== undefined && !named.model)))
         ? engine.rememberedModel(nextDriverId, nextAgentId) ?? null
         : p.model !== undefined && p.acpAgentId === undefined && nextDriverId === 'acp' && nextAgentId && !named.acpAgentId
           ? acpModel(nextAgentId, p.model ?? undefined)
@@ -670,7 +672,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
         !isAnswering
-        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        && (p.worktreePath !== undefined || p.driverId !== undefined || nextModel === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);

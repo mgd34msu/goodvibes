@@ -1,4 +1,4 @@
-import { limitedLine, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, takeTypedModel, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   getAutonomyLevelSpec,
@@ -99,10 +99,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   }
   if (cmd === '/model' && arg && invokeRpc) {
     const sid = ctx.activeSessionId ?? await ctx.ensureSession();
-    if (sid) {
-      await invokeRpc('session.update', { sessionId: sid, model: arg });
-      ctx.notify(`This chat now uses ${arg}.`, 'success');
-    }
+    if (sid) ctx.notify(await takeTypedModel(invokeRpc, sid, arg, mayDoEverything(ctx.rights)), 'success');
     return true;
   }
   if (cmd === '/fork' && ctx.activeSessionId) { await ctx.forkSession(ctx.activeSessionId); return true; }

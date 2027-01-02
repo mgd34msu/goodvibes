@@ -82,6 +82,7 @@ import {
   EVER, KEPT_AHEAD_MS, KEPT_BACK_MS, LookedAt, partsWithout, withDayAround, withoutDayAtEnds, YEAR_MS, type NotRead, type Stretch,
 } from './sync-ranges.ts';
 import { clockAsUtcMs, clockToMs, isValidCalendarDate, isValidIanaTimeZone, parseIcsZonedDateTime, zonedWallClockToUtcMs } from './timezone.ts';
+import { readGivenTimeZone } from './zone-names.ts';
 
 export * from './accounts.ts';
 export type { CalendarNews } from './calendar-changes.ts';
@@ -3430,7 +3431,7 @@ export class CalendarStore {
     if (changes.rrule !== undefined && (dateMs !== undefined || stored.recurrenceId)) {
       throw new Error('This id stands for one date of a series. To change how the series repeats, use the id of the series.');
     }
-    if (changes.timeZone !== undefined && !isValidIanaTimeZone(changes.timeZone)) throw new Error(`Unknown time zone "${changes.timeZone}"`);
+    const newZone = readGivenTimeZone(changes.timeZone);
 
     const durationMs = Date.parse(stored.endIso) - Date.parse(stored.startIso);
     const before: CalendarEventRecord = dateMs === undefined
@@ -3448,7 +3449,7 @@ export class CalendarStore {
     const location = changes.location ?? oldLocation;
     const notes = changes.notes ?? oldNotes;
     const rrule = changes.rrule ?? oldRrule;
-    const timeZone = changes.timeZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
+    const timeZone = newZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
     const next = {
       ...rest,
       title: changes.title ?? before.title,
@@ -3775,9 +3776,10 @@ export function createCalendarModule(
         handler: async (p) => {
           chats.ofCall();
           assertGivesDates(p);
-          const { attendees, ...rest } = p;
+          const { attendees, timeZone, ...rest } = p;
           return requireStore().upsert({
             ...rest,
+            timeZone: p.allDay ? undefined : readGivenTimeZone(timeZone),
             ...(attendees ? {
               attendees: attendees.map((a) => ({
                 email: a.email,
@@ -4126,7 +4128,7 @@ export function createCalendarModule(
           }
           if (!start || !end) throw new Error('A new event needs startIso and endIso. To change an existing one, pass its id.');
           // A repeating event stays at its time on the clock, also when the clocks change.
-          const timeZone = p.timeZone ?? (p.rrule ? zone : undefined);
+          const timeZone = start.isDate ? undefined : readGivenTimeZone(p.timeZone) ?? (p.rrule ? zone : undefined);
           const event = {
             title: p.title,
             startIso: new Date(start.ms).toISOString(),

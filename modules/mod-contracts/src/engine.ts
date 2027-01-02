@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { firstChars, type ListPage } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { canGoOn } from './attempt-resume.ts';
@@ -15,6 +15,8 @@ import { canonicalizeExistingDir, resolveRequireOsContainment } from './git-help
 import { ContractAttemptStore } from './engine-attempts.ts';
 import { settleContract } from './budget.ts';
 import { refusedResult, type RefusedResult } from './refusal.ts';
+import { CHECK_AFTER, useOf, type JudgeWork, type Verdict } from './judge.ts';
+import type { JudgedDeliverable } from './judge-input.ts';
 import {
   isFixRoundBudgetExhausted,
   isPastFixing,
@@ -24,7 +26,6 @@ import {
   toStructuredCriteria,
   type AttemptPatch,
   type BufferedPostTurn,
-  type BufferedSessionPatch,
   type ContractAmendmentRecord,
   type ContractAttemptRecord,
   type ContractAttemptSessions,
@@ -39,7 +40,6 @@ import {
   type ContractVerificationSnapshot,
   type ContractWorktreeProvisioner,
   type OpenAttempt,
-  type PendingSessionAttemptPatch,
   type PickWinnerResult,
   type RawContractRow,
   type StructuredCriterion,
@@ -50,7 +50,6 @@ import { assertInOrder } from './task-order.ts';
 import { assertNotOver, noSuchContract, OTHER_FOLDER, PROJECT_GONE } from './contract-messages.ts';
 
 export class ContractEngine {
-  private readonly pendingSessionPatches = new Map<string, BufferedSessionPatch>();
   private readonly pendingPostTurns = new Map<string, BufferedPostTurn>();
   private readonly attempts: ContractAttemptStore;
   private generation = 0;
@@ -68,8 +67,11 @@ export class ContractEngine {
   onChanged: ((contractId: string) => void) | undefined;
   private readonly changedContracts = new Set<string>();
 
-  /** The result of an attempt was refused. */
-  onRefused: ((refused: RefusedResult) => void) | undefined;
+  /** Something to say in the chat of an attempt: its result was refused, or could not be judged. */
+  onNote: ((sessionId: string, note: string) => void) | undefined;
+
+  /** Has the decision model judge some work. */
+  judge: JudgeWork | undefined;
 
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
     this.attemptSessions = options?.attemptSessions;
@@ -84,7 +86,6 @@ export class ContractEngine {
       this.db,
       this.getSessionProjectId,
       (input) => this.onPostTurn(input),
-      this.pendingSessionPatches,
       this.pendingPostTurns,
     );
   }
@@ -684,11 +685,6 @@ export class ContractEngine {
     return this.attempts.updateAttempt(attemptId, patch);
   }
 
-  updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {
-    this.noteSessionChange(sessionId);
-    return this.attempts.updateAttemptBySession(sessionId, patch);
-  }
-
   private isOsContainmentRequired(): boolean {
     return resolveRequireOsContainment(this.requireOsContainment);
   }
@@ -763,7 +759,7 @@ export class ContractEngine {
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
       readonly unifiedDiff?: string | undefined;
-      readonly isStopped?: boolean | undefined;
+      readonly usesNoRound?: boolean | undefined;
     },
     guards?: {
       readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
@@ -787,6 +783,8 @@ export class ContractEngine {
             unified_diff = COALESCE(?, unified_diff),
             verification_status = 'failed',
             failure_reason = ?,
+            criteria_check = NULL,
+            criteria_error = NULL,
             verified_head_sha = NULL
         WHERE id = ? AND contract_id = ?
       `).run(
@@ -798,7 +796,7 @@ export class ContractEngine {
         attemptId,
         contractId,
       );
-      settleContract(this.db, contractId, patch?.isStopped ? undefined : 'failed');
+      settleContract(this.db, contractId, patch?.usesNoRound ? undefined : 'failed');
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
@@ -814,9 +812,43 @@ export class ContractEngine {
   }
 
   private tellRefused(attempt: ContractAttemptRecord | null): void {
-    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onRefused) return;
+    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onNote) return;
     const refused = this.refusedResultOf(attempt.sessionId);
-    if (refused) this.onRefused(refused);
+    if (refused) this.onNote(attempt.sessionId, refused.note);
+  }
+
+  /** Writes down for its contract what the decision model said about an attempt. */
+  private keepVerdict({ id: contractId, stakes }: WorkContractRecord, attemptId: string, { checkResult, decisionIds, leftOut }: Verdict, { evidence }: JudgedDeliverable): void {
+    const isMetByAnother = this.db.query("SELECT 1 FROM mod_contract_attempts WHERE contract_id = ? AND id != ? AND criteria_check = 'met'").get(contractId, attemptId);
+    if (checkResult === 'pass') this.updateCriteriaStatuses(contractId, 'met');
+    else if (checkResult === 'fail' && !isMetByAnother) this.updateCriteriaStatuses(contractId, 'unmet');
+    this.recordCheck({
+      contractId,
+      scope: 'deliverable',
+      targetId: contractId,
+      result: checkResult,
+      policy: createAcceptancePolicySnapshot(stakes),
+      decisionIds,
+      evidenceDigest: createHash('sha256').update(evidence).digest('hex').slice(0, 16),
+      receipt: { stakes, satisfied: checkResult === 'pass', checkResult, attemptId, ...(leftOut > 0 ? { leftOut } : {}) },
+    });
+  }
+
+  /** The user asked the decision model about an attempt. Its clear no uses up no round, and lets one pass that it refused before. */
+  keepAskedVerdict(contract: WorkContractRecord, attemptId: string, verdict: Verdict, deliverable: JudgedDeliverable): void {
+    verdict.note(useOf(verdict));
+    this.db.transaction(() => {
+      this.keepVerdict(contract, attemptId, verdict, deliverable);
+      const check = CHECK_AFTER[verdict.checkResult];
+      const isJudged = this.db.query(`
+        UPDATE mod_contract_attempts
+        SET criteria_check = ?, criteria_error = NULL,
+            verification_status = CASE WHEN ? THEN verification_status ELSE 'passed' END,
+            failure_reason = CASE WHEN ? THEN failure_reason ELSE NULL END
+        WHERE id = ? AND (verification_status = 'passed' OR (verification_status = 'failed' AND criteria_check = 'unmet'))
+      `).run(check, check === 'unmet', check === 'unmet', attemptId).changes > 0;
+      if (isJudged) settleContract(this.db, contract.id, 'passed');
+    }).immediate();
   }
 
   /** Attempts of contracts that are not over, which began and have no verdict yet. */
@@ -914,6 +946,10 @@ export class ContractEngine {
       getAttempt: (attemptId) => this.getAttempt(attemptId),
       getAttemptBySession: (sessionId) => this.getAttemptBySession(sessionId),
       updateAttempt: (attemptId, patch) => this.updateAttempt(attemptId, patch),
+      judge: this.judge,
+      keepVerdict: (contract, attemptId, verdict, deliverable) => this.keepVerdict(contract, attemptId, verdict, deliverable),
+      tellRefused: (attempt) => this.tellRefused(attempt),
+      tell: (sessionId, note) => this.onNote?.(sessionId, note),
       isExpectedLaunchSession: (sessionId, now) => this.attempts.isExpectedLaunchSession(sessionId, now),
       isOsContainmentRequired: () => this.isOsContainmentRequired(),
       getAttemptEpoch: (attemptId) => this.getAttemptEpoch(attemptId),

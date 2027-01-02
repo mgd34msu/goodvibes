@@ -400,7 +400,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Work Contracts',
     version: '4.7.1',
     kind: 'tool-pack',
-    description: 'Goals with the conditions under which they count as reached, checked when the agent is done, and several attempts to choose from',
+    description: 'Goals with the conditions under which they count as reached, and several attempts to choose from. A decision model checks the conditions when an attempt ends; without one, you do',
     capabilities: [
       'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run',
       'contracts.amend', 'contracts.delete', 'contracts.tasks.add', 'contracts.tasks.update', 'contracts.tasks.delete',

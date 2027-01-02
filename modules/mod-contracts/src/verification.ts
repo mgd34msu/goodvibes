@@ -17,12 +17,17 @@ import {
   isValidGitCommitSha,
   verifyGitHeadArtifacts,
 } from './git-helpers.ts';
+import { CHECK_AFTER, useOf, type JudgeWork, type Verdict } from './judge.ts';
+import { deliverableOf, type JudgedDeliverable } from './judge-input.ts';
+import type { NoAnswer } from './missing-verdict.ts';
 import {
+  hasFailed,
   isFixRoundBudgetExhausted,
   isPastFixing,
+  isSound,
   isTerminalContractStatus,
   MAX_PENDING_LAUNCH_BUFFERS,
-  safeParseJson,
+  type AttemptPatch,
   type BufferedPostTurn,
   type ContractAttemptRecord,
   type ContractPostTurnInput,
@@ -30,7 +35,6 @@ import {
   type ContractWorktreeDiff,
   type ContractWorktreeProvisioner,
   type ContractWorktreeVerification,
-  type PendingSessionAttemptPatch,
   type PickWinnerResult,
   type WorkContractRecord,
 } from './types.ts';
@@ -70,7 +74,15 @@ export interface ContractVerificationHost {
   allAttempts(contractId: string): readonly ContractAttemptRecord[];
   getAttempt(attemptId: string): ContractAttemptRecord | null;
   getAttemptBySession(sessionId: string): ContractAttemptRecord | null;
-  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean;
+  updateAttempt(attemptId: string, patch: AttemptPatch): boolean;
+  /** Has the decision model judge some work. Not there without the module around it. */
+  readonly judge: JudgeWork | undefined;
+  /** Writes down what the decision model said about an attempt. */
+  keepVerdict(contract: WorkContractRecord, attemptId: string, verdict: Verdict, deliverable: JudgedDeliverable): void;
+  /** Says in its chat that the result of an attempt was refused, if it was. */
+  tellRefused(attempt: ContractAttemptRecord | null): void;
+  /** Says something in a chat that the user has to know. */
+  tell(sessionId: string, note: string): void;
   isExpectedLaunchSession(sessionId: string, now?: number): boolean;
   isOsContainmentRequired(): boolean;
   getAttemptEpoch(attemptId: string): number;
@@ -87,8 +99,7 @@ export interface ContractVerificationHost {
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
       readonly unifiedDiff?: string | undefined;
-      /** The user stopped it, which uses up no fix round. */
-      readonly isStopped?: boolean | undefined;
+      readonly usesNoRound?: boolean | undefined;
     },
     guards?: {
       readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
@@ -249,12 +260,27 @@ function insertProof(db: Database, { id, contractId }: ContractAttemptRecord, pr
   );
 }
 
+/** What the decision model says about the criteria. Nothing when none is set, and why when the one that is set gives no answer. */
+async function judgeAttempt(
+  host: ContractVerificationHost,
+  attemptId: string,
+  { criteria, stakes }: WorkContractRecord,
+  diff: FoundWork['diff'],
+): Promise<{ readonly deliverable?: JudgedDeliverable; readonly verdict?: Verdict; readonly error?: string }> {
+  const attempt = host.getAttempt(attemptId);
+  if (!attempt || !host.judge || criteria.length === 0) return {};
+  const deliverable = deliverableOf({ ...attempt, diffStat: diff?.diffStat, unifiedDiff: diff?.unifiedDiff });
+  const said = await host.judge({ criteria, stakes, deliverable }).catch((err: unknown): NoAnswer => ({ why: textOf(err), modelFailed: true }));
+  if ('why' in said) return said.modelFailed ? { error: said.why } : {};
+  return { deliverable, verdict: said };
+}
+
 /** Checks what an attempt made, and writes down that it passed, or that it failed and why. Null when something else came first. */
 async function checkAttempt(
   host: ContractVerificationHost,
   attempt: ContractAttemptRecord,
   contract: WorkContractRecord,
-  said: Pick<PendingSessionAttemptPatch, 'summary' | 'answer'>,
+  said: Pick<AttemptPatch, 'summary' | 'answer'>,
   projectPath: string | undefined,
 ): Promise<ContractAttemptRecord | null> {
   const generation = host.getGeneration();
@@ -274,22 +300,44 @@ async function checkAttempt(
     const { wrong, diff, headSha, proof, folder } = await lookAtWork(host, attempt, contract, projectPath)
       .catch((err: unknown): FoundWork => ({ wrong: textOf(err) }));
     if (!isCurrent()) return null;
+    const { deliverable, verdict, error } = wrong === undefined ? await judgeAttempt(host, attempt.id, contract, diff) : {};
+    if (!isCurrent()) {
+      verdict?.note('stale-attempt');
+      return null;
+    }
     const isWritten = host.db.transaction(() => {
       if (!isCurrent()) return false;
       if (proof && folder !== undefined) insertProof(host.db, attempt, proof, folder, headSha);
       if (wrong !== undefined) return true;
+      // The commit that was checked is kept for one that doesn't meet the criteria too: the user may take it all the same.
       host.db.query(`
         UPDATE mod_contract_attempts
-        SET verification_status = 'passed', verified_head_sha = ?, failure_reason = NULL,
+        SET verification_status = ?, verified_head_sha = ?, failure_reason = ?, criteria_check = ?, criteria_error = ?,
             diff_stat = COALESCE(?, diff_stat), unified_diff = COALESCE(?, unified_diff)
         WHERE id = ?
-      `).run(headSha ?? null, diff?.diffStat ?? null, diff?.unifiedDiff ?? null, attempt.id);
-      settleContract(host.db, attempt.contractId, 'passed');
+      `).run(
+        verdict?.against === undefined ? 'passed' : 'failed',
+        headSha ?? null,
+        verdict?.against ?? null,
+        contract.criteria.length === 0 ? 'met' : verdict ? CHECK_AFTER[verdict.checkResult] : null,
+        error ?? null,
+        diff?.diffStat ?? null,
+        diff?.unifiedDiff ?? null,
+        attempt.id,
+      );
+      if (verdict && deliverable) host.keepVerdict(contract, attempt.id, verdict, deliverable);
+      settleContract(host.db, attempt.contractId, verdict?.against === undefined ? 'passed' : 'failed');
       host.bumpAttemptEpoch(attempt.id);
       return true;
     }).immediate();
     if (!isWritten) return null;
-    if (wrong === undefined) return host.getAttempt(attempt.id);
+    if (wrong === undefined) {
+      verdict?.note(useOf(verdict));
+      const checked = host.getAttempt(attempt.id);
+      host.tellRefused(checked);
+      if (error !== undefined && attempt.sessionId !== undefined) host.tell(attempt.sessionId, `The result of this attempt was not judged by the criteria: ${error}`);
+      return checked;
+    }
     return host.failAttemptAndConsumeFixRound(
       attempt.contractId,
       attempt.id,
@@ -333,46 +381,29 @@ export async function onPostTurnImpl(host: ContractVerificationHost, input: Cont
       failureReason: input.status === 'failed' ? ENDED_WITH_ERROR : STOPPED_EARLY,
       summary,
       answer: input.content,
-      isStopped: input.status === 'cancelled',
+      // The user stopped it.
+      usesNoRound: input.status === 'cancelled',
     });
   }
   const projectPath = host.resolveProjectPath ? host.resolveProjectPath(contract.projectId) : input.projectPath;
   return checkAttempt(host, attempt, contract, { summary, answer: input.content }, projectPath);
 }
 
+/** Why an attempt can't be taken, as far as its last check says. */
+function whyNotTaken({ status, fixRounds, maxFixRounds, expectedArtifacts }: WorkContractRecord, attempt: ContractAttemptRecord): string | undefined {
+  if (isSound(attempt)) return undefined;
+  if (isFixRoundBudgetExhausted(status, fixRounds, maxFixRounds)) return noRoundLeft(fixRounds, maxFixRounds);
+  if (hasFailed(attempt)) return 'This attempt failed its check, so it can\'t be taken.';
+  const isChecked = expectedArtifacts.length > 0 || attempt.worktreePath !== undefined || attempt.branchName !== undefined;
+  return isChecked ? 'This attempt hasn\'t passed its check yet, so it can\'t be taken.' : undefined;
+}
+
 /** Marks an attempt as the one that was taken and its contract as completed. False when it can't be taken any more. */
 function completeWith(host: ContractVerificationHost, contractId: string, attemptId: string, decisionId?: string): boolean {
   return host.db.transaction(() => {
-    const contractRow = host.db.query<{
-      status: string;
-      fix_rounds: number | null;
-      max_fix_rounds: number | null;
-      expected_artifacts_json: string | null;
-    }, [string]>(
-      'SELECT status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
-    ).get(contractId);
-    if (!contractRow || isTerminalContractStatus(contractRow.status)) return false;
-    const target = host.db.query<{
-      id: string;
-      verification_status: string | null;
-      worktree_path: string | null;
-      branch_name: string | null;
-    }, [string, string]>(
-      'SELECT id, verification_status, worktree_path, branch_name FROM mod_contract_attempts WHERE id = ? AND contract_id = ?',
-    ).get(attemptId, contractId);
-    if (!target) return false;
-    if (target.verification_status === 'failed') return false;
-    if (
-      target.verification_status !== 'passed'
-      && isFixRoundBudgetExhausted(contractRow.status, contractRow.fix_rounds, contractRow.max_fix_rounds)
-    ) return false;
-    const parsedExpected = safeParseJson<unknown>(contractRow.expected_artifacts_json, []);
-    const expectedArtifacts = Array.isArray(parsedExpected)
-      ? parsedExpected.filter((x): x is string => typeof x === 'string')
-      : [];
-    const requiresVerification =
-      expectedArtifacts.length > 0 || Boolean(target.worktree_path) || Boolean(target.branch_name);
-    if (requiresVerification && target.verification_status !== 'passed') return false;
+    const contract = host.getContract(contractId);
+    const target = host.getAttempt(attemptId);
+    if (!contract || isTerminalContractStatus(contract.status) || target?.contractId !== contractId || whyNotTaken(contract, target) !== undefined) return false;
     host.db.query('UPDATE mod_contract_attempts SET winner = 0 WHERE contract_id = ?').run(contractId);
     host.db.query('UPDATE mod_contract_attempts SET winner = 1, decision_id = COALESCE(?, decision_id) WHERE id = ?')
       .run(decisionId ?? null, attemptId);
@@ -407,17 +438,10 @@ export async function pickWinnerWithMergeImpl(
     if (contract.status === 'completed') return refused(COMPLETED);
     const target = host.getAttempt(attemptId);
     if (target?.contractId !== contractId) return refused('This attempt is not there any more.');
-    if (
-      target.verificationStatus !== 'passed'
-      && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds)
-    ) return refused(noRoundLeft(contract.fixRounds, contract.maxFixRounds));
-    if (target.verificationStatus === 'failed') return refused('This attempt failed its check, so it can\'t be taken.');
+    const whyNot = whyNotTaken(contract, target);
+    if (whyNot !== undefined) return refused(whyNot);
     const hasWorktreeMeta = Boolean(target.worktreePath) || Boolean(target.branchName);
     if (hasWorktreeMeta && (!target.worktreePath || !target.branchName)) return refused(notTaken(BRANCH_NOT_KNOWN));
-    const requiresVerification = contract.expectedArtifacts.length > 0 || hasWorktreeMeta;
-    if (requiresVerification && target.verificationStatus !== 'passed') {
-      return refused('This attempt hasn\'t passed its check yet, so it can\'t be taken.');
-    }
 
     // Always validate any caller-supplied projectPath against the contract's authoritative registered project root
     const projectPath = host.resolveAuthoritativeProjectPath(contract.projectId, opts?.projectPath);
@@ -438,7 +462,7 @@ export async function pickWinnerWithMergeImpl(
       const freshTarget = host.getAttempt(attemptId);
       if (
         !freshTarget
-        || freshTarget.verificationStatus !== 'passed'
+        || !isSound(freshTarget)
         || freshTarget.worktreePath !== target.worktreePath
         || freshTarget.branchName !== target.branchName
         || freshTarget.verifiedHeadSha !== target.verifiedHeadSha

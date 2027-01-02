@@ -1,5 +1,4 @@
 import type { Database } from 'bun:sqlite';
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, ledSoOnly, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -197,6 +196,7 @@ export function createContractsModule(
           cleanup();
         }
       };
+      activeEngine.judge = judge;
       options?.onReady?.(activeEngine);
       if (options?.attemptSessions) {
         void pickUpAttempts(activeEngine, options.attemptSessions, () => !disposed && gen === generation).catch(() => {});
@@ -573,21 +573,11 @@ export function createContractsModule(
             return discard('stale-attempt', new Error(ATTEMPT_CHANGED_WHILE_JUDGED));
           }
           const { checkResult, decisionIds, readings, leftOut } = verdict;
-          const satisfied = checkResult === 'pass';
-          verdict.note(satisfied ? 'accepted' : 'needs-review');
-          if (checkResult !== 'escalate') eng.updateCriteriaStatuses(contractId, satisfied ? 'met' : 'unmet');
-          const judged = { attemptId, ...(leftOut > 0 ? { leftOut } : {}) };
-          eng.recordCheck({
-            contractId,
-            scope: 'deliverable',
-            targetId: contractId,
-            result: checkResult,
-            policy,
-            decisionIds,
-            evidenceDigest: createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16),
-            receipt: { stakes, satisfied, checkResult, ...judged },
-          });
-          return { evaluatedBy: 'system-one', stakes, policy, satisfied, checkResult, decisionIds, readings, ...judged };
+          eng.keepAskedVerdict(now, attemptId, verdict, deliverable);
+          return {
+            evaluatedBy: 'system-one', stakes, policy, satisfied: checkResult === 'pass', checkResult, decisionIds, readings, attemptId,
+            ...(leftOut > 0 ? { leftOut } : {}),
+          };
         },
       });
       ctx.registerTool?.({

@@ -1,8 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { AlertTriangle, Award, FileDiff, FileText, MessageSquare, Scale } from 'lucide-react';
 import {
-  comparableText, comparedLine, computeLineDiff, judgedWork, judgeLine, nameOfProgram, takeAttempt, whyNotTaken,
-  type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
+  aboutTaking, attemptMark, attemptState, comparableText, comparedLine, computeLineDiff, criteriaNotChecked, judgedWork, judgeLine, nameOfProgram, takeAttempt, whyNotTaken,
+  type ContractAttemptState, type ContractCriterion, type GoodVibesClient, type JudgeVerdict,
 } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { usePlaceState } from '../lib/page-state.ts';
@@ -14,26 +14,6 @@ import { AttemptTotal } from './ConversationTotal.tsx';
 import { DiffLine, DiffRows } from './DiffRows.tsx';
 import { LoadMore } from './LoadMore.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-
-export interface ContractAttemptView {
-  readonly id: string;
-  readonly contractId: string;
-  readonly label: string;
-  readonly driverId: string;
-  readonly model?: string | undefined;
-  readonly sessionId?: string | undefined;
-  readonly summary: string;
-  readonly answer?: string | undefined;
-  readonly diffStat?: string | undefined;
-  readonly unifiedDiff?: string | undefined;
-  readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
-  readonly isPaused?: boolean | undefined;
-  readonly decisionId?: string | undefined;
-  readonly score?: number | undefined;
-  readonly winner: boolean;
-  readonly status?: 'running' | 'completed' | 'failed' | 'cancelled' | undefined;
-  readonly failureReason?: string | undefined;
-}
 
 /** The files an attempt changed. They are read and drawn again only when they are other ones, not with every other change on the page. */
 const AttemptChanges = memo(function AttemptChanges({ attemptId, changes, isOpen, onOpen }: {
@@ -97,23 +77,9 @@ const ComparedAttempts = memo(function ComparedAttempts({ left, right, leftLabel
   );
 });
 
-export function getAttemptEffectiveStatus(
-  att: ContractAttemptView,
-): 'pending' | 'running' | 'passed' | 'completed' | 'failed' | 'cancelled' | undefined {
-  return att.verificationStatus ?? att.status;
-}
+const MARK_COLORS = { good: 'gv-pill-ok', bad: 'gv-pill-danger' } as const;
 
-export function isAttemptFailed(att: ContractAttemptView): boolean {
-  const status = getAttemptEffectiveStatus(att);
-  return status === 'failed' || status === 'cancelled';
-}
-
-export function isAttemptPassed(att: ContractAttemptView): boolean {
-  const status = getAttemptEffectiveStatus(att);
-  return status === 'passed' || status === 'completed';
-}
-
-export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[], currentId: string): string {
+export function resolveInitialWinnerId(attempts: readonly ContractAttemptState[], currentId: string): string {
   if (currentId && attempts.some((a) => a.id === currentId)) return currentId;
   return attempts.find((a) => a.winner)?.id ?? attempts[0]?.id ?? '';
 }
@@ -125,7 +91,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
   /** How far the contract is. */
   readonly status?: string | undefined;
   readonly criteria?: readonly ContractCriterion[] | undefined;
-  readonly attempts: readonly ContractAttemptView[];
+  readonly attempts: readonly ContractAttemptState[];
   /** All chats there are: that of an attempt can have been deleted. */
   readonly chats: ReadonlyArray<{ readonly id: string }>;
   readonly onOpenChat: (sessionId: string) => void;
@@ -140,7 +106,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
   const [expandedDiffId, setExpandedDiffId] = usePlaceState<string | null>(`attempts.changes ${contractId}`, null);
   /** The attempt whose text is shown whole, not only its start. */
   const [wholeId, setWholeId] = usePlaceState<string | null>(`attempts.whole ${contractId}`, null);
-  const [confirmPick, setConfirmPick] = useState<ContractAttemptView | null>(null);
+  const [confirmPick, setConfirmPick] = useState<ContractAttemptState | null>(null);
   const [promoting, setPromoting] = useState(false);
   const promotingRef = useRef(false);
   const promoteGenRef = useRef(0);
@@ -173,7 +139,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
     setRightId('');
   }, [client, contractId]);
 
-  const whyNotOf = (att: ContractAttemptView): string | undefined => whyNotTaken({ ...att, hasFailed: isAttemptFailed(att) }, attempts, status);
+  const whyNotOf = (att: ContractAttemptState): string | undefined => whyNotTaken(att, attempts, status);
 
   // The question closes when its attempt can't be taken any more
   useEffect(() => {
@@ -193,7 +159,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
     return given && given.work === judgedWork(att, criteria) ? [[att.id, given] as const] : [];
   })), [attempts, verdicts, criteria]);
 
-  const askJudge = async (att: ContractAttemptView): Promise<void> => {
+  const askJudge = async (att: ContractAttemptState): Promise<void> => {
     const reqClient = client;
     const reqContractId = contractId;
     if (!reqClient || judgingIds.has(att.id)) return;
@@ -241,9 +207,10 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
         {attempts.map((att) => {
           const isSelected = att.id === chosenAttempt.id;
           const verdict = shownVerdicts.get(att.id);
-          const effectiveStatus = getAttemptEffectiveStatus(att);
-          const isFailed = isAttemptFailed(att);
-          const isPassed = isAttemptPassed(att);
+          // The winner has its own mark beside it.
+          const state = attemptState({ ...att, winner: false });
+          const mark = attemptMark(att);
+          const notChecked = criteriaNotChecked(att);
           const chatId = att.sessionId !== undefined && chatIds.has(att.sessionId) ? att.sessionId : undefined;
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
@@ -259,19 +226,19 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
                 </label>
                 <div className="gv-row-wrap">
                   <span className="gv-pill">{nameOfProgram(att.driverId)}</span>
-                  {effectiveStatus && (
-                    <span className={`gv-pill ${isFailed ? 'gv-pill-danger' : isPassed ? 'gv-pill-ok' : ''}`}>
-                      {isFailed && <AlertTriangle size={10} />} {att.isPaused ? 'paused' : effectiveStatus}
+                  {state && (
+                    <span className={`gv-pill ${mark ? MARK_COLORS[mark] : ''}`}>
+                      {mark === 'bad' && <AlertTriangle size={10} />} {state}
                     </span>
                   )}
-                  {att.score !== undefined && <span className="gv-pill gv-pill-ok">{att.score}</span>}
                   {att.winner && <span className="gv-pill gv-pill-ok"><Award size={11} /> Winner</span>}
                 </div>
               </div>
               <div className="gv-row-wrap gv-muted" style={{ fontSize: 11 }}>
                 {att.model && <span>{att.model}</span>}
-                <AttemptTotal client={client} sessionId={att.sessionId} state={att.isPaused ? 'paused' : effectiveStatus ?? ''} />
+                <AttemptTotal client={client} sessionId={att.sessionId} state={state} />
               </div>
+              {notChecked !== undefined && <div className="gv-text-danger" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{notChecked}</div>}
               {att.failureReason && (
                 <div
                   className="gv-text-danger"
@@ -290,7 +257,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
                   aria-expanded={wholeId === att.id}
                   onClick={() => setWholeId((prev) => (prev === att.id ? null : att.id))}
                 >
-                  <FileText size={12} /> {wholeId === att.id ? 'Show Less' : isFailed ? 'Show Whole Failure' : 'Show Whole Answer'}
+                  <FileText size={12} /> {wholeId === att.id ? 'Show Less' : att.verificationStatus === 'failed' ? 'Show Whole Failure' : 'Show Whole Answer'}
                 </button>
               )}
               {att.unifiedDiff && (
@@ -372,7 +339,7 @@ export const AttemptComparison = memo(function AttemptComparison(props: {
       <ConfirmDialog
         open={confirmPick !== null}
         title="Take This Attempt?"
-        message={`The changes of "${confirmPick?.label ?? ''}" (${nameOfProgram(confirmPick?.driverId ?? '')}) go into your project, and the contract is finished.`}
+        message={confirmPick ? aboutTaking(confirmPick) : ''}
         confirmLabel="Take It"
         onCancel={() => setConfirmPick(null)}
         onConfirm={async () => {

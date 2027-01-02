@@ -46,7 +46,6 @@ export const MERGED_NOT_COMPLETED = 'The work of this attempt is in the project 
 
 export const CHAT_OF_OTHER_PROJECT = 'That chat is in another project than the contract.';
 export const CHAT_HAS_ATTEMPT = 'That chat works on another attempt already.';
-export const PASSED_NEEDS_CHECK = 'An attempt with a worktree or expected files passes only when they are checked. It can\'t be entered as passed.';
 export const PROJECT_GONE = 'The project of this contract is not in GoodVibes any more.';
 export const OTHER_FOLDER = 'That folder is not the one this contract works in.';
 

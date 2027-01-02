@@ -759,7 +759,7 @@ export function populateOptInCatalog(deps: {
       live.contractsEngine = eng;
       if (!eng) return;
       eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
-      eng.onRefused = ({ sessionId, note }) => {
+      eng.onNote = (sessionId, note) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },

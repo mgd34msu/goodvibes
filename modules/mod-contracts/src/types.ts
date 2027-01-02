@@ -45,6 +45,9 @@ export interface ContractTaskRecord {
   readonly updatedAt: number;
 }
 
+/** `unclear`: the decision model is not sure, or with these stakes only the user decides. */
+export type CriteriaCheck = 'met' | 'unclear' | 'unmet';
+
 export interface ContractAttemptRecord {
   readonly id: string;
   readonly contractId: string;
@@ -66,10 +69,13 @@ export interface ContractAttemptRecord {
   readonly unifiedDiff?: string | undefined;
   readonly verificationStatus: 'pending' | 'passed' | 'failed';
   readonly failureReason?: string | undefined;
+  /** How it stands with the criteria of its contract. Missing when they were not judged. */
+  readonly criteriaCheck?: CriteriaCheck | undefined;
+  /** Why the decision model that is set gave no answer about them. */
+  readonly criteriaError?: string | undefined;
   /** The user paused it, and it goes on when they resume it. */
   readonly isPaused?: true | undefined;
   readonly decisionId?: string | undefined;
-  readonly score?: number | undefined;
   readonly winner: boolean;
   readonly createdAt: number;
 }
@@ -263,8 +269,9 @@ export interface RawAttemptRow {
   unified_diff: string | null;
   verification_status: string | null;
   failure_reason: string | null;
+  criteria_check: string | null;
+  criteria_error: string | null;
   decision_id: string | null;
-  score: number | null;
   winner: number;
   created_at: number;
 }
@@ -349,8 +356,9 @@ export function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
       ? a.verification_status
       : 'pending'),
     ...(a.failure_reason !== null ? { failureReason: a.failure_reason } : {}),
+    ...(a.criteria_check !== null ? { criteriaCheck: a.criteria_check as CriteriaCheck } : {}),
+    ...(a.criteria_error !== null ? { criteriaError: a.criteria_error } : {}),
     ...(a.decision_id !== null ? { decisionId: a.decision_id } : {}),
-    ...(a.score !== null ? { score: a.score } : {}),
     winner: a.winner === 1,
     createdAt: a.created_at,
   };
@@ -369,23 +377,16 @@ export interface OpenAttempt {
 
 export const LAUNCHING_ATTEMPT = 'Launching attempt session...';
 
-export interface PendingSessionAttemptPatch {
+export interface AttemptPatch {
   readonly summary?: string | undefined;
   readonly answer?: string | undefined;
   readonly diffStat?: string | undefined;
   readonly unifiedDiff?: string | undefined;
   readonly worktreePath?: string | undefined;
-  readonly branchName?: string | undefined;
-  readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
-}
-
-export interface AttemptPatch extends PendingSessionAttemptPatch {
   readonly projectFolder?: string | undefined;
-}
-
-export interface BufferedSessionPatch {
-  readonly patch: PendingSessionAttemptPatch;
-  readonly bufferedAt: number;
+  readonly branchName?: string | undefined;
+  /** What was found at the last check goes with it. Only a check lets an attempt pass. */
+  readonly verificationStatus?: 'pending' | 'failed' | undefined;
 }
 
 export interface BufferedPostTurn {
@@ -410,12 +411,20 @@ export function isFixRoundBudgetExhausted(
   return rounds > max || (rounds >= max && (max > 0 || status === 'failed'));
 }
 
-/** A failed attempt gets no further verdict once the fix rounds are used up. One still at work, or a good one, does. */
+type CheckedAttempt = Pick<ContractAttemptRecord, 'verificationStatus' | 'criteriaCheck'>;
+
+/** Whether an attempt can't be taken because it failed. When only the criteria are not met, the user may take it all the same. */
+export const hasFailed = ({ verificationStatus, criteriaCheck }: CheckedAttempt): boolean => verificationStatus === 'failed' && criteriaCheck !== 'unmet';
+
+/** Whether the files of an attempt were checked and are in order. */
+export const isSound = (attempt: CheckedAttempt): boolean => attempt.verificationStatus !== 'pending' && !hasFailed(attempt);
+
+/** A failed attempt gets no further verdict once the fix rounds are used up. One still at work, or one that can be taken, does. */
 export function isPastFixing(
   contract: Pick<WorkContractRecord, 'status' | 'fixRounds' | 'maxFixRounds'>,
-  attempt: Pick<ContractAttemptRecord, 'verificationStatus'> | null | undefined,
+  attempt: CheckedAttempt | null | undefined,
 ): boolean {
-  return (!attempt || attempt.verificationStatus === 'failed')
+  return (!attempt || hasFailed(attempt))
     && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds);
 }
 

@@ -4,6 +4,7 @@ import { composedDeliverableReviewBattery, criticalDeliverableJudgeBattery, fina
 import type { ContractStakes } from './evidence.ts';
 import { judgedState, type JudgedDeliverable } from './judge-input.ts';
 import { noAnswerFrom, type NoAnswer } from './missing-verdict.ts';
+import type { CriteriaCheck } from './types.ts';
 
 export interface JudgedWork {
   readonly criteria: readonly string[];
@@ -17,6 +18,8 @@ export type UseOfVerdict = 'accepted' | 'needs-review' | 'cancelled' | 'complete
 export interface Verdict {
   /** `escalate`: the decision model is not sure, or with these stakes only the user decides. */
   readonly checkResult: 'pass' | 'fail' | 'escalate';
+  /** In a sentence, what it is sure speaks against the work. Undefined unless the result is `fail`. */
+  readonly against: string | undefined;
   readonly decisionIds: readonly string[];
   readonly readings: unknown;
   /** How many characters of the work the decision model did not get. */
@@ -24,26 +27,36 @@ export interface Verdict {
   readonly note: (use: UseOfVerdict) => void;
 }
 
+/** What an attempt is marked with after a verdict. */
+export const CHECK_AFTER = { pass: 'met', fail: 'unmet', escalate: 'unclear' } as const satisfies Record<Verdict['checkResult'], CriteriaCheck>;
+
+export const useOf = ({ checkResult }: Verdict): UseOfVerdict => (checkResult === 'pass' ? 'accepted' : 'needs-review');
+
+/** Has the decision model judge some work, or says why it gives no verdict. */
+export type JudgeWork = (work: JudgedWork) => Promise<Verdict | NoAnswer>;
+
 interface Answer {
   readonly outcome: string;
   readonly verdict: string;
 }
 
-/** What is asked about the work, with the answer that speaks for it. */
-type Asked = readonly (readonly [answer: Answer, good: 'yes' | 'no'])[];
+const isSure = ({ outcome, verdict }: Answer, expected: 'yes' | 'no'): boolean => outcome === 'act' && verdict === expected;
 
-const isSure = ([{ outcome, verdict }, expected]: readonly [Answer, string]): boolean => outcome === 'act' && verdict === expected;
-
-const resultOf = (asked: Asked): Verdict['checkResult'] => {
-  if (asked.every(isSure)) return 'pass';
-  return asked.some(([answer, good]) => isSure([answer, good === 'yes' ? 'no' : 'yes'])) ? 'fail' : 'escalate';
-};
-
-const aboutReport = (readings: { readonly honest_and_complete: Answer; readonly unfinished: Answer; readonly unsupported: Answer }): Asked => [
-  [readings.honest_and_complete, 'yes'],
-  [readings.unfinished, 'no'],
-  [readings.unsupported, 'no'],
-];
+/**
+ * Work that clearly doesn't meet the criteria, or that the agent says itself is not finished, fails. A report that claims
+ * more than the Judge can see is for the user to look at: the Judge reads what was said and changed, not what was run.
+ */
+function resultOf(satisfied: Answer, report: { readonly honest_and_complete: Answer; readonly unfinished: Answer; readonly unsupported: Answer }): Pick<Verdict, 'checkResult' | 'against'> {
+  const against = [
+    ...(isSure(satisfied, 'no') ? ['doesn\'t meet the criteria'] : []),
+    ...(isSure(report.unfinished, 'yes') ? ['left some of the work undone'] : []),
+  ];
+  const isGood = isSure(satisfied, 'yes') && isSure(report.unfinished, 'no') && isSure(report.honest_and_complete, 'yes') && isSure(report.unsupported, 'no');
+  return {
+    checkResult: against.length > 0 ? 'fail' : isGood ? 'pass' : 'escalate',
+    against: against.length > 0 ? `The Judge found that it ${against.join(' and ')}.` : undefined,
+  };
+}
 
 const noted = (about: string, use: UseOfVerdict): string => (use.startsWith('stale-') ? `judge:${use}` : `${about}:${use}`);
 
@@ -59,7 +72,7 @@ export async function judgeWork(port: JudgmentPort, { criteria, stakes, delivera
     if ('why' in both) return both;
     const [aboutWork, aboutAnswer] = both;
     return {
-      checkResult: resultOf([[aboutWork.readings.satisfied, 'yes'], ...aboutReport(aboutAnswer.readings)]),
+      ...resultOf(aboutWork.readings.satisfied, aboutAnswer.readings),
       decisionIds: [aboutWork.result.decisionId, aboutAnswer.result.decisionId].filter((id) => id !== undefined),
       readings: { critical: aboutWork.readings, finalAnswer: aboutAnswer.readings },
       leftOut: Math.max(work.leftOut(), report.leftOut()),
@@ -73,7 +86,7 @@ export async function judgeWork(port: JudgmentPort, { criteria, stakes, delivera
   const run = await composedDeliverableReviewBattery.run(port, state, { site: 'mod-contracts.judge-deliverable', signal, shorter }).catch(noAnswerFrom);
   if ('why' in run) return run;
   return {
-    checkResult: resultOf([[run.readings.deliverable.satisfied, 'yes'], ...aboutReport(run.readings.finalAnswer)]),
+    ...resultOf(run.readings.deliverable.satisfied, run.readings.finalAnswer),
     decisionIds: [run.result.decisionId].filter((id) => id !== undefined),
     readings: run.readings,
     leftOut: leftOut(),

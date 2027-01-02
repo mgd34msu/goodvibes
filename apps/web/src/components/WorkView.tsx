@@ -3,7 +3,7 @@ import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalKind, approvedText, askerElsewhere, CANDIDATE_COUNTS, CANDIDATE_DRIVERS,
   contractCandidates, fleetNodeStatus, isContractOver, isRefused, listedChats, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, TASK_NOT_CHANGED,
-  type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
+  type ChangeableContract, type ClientRuntimeState, type ContractAttemptState, type ContractChange as ContractChangeInput, type ContractTask, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import { listedAgents } from '@goodvibes/client-runtime/agent-list';
@@ -35,7 +35,7 @@ import {
 import { ApprovalAnswers } from './ApprovalAnswers.tsx';
 import { ApprovalCardText } from './ApprovalCardText.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
-import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
+import { AttemptComparison } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
 import { ContractTasks, type TaskChange } from './ContractTasks.tsx';
@@ -59,7 +59,9 @@ interface ContractRow extends ChangeableContract {
   readonly updatedAt: number;
 }
 
-type AttemptRow = ContractAttemptView;
+interface AttemptRow extends ContractAttemptState {
+  readonly contractId: string;
+}
 
 const SUB_TABS: readonly WorkSubTab[] = ['contracts', 'automation', 'approvals', 'fleet', 'usage', 'plugins'];
 const SUB_TAB_CALLS: PageCalls<WorkSubTab> = {

@@ -127,6 +127,14 @@ const MOD_CONTRACTS_V7_PAGES_DDL = `
 /** Whether the decision model failed to check the text of a card. */
 const MOD_CONTRACTS_V8_UNCHECKED_DDL = 'ALTER TABLE mod_kanban_cards ADD COLUMN unchecked INTEGER NOT NULL DEFAULT 0;';
 
+/** How an attempt stands with the criteria. Before this, one counted as passed without a look at them. */
+const MOD_CONTRACTS_V9_CRITERIA_SQL = `
+  ALTER TABLE mod_contract_attempts ADD COLUMN criteria_check TEXT;
+  ALTER TABLE mod_contract_attempts ADD COLUMN criteria_error TEXT;
+  UPDATE mod_contract_attempts SET criteria_check = 'met'
+  WHERE verification_status = 'passed' AND contract_id IN (SELECT id FROM mod_contracts WHERE criteria_json = '[]');
+`;
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -247,6 +255,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V8_UNCHECKED_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V8_UNCHECKED_DDL);
+    },
+  },
+  {
+    version: 9,
+    name: 'mod_contracts_v9_criteria',
+    checksumSource: MOD_CONTRACTS_V9_CRITERIA_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_CONTRACTS_V9_CRITERIA_SQL);
     },
   },
 ];

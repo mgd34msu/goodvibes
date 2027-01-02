@@ -1,6 +1,7 @@
 /** A work contract in a screen: its attempts, running it, its criteria as they are typed, and what the service is sent for them. */
 import type { DriverId } from '@goodvibes/contracts';
 import type { GoodVibesClient } from './client.ts';
+import { nameOfProgram } from './program-state.ts';
 
 export interface ContractCriterion {
   readonly id: string;
@@ -32,15 +33,33 @@ export interface ContractAttemptState {
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
   /** Why its result was refused. */
   readonly failureReason?: string | undefined;
+  /** What the Judge says about the criteria of the contract. Missing when they were not checked. */
+  readonly criteriaCheck?: 'met' | 'unclear' | 'unmet' | undefined;
+  /** Why the decision model that is set gave no answer about them. */
+  readonly criteriaError?: string | undefined;
   readonly isPaused?: boolean | undefined;
-  readonly score?: number | undefined;
   readonly winner: boolean;
 }
 
-/** How far an attempt is, in a word. */
-export function attemptState({ winner, isPaused, verificationStatus }: ContractAttemptState): string {
-  return winner ? 'winner' : isPaused ? 'paused' : verificationStatus ?? '';
+const ENDED = { met: 'passed', unclear: 'ended, look at it yourself', unmet: 'ended, criteria not met' } as const;
+
+/** How far an attempt is, in a few words. */
+export function attemptState({ winner, isPaused, verificationStatus, criteriaCheck }: Pick<ContractAttemptState, 'winner' | 'isPaused' | 'verificationStatus' | 'criteriaCheck'>): string {
+  if (winner) return 'winner';
+  if (isPaused) return 'paused';
+  if (verificationStatus !== 'passed') return verificationStatus ?? '';
+  return criteriaCheck ? ENDED[criteriaCheck] : 'ended, criteria not checked';
 }
+
+/** Whether what was found speaks for an attempt or against it. Undefined when neither does. */
+export function attemptMark({ verificationStatus, criteriaCheck }: Pick<ContractAttemptState, 'verificationStatus' | 'criteriaCheck'>): 'good' | 'bad' | undefined {
+  if (verificationStatus === 'failed' || criteriaCheck === 'unmet') return 'bad';
+  return verificationStatus === 'passed' && criteriaCheck === 'met' ? 'good' : undefined;
+}
+
+/** What stands under an attempt whose criteria a decision model should have checked. */
+export const criteriaNotChecked = ({ criteriaError }: Pick<ContractAttemptState, 'criteriaError'>): string | undefined =>
+  (criteriaError === undefined ? undefined : `The criteria were not checked: ${criteriaError}`);
 
 /** What two attempts are compared by: what they changed or, where that is nothing, what they said. */
 export const comparableText = ({ unifiedDiff, answer, summary }: Pick<ContractAttemptState, 'unifiedDiff' | 'answer' | 'summary'>): string =>
@@ -66,18 +85,19 @@ export interface JudgeVerdict {
 /** What the Judge says about an attempt. */
 export function judgeLine(label: string, { evaluatedBy, satisfied, checkResult, reason, leftOut }: JudgeVerdict): string {
   if (evaluatedBy !== 'system-one') return reason ?? 'No decision model is set up, so look at this one yourself.';
-  const left = leftOut === undefined ? '' : ` The answer is too long for the decision model: it read the beginning and the end, without ${leftOut.toLocaleString()} characters between them.`;
+  const left = leftOut === undefined ? '' : ` Its answer and its changes are too long for the decision model: it read the beginning and the end, without ${leftOut.toLocaleString()} characters between them.`;
   return `${label} ${satisfied ? 'does what the contract asks' : checkResult === 'fail' ? 'does not do what the contract asks' : 'needs a look from you'}.${left}`;
 }
 
-/** What a verdict is about: how the attempt ended, and the criteria. Once one of them is another, the verdict no longer counts. */
+/** What a verdict is about: how the attempt ended, unless a verdict said that, and the criteria. Once one of them is another, the verdict no longer counts. */
 export const judgedWork = (
-  { answer, summary, failureReason }: Pick<ContractAttemptState, 'answer' | 'summary' | 'failureReason'>, criteria: readonly ContractCriterion[] = [],
-): string => JSON.stringify([answer, summary, failureReason, criteria.map(({ text }) => text)]);
+  { answer, summary, failureReason, criteriaCheck, unifiedDiff }: Pick<ContractAttemptState, 'answer' | 'summary' | 'failureReason' | 'criteriaCheck' | 'unifiedDiff'>,
+  criteria: readonly ContractCriterion[] = [],
+): string => JSON.stringify([answer, summary, unifiedDiff, criteriaCheck === 'unmet' ? undefined : failureReason, criteria.map(({ text }) => text)]);
 
 /** Why an attempt can't be taken, or can't any more. Undefined when it can. `status` is that of the contract. */
 export function whyNotTaken(
-  attempt: { readonly id: string; readonly winner: boolean; readonly hasFailed: boolean },
+  attempt: Pick<ContractAttemptState, 'winner' | 'verificationStatus' | 'criteriaCheck'>,
   attempts: readonly { readonly id: string; readonly label: string; readonly winner: boolean }[],
   status: string | undefined,
 ): string | undefined {
@@ -86,7 +106,14 @@ export function whyNotTaken(
   if (taken) return `${taken.label} is taken already, and the contract is finished.`;
   if (status === 'cancelled') return 'The contract is cancelled.';
   if (status === 'completed') return 'The contract is finished already.';
-  return attempt.hasFailed ? 'It failed, so it can\'t be taken.' : undefined;
+  // When it only doesn't meet the criteria, that is for the user to decide.
+  return attempt.verificationStatus === 'failed' && attempt.criteriaCheck !== 'unmet' ? 'It failed, so it can\'t be taken.' : undefined;
+}
+
+/** What is asked before an attempt is taken. */
+export function aboutTaking({ label, driverId, criteriaCheck }: Pick<ContractAttemptState, 'label' | 'driverId' | 'criteriaCheck'>): string {
+  const judged = criteriaCheck === 'unmet' ? 'The Judge says that it doesn\'t do what the contract asks. ' : '';
+  return `${judged}The changes of "${label}" (${nameOfProgram(driverId)}) go into your project, and the contract is finished.`;
 }
 
 const CONFLICTS_NAMED = 5;

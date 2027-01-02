@@ -1,9 +1,12 @@
 /** One attempt of a work contract in the terminal app: all it said, why its result was refused, what it changed, and the same things to do with it as in the web app. */
 import {
+  aboutTaking,
+  attemptMark,
   attemptState,
   comparableText,
   comparedLine,
   computeLineDiff,
+  criteriaNotChecked,
   judgedWork,
   judgeLine,
   nameOfProgram,
@@ -118,7 +121,8 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
   }
 
   private attemptView(attempt: ContractAttemptState): View {
-    const { label, driverId, model, score, sessionId, verificationStatus } = attempt;
+    const { label, driverId, model, sessionId, verificationStatus } = attempt;
+    const notChecked = criteriaNotChecked(attempt);
     const used = this.from.used.get(sessionId ?? '')?.text;
     const { files, untracked } = changesOf(attempt);
     const count = files.length + untracked.length;
@@ -129,7 +133,8 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
     return {
       title: label,
       lines: [
-        { text: [nameOfProgram(driverId), model, attemptState(attempt), score === undefined ? undefined : `score ${score}`, used].filter(Boolean).join(' · '), isWarning: verificationStatus === 'failed' },
+        { text: [nameOfProgram(driverId), model, attemptState(attempt), used].filter(Boolean).join(' · '), isWarning: attemptMark(attempt) === 'bad' },
+        ...(notChecked === undefined ? [] : [{ text: notChecked, isWarning: true }]),
         ...(verdict ? [{ text: judgeLine(label, verdict), isWarning: !verdict.satisfied }] : []),
         ...(written.text ? [] : [{ text: verificationStatus === 'pending' ? 'It has said nothing yet.' : 'It has said nothing.' }]),
       ],
@@ -151,17 +156,16 @@ export class AttemptScreen extends PagesScreen<AttemptPage> {
 
   private whyNotTaken(attempt: ContractAttemptState): string | undefined {
     const { attempts, contract } = this.from;
-    return whyNotTaken({ ...attempt, hasFailed: attempt.verificationStatus === 'failed' }, attempts, contract?.status);
+    return whyNotTaken(attempt, attempts, contract?.status);
   }
 
   private takeView(attempt: ContractAttemptState): View {
-    const { label, driverId } = attempt;
-    const title = `Take ${label}?`;
+    const title = `Take ${attempt.label}?`;
     const why = this.whyNotTaken(attempt);
     if (why) return { title, lines: [{ text: why }], rows: [] };
     return {
       title,
-      lines: [{ text: `The changes of "${label}" (${nameOfProgram(driverId)}) go into your project, and the contract is finished.` }],
+      lines: [{ text: aboutTaking(attempt) }],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         { id: 'take', label: 'Take It', decides: true, run: () => this.take(attempt) },

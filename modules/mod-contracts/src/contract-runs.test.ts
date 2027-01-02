@@ -57,8 +57,7 @@ test('a contract that is over stays as it is', async () => {
   for (const status of ['draft', 'running', 'verifying', 'completed', 'failed', 'cancelled'] as const) expect(engine.updateStatus(id, status)).toBe(false);
   expect(engine.updateCriteriaStatuses(id, 'met')).toBe(false);
   expect(engine.updateTask({ taskId: task.id, status: 'completed' })).toBe(false);
-  expect(engine.updateAttempt(attempt.id, { summary: 'Late', verificationStatus: 'passed' })).toBe(false);
-  expect(engine.updateAttemptBySession('session-1', { summary: 'Late' })).toBe(false);
+  expect(engine.updateAttempt(attempt.id, { summary: 'Late', verificationStatus: 'failed' })).toBe(false);
   expect(await engine.onPostTurn({ sessionId: 'session-1', status: 'completed', content: 'Late' })).toBeNull();
   expect(engine.getContractDetail(id)).toEqual(before);
 });
